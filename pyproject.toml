@@ -3,7 +3,7 @@ name = "jarvis"
 version = "0.2.0"
 description = "A proactive personal orchestrator: a Discord brain on a capped Claude API key that delegates real work to Claude Code workers"
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 requires-python = ">=3.13,<3.14"
 dependencies = [
   "discord.py[voice]==2.7.1",

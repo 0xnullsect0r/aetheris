@@ -98,4 +98,4 @@ Jarvis is built to act autonomously on your machines. Run it in a private Discor
 
 ## License
 
-[MIT](LICENSE)
+[AGPL-3.0-or-later](LICENSE)
