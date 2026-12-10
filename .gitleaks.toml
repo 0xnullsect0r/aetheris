@@ -1,0 +1,8 @@
+title = "jarvis gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake secrets used as fixtures by the scrubber tests"
+paths = ['''tests/test_recall\.py''', '''tests/test_config\.py''', '''__pycache__/''', '''\.venv/''', '''\.pytest_cache/''']

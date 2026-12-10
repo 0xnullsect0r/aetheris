@@ -1,0 +1,377 @@
+"""Settings.
+
+Two files, both outside the code:
+- config.yaml: who the owner is, the persona, machines, features. Nothing secret.
+  Looked up at $JARVIS_CONFIG, then ~/.config/jarvis/config.yaml, then ./config.yaml.
+- .env: secrets only (API keys, tokens, Discord IDs), as KEY=VALUE lines, chmod 600.
+  Looked up at $JARVIS_ENV, then ~/.config/jarvis/jarvis.env, then ./.env.
+
+Precedence: built-in DEFAULTS < config.yaml < environment variables (see ENV_OVERRIDES).
+Nothing owner-specific lives in the code: a fresh clone runs with only these two files.
+CLI for shell scripts: `python -m jarvis.config get deploy.target` prints one value.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HOME = Path.home()
+
+DEFAULT_VITAL = (r"\b(bank|credit|card|paypal|venmo|stripe|coinbase|crypto|wallet|monero|ssn|passport|license|"
+                 r"tax|irs|proton|gmail|google|apple|microsoft|outlook|icloud|recovery|seed|mnemonic|"
+                 r"private key)\b")
+
+DEFAULTS: dict = {
+    "assistant": {
+        "name": "Jarvis",
+        "persona": ("a calm, dry, capable British butler-engineer: brief, warm, a little wry, never fawning"),
+        "wake_word": "jarvis",
+    },
+    "owner": {
+        "name": "the owner",
+        "full_name": "",
+        "timezone": "America/Los_Angeles",
+        "about": "",
+    },
+    # Free text about the owner's machines and services, and extra standing rules. Both go into the
+    # system prompt verbatim ({owner}, {name}, {workstation} are substituted).
+    "environment": {"description": "", "standing_rules": []},
+    "discord": {
+        "category": "Jarvis",
+        "channels": {"inbox": "inbox", "projects": "projects", "audit": "audit"},
+        "voice_channel": "Jarvis Voice",
+        "bridged_channels": [],        # channel ids owned by another bridge: only wake-word messages reach the brain
+        "quiet_dm": True,              # DM/#inbox: typing indicator only, no status lines or reactions
+    },
+    "models": {"brain": "claude-sonnet-5-5", "small": "claude-haiku-5-5", "effort": "low", "max_tool_rounds": 14},
+    "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},
+    "workers": {
+        "host": "",                    # ssh alias of the machine that runs Claude Code workers; "" = this one
+        "host_label": "the workstation",
+        "remote_dir": "~/jarvis",      # Jarvis checkout on the worker host (its venv runs the worker MCP)
+        "claude_bin": "~/.local/bin/claude",
+        "model": "opus",
+        "project_roots": ["~", "~/Projects"],
+        "new_project_root": "~/Projects",
+        "idle_suspend_minutes": 30,
+        "builder_notes": "",           # appended to every builder's system prompt
+        "desktop_mcp": {"enabled": False, "name": "desktop", "command": "", "args": [], "notes": ""},
+    },
+    "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
+    "behaviour": {
+        "ack_first": True,             # the first line of a reply says what is about to happen
+        "auto_ack_tools": True,        # code: a slow tool call with no text from the model gets an automatic line
+        "slow_tools": ["ssh", "run_shell", "pass", "proxmox", "workers", "self_evolve", "web_search"],
+        "background_inline_seconds": 20,
+        "redact_outbound": True,       # scrub secret-looking strings from everything sent to Discord
+        "one_agent_per_repo": True,
+        "autoanswer_from_memory": True,
+    },
+    "proactive": {
+        "enabled": True,
+        "tick_minutes": 10,
+        "startup_delay_seconds": 90,
+        "probe_hosts": [],             # ssh host aliases probed each tick (alert on change)
+        "quiet_hosts": [],             # probed and reported, never alerted (e.g. a laptop)
+        "mass_stop_min": 3,
+        "resume_max": 3,
+        "resume_window_hours": 6,
+        "digest_repeat_hours": 6,
+        "load_alert_factor": 2.0,
+        "command_timeout_seconds": 25,  # host probe: a trivial command may take this long (retried once)
+        "down_ticks": 3,               # consecutive failed TCP connects before a host counts as down
+        "slow_alert_minutes": 30,      # reachable but commands time out: alert only after this long
+    },
+    "promises": {"capture": True, "stale_minutes": 30, "nag_every_minutes": 60},
+    "memory": {"note_default_ttl_hours": 72, "max_in_context": 60},
+    "threads": {
+        "idle_hours": 12,
+        "stopped_hours": 0.5,
+        "archive_dir": "~/archive/threads",
+        "families": [],                # [{pattern: regex, key: slug, title: "Display Name"}]
+    },
+    "voice": {"enabled": True, "tts_voice": "bm_george", "stt_model": "small.en",
+              "greeting": "Hello, {owner}. I'm listening."},
+    "ssh": {"enabled": False, "key": "~/.ssh/jarvis_master", "hosts": {}},
+    "proxmox": {"enabled": False, "description": "", "verify_tls": False},
+    "sunshine": {"enabled": False, "api_url": "https://localhost:47990", "user": "sunshine",
+                 "password_file": "~/.config/sunshine/password.txt",
+                 "units": ["app-dev.lizardbyte.app.Sunshine", "sunshine"]},
+    "secrets_vault": {"provider": "none", "env_file": "~/.config/jarvis/pass.env", "vital_pattern": DEFAULT_VITAL},
+    "monitors": {"enabled": True, "interval_minutes": 15, "sites": {}, "disks": {}},
+    "community_watch": {
+        "enabled": False,
+        "guild_id": 0,
+        "guild_name_regex": "",
+        "name": "community",
+        "description": "a Discord community",
+        "project": "",
+        "repo": "",
+        "reports_dir": "~/Projects/community-reports",
+        "max_per_hour": 3,
+        "max_classify_per_day": 400,
+        "budget_fraction": 0.8,
+        "keyword_regex": "",
+        "strong_regex": "",
+        "builder_rules": [],
+    },
+    "self_evolve": {"enabled": False, "repo": "~/jarvis-src", "deploy_command": "bash deploy/self-deploy.sh",
+                    "notes": ""},
+    "recall": {"enabled": True, "remote_export": True, "threads": 4},
+    "deploy": {"target": "", "api_url": "", "wait_seconds": 900},
+    "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
+}
+
+# env var -> (dotted key, type). Kept so existing .env files keep working.
+ENV_OVERRIDES = {
+    "JARVIS_TZ": ("owner.timezone", str),
+    "JARVIS_BRAIN_MODEL": ("models.brain", str),
+    "JARVIS_SMALL_MODEL": ("models.small", str),
+    "JARVIS_DAILY_CAP_USD": ("budget.daily_usd", float),
+    "JARVIS_MONTHLY_CAP_USD": ("budget.monthly_usd", float),
+    "JARVIS_CLAUDE_BIN": ("workers.claude_bin", str),
+    "JARVIS_WORKER_MODEL": ("workers.model", str),
+    "JARVIS_WORKER_HOST": ("workers.host", str),
+    "JARVIS_REMOTE_DIR": ("workers.remote_dir", str),
+    "JARVIS_API_HOST": ("api.host", str),
+    "JARVIS_API_PORT": ("api.port", int),
+    "JARVIS_WORKER_API_URL": ("api.worker_url", str),
+    "JARVIS_VOICE": ("voice.enabled", lambda v: v == "1" or v.lower() == "true"),
+    "JARVIS_TTS_VOICE": ("voice.tts_voice", str),
+    "JARVIS_STT_MODEL": ("voice.stt_model", str),
+    "JARVIS_IGNORE_CHANNELS": ("discord.bridged_channels", lambda v: [int(x) for x in v.split(",") if x.strip()]),
+    "JARVIS_ARCHIVE": ("threads.archive_dir", str),
+    "JARVIS_THREAD_IDLE_HOURS": ("threads.idle_hours", float),
+    "JARVIS_THREAD_STOPPED_HOURS": ("threads.stopped_hours", float),
+    "JARVIS_RECALL_THREADS": ("recall.threads", int),
+    "JARVIS_DEPLOY_TARGET": ("deploy.target", str),
+}
+
+
+def _load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        os.environ.setdefault(k.strip().removeprefix("export "), v)
+
+
+def _first(explicit: str | None, *defaults) -> Path:
+    """An explicitly given path is used as-is (even if missing); else the first default that exists, else the
+    first default."""
+    if explicit:
+        return Path(explicit).expanduser()
+    for p in defaults:
+        if Path(p).expanduser().exists():
+            return Path(p).expanduser()
+    return Path(defaults[0]).expanduser()
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _set(d: dict, dotted: str, value) -> None:
+    *path, last = dotted.split(".")
+    for p in path:
+        d = d.setdefault(p, {})
+    d[last] = value
+
+
+def load(config_file: Path | None = None) -> dict:
+    data: dict = {}
+    f = config_file or CONFIG_FILE
+    if f and f.exists():
+        import yaml
+        data = yaml.safe_load(f.read_text()) or {}
+        if not isinstance(data, dict):
+            raise SystemExit(f"{f}: top level must be a mapping")
+    merged = _merge(DEFAULTS, data)
+    for env, (key, typ) in ENV_OVERRIDES.items():
+        if os.environ.get(env, "") != "":
+            _set(merged, key, typ(os.environ[env]))
+    return merged
+
+
+ENV_FILE = _first(os.environ.get("JARVIS_ENV"), HOME / ".config/jarvis/jarvis.env", Path.cwd() / ".env")
+_load_env(ENV_FILE)
+CONFIG_FILE = _first(os.environ.get("JARVIS_CONFIG"), HOME / ".config/jarvis/config.yaml",
+                     Path.cwd() / "config.yaml")
+C: dict = load()
+
+
+def get(dotted: str, default=None):
+    d = C
+    for p in dotted.split("."):
+        if not isinstance(d, dict) or p not in d:
+            return default
+        d = d[p]
+    return d
+
+
+def enabled(feature: str) -> bool:
+    return bool(get(f"{feature}.enabled", False))
+
+
+# ---- names used throughout prompts and messages
+NAME: str = get("assistant.name")
+OWNER: str = get("owner.name")
+WORKSTATION: str = get("workers.host_label")
+
+
+def render(text: str, **extra) -> str:
+    """Fill {name}, {owner}, {workstation} (and extra) in config-supplied text; unknown braces stay as-is."""
+    vals = {"name": NAME, "owner": OWNER, "Owner": OWNER[:1].upper() + OWNER[1:], "owner_possessive": possessive(OWNER),
+            "workstation": WORKSTATION, **extra}
+
+    class _Keep(dict):
+        def __missing__(self, k):
+            return "{" + k + "}"
+    try:
+        return (text or "").format_map(_Keep(vals))
+    except (ValueError, IndexError):
+        return text or ""
+
+
+def possessive(name: str) -> str:
+    return name + ("'" if name.endswith("s") else "'s")
+
+
+# ---- paths and secrets (secrets come only from the environment / .env)
+DATA = Path(os.environ.get("JARVIS_DATA", HOME / ".local/share/jarvis")).expanduser()
+DATA.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA / "jarvis.db"
+MODELS = DATA / "models"
+WORK = DATA / "work"  # per-worker scratch: mcp configs, logs
+WORK.mkdir(parents=True, exist_ok=True)
+
+TZ = ZoneInfo(get("owner.timezone"))
+
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+BRAIN_MODEL = get("models.brain")
+SMALL_MODEL = get("models.small")
+DAILY_CAP_USD = float(get("budget.daily_usd"))
+MONTHLY_CAP_USD = float(get("budget.monthly_usd"))
+
+# $ per million tokens: input, output, cache read, cache write (5 min)
+PRICES = {
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10, 2.50),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
+    "claude-opus-5-5": (4.00, 20.00, 0.20, 5.00),
+}
+
+DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "")
+DISCORD_APP_ID = os.environ.get("DISCORD_APP_ID", "")
+DISCORD_GUILD_ID = int(os.environ.get("DISCORD_GUILD_ID", "0") or 0)
+DISCORD_OWNER_ID = int(os.environ.get("DISCORD_OWNER_ID", "0") or 0)
+
+WORKER_HOST = get("workers.host") or ""
+WORKER_MODEL = get("workers.model")
+
+API_HOST = get("api.host")
+API_PORT = int(get("api.port"))
+API_TOKEN = os.environ.get("JARVIS_API_TOKEN", "")            # required when API_HOST is not loopback
+WORKER_API_URL = get("api.worker_url") or ""                  # how workers reach this API
+
+
+def _remote_home(remote_dir: str) -> str:
+    """Home directory on the worker host. JARVIS_REMOTE_HOME wins; else the parent of an absolute remote_dir."""
+    if os.environ.get("JARVIS_REMOTE_HOME"):
+        return os.environ["JARVIS_REMOTE_HOME"]
+    if remote_dir.startswith("/"):
+        return str(Path(remote_dir).parent)
+    return str(HOME)
+
+
+_rd = get("workers.remote_dir") or "~/jarvis"
+REMOTE_HOME = _remote_home(_rd)
+REMOTE_JARVIS_DIR = REMOTE_HOME + _rd[1:] if _rd.startswith("~") else _rd
+
+
+def work_home() -> str:
+    """Home directory on the machine where workers and shell commands run."""
+    return REMOTE_HOME if WORKER_HOST else str(HOME)
+
+
+def expand(p: str) -> str:
+    return work_home() + p[1:] if p == "~" or p.startswith("~/") else p
+
+
+def tilde(p: str) -> str:
+    return p.replace(work_home(), "~")
+
+
+def local(p: str) -> Path:
+    """Expand ~ on the brain's own machine."""
+    return Path(p).expanduser()
+
+
+CLAUDE_BIN = get("workers.claude_bin")
+if not WORKER_HOST:
+    CLAUDE_BIN = str(local(CLAUDE_BIN))
+
+VOICE_ENABLED = bool(get("voice.enabled"))
+TTS_VOICE = get("voice.tts_voice")
+STT_MODEL = get("voice.stt_model")
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) >= 2 and argv[0] == "get":
+        v = get(argv[1], "")
+        print(json.dumps(v) if isinstance(v, (dict, list)) else ("" if v is None else v))
+        return 0
+    if argv and argv[0] == "show":
+        import yaml
+        print(f"# config: {CONFIG_FILE} ({'found' if CONFIG_FILE.exists() else 'missing, defaults only'})")
+        print(f"# env:    {ENV_FILE} ({'found' if ENV_FILE.exists() else 'missing'})")
+        print(yaml.safe_dump(C, sort_keys=False, allow_unicode=True))
+        return 0
+    if argv and argv[0] == "check":
+        return check()
+    print("usage: python -m jarvis.config get <dotted.key> | show | check", file=sys.stderr)
+    return 2
+
+
+def check() -> int:
+    """Validate the settings a running instance needs; prints problems, returns nonzero if any."""
+    problems = []
+    for k in ("ANTHROPIC_API_KEY", "DISCORD_TOKEN", "DISCORD_GUILD_ID", "DISCORD_OWNER_ID"):
+        if not os.environ.get(k):
+            problems.append(f"{k} is not set (in {ENV_FILE})")
+    try:
+        ZoneInfo(get("owner.timezone"))
+    except Exception:
+        problems.append(f"owner.timezone {get('owner.timezone')!r} is not a valid IANA zone")
+    if API_HOST not in ("127.0.0.1", "localhost") and not API_TOKEN:
+        problems.append("api.host is not loopback, so JARVIS_API_TOKEN must be set")
+    for name, h in (get("ssh.hosts") or {}).items():
+        if not isinstance(h, dict) or not h.get("address"):
+            problems.append(f"ssh.hosts.{name} needs at least an address")
+    if enabled("community_watch") and not get("community_watch.repo"):
+        problems.append("community_watch.enabled needs community_watch.repo")
+    for p in problems:
+        print("problem:", p)
+    if not problems:
+        print(f"ok: {NAME} for {OWNER}; config {CONFIG_FILE}; env {ENV_FILE}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

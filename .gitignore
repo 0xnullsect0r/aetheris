@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+# your installation's settings and secrets: never commit these
+config.yaml
+.env
+*.env
+!.env.example
+# private notes kept next to the code (ledgers, plans with real hostnames)
+private/
+LEDGER.md
+PLAN.md
+models/
+data/
+deploy-*.log

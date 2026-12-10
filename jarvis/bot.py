@@ -1,0 +1,1002 @@
+"""Discord front end: DMs/#inbox talk to the brain; project threads talk to workers; questions get buttons;
+delivery is routed by the availability engine; voice via a voice channel and voice messages."""
+import asyncio
+import json
+import logging
+import os
+import re
+import shlex
+import tempfile
+import time
+from pathlib import Path
+
+import discord
+from discord import app_commands
+
+from . import api, availability as av, config, db, host, jobs, llm, threads, voice
+from .community import CommunityWatcher
+from .guard import install_guard, is_readonly_guild
+from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
+from .brain import brain
+from .workers import Sink, Worker, manager
+
+log = logging.getLogger("jarvis.bot")
+OWNER, NAME = config.OWNER, config.NAME
+CATEGORY = config.get("discord.category") or NAME
+_CH = config.get("discord.channels") or {}
+# internal key -> (channel name from config, topic)
+TEXT_CHANNELS = {"inbox": (_CH.get("inbox") or "inbox", f"Talk to {NAME} here (or DM)."),
+                 "projects": (_CH.get("projects") or "projects", "One thread per project/worker."),
+                 "audit": (_CH.get("audit") or "audit", f"What {NAME} did, for the record.")}
+VOICE_CHANNEL = config.render(config.get("discord.voice_channel") or f"{NAME} Voice")
+WAKE = re.escape(config.get("assistant.wake_word") or NAME)
+ADDRESSED = re.compile(rf"^\s*{WAKE}\b", re.IGNORECASE)
+_SHORT = re.compile(rf"^\s*{re.escape((config.get('assistant.wake_word') or NAME)[:1])}[:,]", re.IGNORECASE)
+
+
+def addressed(text: str) -> bool:
+    """'Jarvis, ...' (the wake word) or the 'j:' / 'j,' shorthand: meant for the brain, not the thread's worker."""
+    return bool(ADDRESSED.match(text or "") or _SHORT.match(text or ""))
+# Bridged channels (discord.bridged_channels: ids owned by another bridge bot, or any channel whose topic starts
+# with "[bridge]"). The brain answers there only when a message starts with the wake word.
+INTERIM_AFTER = 20      # project threads only: seconds of silence before Jarvis says it is still working
+INTERIM_REPEAT = 90     # then at most this often while the silence lasts
+# discord.quiet_dm: in the DM and #inbox the ONLY working indicator is Discord's typing indicator. No ack text,
+# no emoji, no 'still working' / 'compacting' status lines, no reactions. Threads keep their indicators.
+RECOVER_MAX_AGE = 3 * 3600  # on startup, answer the owner's dropped/unanswered messages up to this old
+WORKER_TYPING_CAP = 120  # typing in a worker thread until it answers (tool lines show progress after)
+TYPING_CAP = 45         # the typing indicator never stays on longer than this per stretch
+TYPING_EVERY = 8        # DM/#inbox: re-send typing this often (Discord shows it ~10s, a sent message clears it)
+DM_TYPING_CAP = 1800    # DM/#inbox: safety cap on one turn's typing indicator (long tool calls included)
+IGNORE_CHANNELS = {int(x) for x in (config.get("discord.bridged_channels") or [])}
+
+
+def still_working_line(activity: str | None) -> str:
+    return f"-# ⏳ still working: {' '.join((activity or 'thinking').split())[:180]}"
+
+
+def redact(text: str) -> str:
+    """behaviour.redact_outbound: scrub secret-looking strings from everything posted to Discord."""
+    if not config.get("behaviour.redact_outbound") or not text:
+        return text
+    from .recall import scrub_outbound
+    try:
+        return scrub_outbound(text)
+    except Exception:
+        log.exception("outbound redaction failed")
+        return text
+
+
+def chunks(text: str, n: int = 1900) -> list[str]:
+    text = redact(text)
+    out, cur = [], ""
+    for para in text.split("\n"):
+        while len(para) > n:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(para[:n])
+            para = para[n:]
+        if len(cur) + len(para) + 1 > n:
+            out.append(cur)
+            cur = para
+        else:
+            cur = f"{cur}\n{para}" if cur else para
+    if cur.strip():
+        out.append(cur)
+    return out or ["…"]
+
+
+
+# Routine notices (thread starts, restarts/resumes/stops, tool lines, audit posts) are silent: no mentions and
+# Discord's SUPPRESS_NOTIFICATIONS flag (send(silent=True)). Only approvals, blockers, questions and review
+# requests may ping the owner.
+QUIET = {"allowed_mentions": discord.AllowedMentions.none()}
+
+
+def thread_start_text(role: str, wid: str, project: str, cwd: str) -> str:
+    return (f"{role} **{wid}** for **{project}** in `{cwd}`. "
+            f"Talk to it here; start a message with “{NAME},” to talk to me instead.")
+
+class QuestionView(discord.ui.View):
+    def __init__(self, qid: str, options: list[str]):
+        super().__init__(timeout=None)
+        for i, opt in enumerate(options[:4]):
+            b = discord.ui.Button(label=opt[:80], style=discord.ButtonStyle.primary if i == 0 else discord.ButtonStyle.secondary,
+                                  custom_id=f"q:{qid}:{i}")
+            b.callback = self._make_cb(qid, opt)
+            self.add_item(b)
+
+    def _make_cb(self, qid: str, opt: str):
+        async def cb(inter: discord.Interaction):
+            if inter.user.id != config.DISCORD_OWNER_ID:
+                return await inter.response.send_message("Not for you.", ephemeral=True)
+            ok = api.answer_question(qid, opt)
+            for item in self.children:
+                item.disabled = True
+            await inter.response.edit_message(view=self)
+            await inter.followup.send(f"-# answered: **{opt}**" if ok else "-# already answered")
+        return cb
+
+
+class BuildView(discord.ui.View):
+    def __init__(self, wid: str, plan_path: str):
+        super().__init__(timeout=None)
+        b = discord.ui.Button(label="Build it", style=discord.ButtonStyle.success, custom_id=f"build:{wid}")
+        b.callback = self._cb
+        self.wid, self.plan_path = wid, plan_path
+        self.add_item(b)
+
+    async def _cb(self, inter: discord.Interaction):
+        if inter.user.id != config.DISCORD_OWNER_ID:
+            return await inter.response.send_message("Not for you.", ephemeral=True)
+        await inter.response.defer()
+        planner = manager.get(self.wid)
+        if not planner:
+            return await inter.followup.send("That planner is gone.")
+        await planner.stop()
+        task = (f"Build the project according to the approved plan at {self.plan_path}. Work through every "
+                f"milestone, test as you go, commit regularly, and use tell_ari at milestones and when done.")
+        msg = await inter.client.open_worker("builder", planner.project, planner.cwd, task, planner.thread_id)
+        await inter.followup.send(f"-# {msg}")
+
+
+def shows_indicators(ch) -> bool:
+    """👀/✅/❌ reactions, typing and 'working on it' appear only in project/worker threads (where nothing else
+    shows a relayed message arrived). With discord.quiet_dm the DM, #inbox and other channels get none of them."""
+    return isinstance(ch, discord.Thread) or not config.get("discord.quiet_dm")
+
+
+async def keep_typing(ch, every: float | None = None, cap: float | None = None):
+    """Typing indicator from now until cancelled: a one-shot typing trigger every `every` seconds, so it
+    survives long tool calls and comes back after progress lines (sending a message clears it client-side).
+    Never raises; a failed trigger is retried on the next tick."""
+    every, end = every or TYPING_EVERY, time.monotonic() + (cap or DM_TYPING_CAP)
+    try:
+        while time.monotonic() < end:
+            try:
+                await ch.typing()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("typing trigger failed", exc_info=True)
+            await asyncio.sleep(every)
+    except asyncio.CancelledError:
+        pass
+
+
+class JarvisBot(discord.Client, Sink):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
+        intents.voice_states = True
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
+        self.ch: dict[str, int] = {}
+        self.vc: discord.VoiceClient | None = None
+        self._speak_lock = asyncio.Lock()
+        self._seen_msgs: dict[int, None] = {}
+        self._wacks: dict[str, dict] = {}  # worker id -> owner's messages awaiting its answer + typing task
+        self._inflight: dict[int, float] = {}  # owner's message ids being handled now (deploy waits for none)
+        self._recovered: set[int] = set()  # message ids re-run after a restart
+        self._recovery_done = False
+        self.vc_idle_since = 0.0
+        self._cur_src = None  # StreamSource currently playing (aborted on auto-leave)
+        self._bg: asyncio.Task | None = None
+        self._api = None
+        # Read-only everywhere except the bot's own guild and DMs (hard HTTP-level guard), then the community watcher.
+        install_guard(self)
+        self.community = CommunityWatcher(self)
+
+    # ---------- lifecycle ----------
+    async def setup_hook(self):
+        brain.bot = self
+        manager.sink = self
+        manager.load()
+        jobs.recover()
+        jobs.set_notifier(self.job_finished)
+        self._api = await api.start(self)
+        self._register_commands()
+        guild = discord.Object(id=config.DISCORD_GUILD_ID)
+        self.tree.copy_global_to(guild=guild)
+        # sync only when the command set changed (Discord rate-limits syncs hard)
+        sig = json.dumps(sorted((c.name, c.description, [p.name for p in getattr(c, "parameters", [])])
+                                for c in self.tree.get_commands(guild=guild)))
+        if db.kv_get("cmd_sig") != sig:
+            async def _sync():
+                try:
+                    await self.tree.sync(guild=guild)
+                    db.kv_set("cmd_sig", sig)
+                    log.info("slash commands synced")
+                except Exception:
+                    log.exception("command sync failed")
+            asyncio.create_task(_sync())
+        for r in db.q("SELECT * FROM questions WHERE status='pending'"):
+            self.add_view(QuestionView(r["id"], json.loads(r["options"] or "[]")))
+        from . import recall
+
+        async def _warm():
+            # one after the other: importing numpy/onnxruntime from two threads at once races (circular import)
+            if config.VOICE_ENABLED:
+                await voice.warm()
+            await asyncio.to_thread(recall.warm)  # long-term memory: model + vector matrix, off the loop
+        asyncio.create_task(_warm())
+
+    async def on_ready(self):
+        log.info("logged in as %s", self.user)
+        await self._ensure_channels()
+        if not self._bg:
+            self._bg = asyncio.create_task(self._background())
+            from . import proactive
+            if config.get("proactive.enabled"):
+                self._proactive = asyncio.create_task(proactive.loop(self))  # every tick + shortly after startup
+        if not self._recovery_done:
+            self._recovery_done = True
+            asyncio.create_task(self.recover_unanswered())
+        if self._owner_in_voice():
+            await self.join_voice()
+        await self.audit_post(f"Online. {av.current().line()} · {llm.budget_line()}")
+        try:
+            await self.community.on_ready()
+        except Exception:
+            log.exception("community watcher start failed")
+
+    async def on_guild_join(self, guild: discord.Guild):
+        await self.community.on_guild_join(guild)
+
+    async def _ensure_channels(self):
+        g = self.get_guild(config.DISCORD_GUILD_ID)
+        if not g:
+            log.error("guild %s not found", config.DISCORD_GUILD_ID)
+            return
+        cat = discord.utils.get(g.categories, name=CATEGORY) or await g.create_category(CATEGORY)
+        for key, (name, topic) in TEXT_CHANNELS.items():
+            c = discord.utils.get(g.text_channels, name=name)
+            if not c:
+                c = await g.create_text_channel(name, category=cat, topic=topic)
+            self.ch[key] = c.id
+        v = discord.utils.get(g.voice_channels, name=VOICE_CHANNEL)
+        if not v:
+            v = await g.create_voice_channel(VOICE_CHANNEL, category=cat)
+        self.ch["voice"] = v.id
+        db.kv_set("channels", self.ch)
+
+    def chan(self, name: str):
+        return self.get_channel(self.ch.get(name, 0))
+
+    async def owner(self) -> discord.User:
+        return self.get_user(config.DISCORD_OWNER_ID) or await self.fetch_user(config.DISCORD_OWNER_ID)
+
+    async def audit_post(self, text: str):
+        c = self.chan("audit")
+        if c:
+            for part in chunks(text):
+                await c.send(part, silent=True, **QUIET)
+
+    async def get_thread(self, tid: int):
+        t = self.get_channel(tid)
+        if t is None:
+            try:
+                t = await self.fetch_channel(tid)
+            except Exception:
+                return None
+        if isinstance(t, discord.Thread) and t.archived:
+            try:
+                await t.edit(archived=False)
+            except Exception:
+                pass
+        return t
+
+    def shows_typing(self, ch) -> bool:
+        """The DM and #inbox show only the typing indicator (no reactions, no 'working on it'), from receipt
+        until the reply is fully sent. Threads have their own typing in run_turn / _worker_pending."""
+        inbox = getattr(self, "ch", {}).get("inbox")
+        return isinstance(ch, discord.DMChannel) or (inbox is not None and getattr(ch, "id", None) == inbox)
+
+    # ---------- inbound ----------
+    async def on_message(self, msg: discord.Message):
+        if is_readonly_guild(msg.guild):
+            # the watched community (or any other foreign guild): silently observe, never respond.
+            if self.community.is_watched(msg.guild):
+                self.community.observe(msg)
+            return
+        if msg.author.bot or msg.author.id != config.DISCORD_OWNER_ID:
+            return
+        if msg.id in self._seen_msgs:  # gateway resume/replay can redeliver; never answer twice
+            log.warning("duplicate message event %s ignored", msg.id)
+            return
+        self._seen_msgs[msg.id] = None
+        while len(self._seen_msgs) > 2000:
+            self._seen_msgs.pop(next(iter(self._seen_msgs)))
+        bridged = msg.channel.id in IGNORE_CHANNELS or (getattr(msg.channel, "topic", None) or "").startswith("[bridge]")
+        if bridged and not ADDRESSED.match(msg.content or ""):
+            return  # the bridge that owns this channel handles it
+        show = shows_indicators(msg.channel)
+        self._track(msg)
+        # DM/#inbox: typing from receipt until the reply is fully sent. Independent of the reaction path
+        # (which never runs there), and stopped only here, after the handler has sent everything.
+        typer = asyncio.create_task(keep_typing(msg.channel)) if not show and self.shows_typing(msg.channel) else None
+        if show:
+            await self._ack(msg, "👀")
+        try:
+            done = await self._handle_owner_message(msg)
+        except Exception:
+            log.exception("handling message %s failed", msg.id)
+            if show:
+                await self._ack(msg, "❌", "👀")
+            return
+        finally:
+            if typer:
+                typer.cancel()
+            self._untrack(msg)
+        if done and show:
+            await self._ack(msg, "✅", "👀")
+
+    # ---------- in-flight tracking + restart recovery ----------
+    def _track(self, msg):
+        self._inflight[msg.id] = time.time()
+        pend = db.kv_get("inflight_msgs", {}) or {}
+        pend[str(msg.id)] = {"ch": msg.channel.id, "ts": time.time()}
+        db.kv_set("inflight_msgs", pend)
+
+    def _untrack(self, msg):
+        self._inflight.pop(msg.id, None)
+        pend = db.kv_get("inflight_msgs", {}) or {}
+        if pend.pop(str(msg.id), None) is not None:
+            db.kv_set("inflight_msgs", pend)
+
+    def busy(self) -> dict:
+        """What would be dropped by a restart right now (the deploy script waits until this is empty)."""
+        return {"messages": len(self._inflight),
+                "turns": {k: round(time.time() - t) for k, t in brain.inflight.items()},
+                "compacting": [k for k, t in brain._compacting.items() if not t.done()]}
+
+    async def recover_unanswered(self):
+        """After a restart: re-run the owner's messages whose handling was cut off (recorded in kv), and answer the
+        DM / #inbox if its newest message is the owner's (they wrote and got no reply)."""
+        cands: dict[int, int] = {}
+        pend = db.kv_get("inflight_msgs", {}) or {}
+        db.kv_set("inflight_msgs", {})
+        for mid, d in pend.items():
+            if time.time() - d.get("ts", 0) < RECOVER_MAX_AGE:
+                cands[int(mid)] = d["ch"]
+        chans = []
+        try:
+            chans.append((await self.owner()).dm_channel or await (await self.owner()).create_dm())
+        except Exception:
+            log.exception("recovery: cannot open the owner DM")
+        if self.chan("inbox"):
+            chans.append(self.chan("inbox"))
+        for ch in chans:
+            try:
+                last = [m async for m in ch.history(limit=1)]
+            except Exception:
+                log.exception("recovery: history read failed for %s", getattr(ch, "id", "?"))
+                continue
+            if last and last[0].author.id == config.DISCORD_OWNER_ID and \
+                    time.time() - last[0].created_at.timestamp() < RECOVER_MAX_AGE:
+                cands.setdefault(last[0].id, ch.id)
+        for mid, cid in sorted(cands.items()):
+            if mid in self._seen_msgs:
+                continue
+            try:
+                ch = self.get_channel(cid) or await self.fetch_channel(cid)
+                msg = await ch.fetch_message(mid)
+            except Exception:
+                log.warning("recovery: message %s in %s not found", mid, cid)
+                continue
+            log.warning("recovering unanswered message %s from the owner in %s", mid, cid)
+            db.audit("jarvis", "recover_msg", f"{mid} in {cid}: {(msg.content or '')[:200]}")
+            self._recovered.add(mid)
+            asyncio.create_task(self.on_message(msg))
+
+    async def _ack(self, msg: discord.Message, add: str | None = None, remove: str | None = None):
+        """Receipt/status reactions on the owner's message (👀 got it, ✅ answered, ❌ failed). Never in read-only
+        guilds; never let a reaction failure break handling."""
+        if is_readonly_guild(getattr(msg, "guild", None)):
+            return
+        try:
+            if remove and self.user:
+                await msg.remove_reaction(remove, self.user)
+            if add:
+                await msg.add_reaction(add)
+        except Exception:
+            log.debug("ack reaction failed", exc_info=True)
+
+    async def _handle_owner_message(self, msg: discord.Message) -> bool:
+        """Returns True when the reply has been sent (✅ now); False when the answer comes later (worker)."""
+        text = msg.content or ""
+        if self.user:
+            text = text.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "").strip()
+        spoke = False
+        audio = [a for a in msg.attachments if (a.content_type or "").startswith("audio") or a.filename.endswith((".ogg", ".mp3", ".m4a", ".wav"))]
+        if audio and config.VOICE_ENABLED:
+            spoke = True
+            path = tempfile.mktemp(suffix=Path(audio[0].filename).suffix or ".ogg", dir=str(config.WORK))
+            await audio[0].save(path)
+            heard = await voice.stt(path)
+            os.unlink(path)
+            text = (text + " " + heard).strip()
+            await msg.reply(f"-# 🎙️ {heard or '(nothing heard)'}", mention_author=False)
+        if not text:
+            return True
+        ch = msg.channel
+        if isinstance(ch, discord.Thread):
+            w = manager.by_thread(ch.id)
+            if w and not addressed(text):
+                pend = db.q("SELECT id FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
+                if pend:
+                    api.answer_question(pend[-1]["id"], text)
+                    return True
+                await w.send(text)
+                await self._ack(msg, "📨")  # delivered to the worker; 👀 -> ✅ when it answers
+                self._worker_pending(w, msg)
+                return False
+            key, where = f"thread:{ch.id}", f"Discord thread #{ch.name}" + (f" (worker {w.id})" if w else "")
+        elif isinstance(ch, discord.DMChannel):
+            key, where = "main", "Discord DM"
+        else:
+            key, where = ("main", "#inbox") if ch.id == self.ch.get("inbox") else (f"chan:{ch.id}", f"#{ch.name}")
+        if spoke:
+            where += f" ({OWNER} sent a voice message; your reply will be spoken)"
+        if msg.id in self._recovered:
+            where += (" (re-delivered: a restart cut off this message before you answered it; answer it "
+                      "now and briefly say it was delayed by a restart)")
+        reply = await self.run_turn(ch, key, text, where, indicators=shows_indicators(ch),
+                                    quiet=self.shows_typing(ch))
+        if reply:
+            await self.send_reply(ch, reply, speak=spoke)
+        if brain.failed.get(key) and shows_indicators(ch):
+            raise RuntimeError("brain turn failed")  # -> ❌ (the error text was already posted)
+        return True
+
+    # ---------- worker-bound acks: 👀 + typing until the worker answers, then ✅ (❌ if it dies) ----------
+    def _worker_pending(self, w: Worker, msg: discord.Message):
+        ent = self._wacks.setdefault(w.id, {"msgs": [], "typing": None})
+        ent["msgs"].append(msg)
+        if not ent["typing"] or ent["typing"].done():
+            async def typing():
+                try:
+                    async with msg.channel.typing():
+                        await asyncio.sleep(WORKER_TYPING_CAP)
+                except (asyncio.CancelledError, Exception):
+                    pass
+            ent["typing"] = asyncio.create_task(typing())
+
+    async def _worker_answered(self, w: Worker, ok: bool = True):
+        ent = self._wacks.pop(w.id, None)
+        if not ent:
+            return
+        if ent["typing"]:
+            ent["typing"].cancel()
+        for m in ent["msgs"]:
+            await self._ack(m, "✅" if ok else "❌", "👀")
+
+    async def run_turn(self, ch, key: str, text: str, where: str, indicators: bool = False,
+                       quiet: bool = False) -> str:
+        """One brain turn with the owner watching. The model's own text (what it is doing before a long tool call)
+        goes out as soon as it is written. quiet=True (DM/#inbox): nothing else is posted, no 'still working',
+        no compaction notice; the caller keeps the typing indicator alive until the reply is sent.
+        Elsewhere: 'still working: <what>' after INTERIM_AFTER s of silence (then every INTERIM_REPEAT s),
+        and indicators=True (project threads) also shows a capped typing indicator."""
+        said = asyncio.Event()
+        last = [time.time()]
+
+        async def send(t: str):
+            last[0] = time.time()
+            for part in chunks(t):
+                await ch.send(part)
+
+        async def typing():
+            try:
+                async with ch.typing():
+                    await asyncio.wait_for(said.wait(), TYPING_CAP)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+            except Exception:
+                log.debug("typing indicator failed", exc_info=True)
+
+        async def interim():
+            gap = INTERIM_AFTER
+            while True:
+                await asyncio.sleep(max(0.05, last[0] + gap - time.time()))
+                if time.time() - last[0] >= gap:
+                    said.set()
+                    try:
+                        await send(still_working_line(brain.activity.get(key)))
+                    except Exception:
+                        log.debug("still-working line failed", exc_info=True)
+                    gap = INTERIM_REPEAT
+
+        async def progress(t: str):
+            said.set()
+            await send(t)
+
+        bg = []
+        if not quiet:
+            bg.append(asyncio.create_task(interim()))
+            if indicators:
+                bg.append(asyncio.create_task(typing()))
+        try:
+            return await brain.handle(key, text, where, on_progress=progress, on_notice=None if quiet else send,
+                                      auto_ack=not quiet)
+        finally:
+            for t in bg:
+                t.cancel()
+
+    async def job_finished(self, r: dict):
+        """A background job ended: report where the conversation was (thread), else route by availability."""
+        text = jobs.summary(r)
+        key = r.get("conv_key") or "main"
+        if key.startswith(("thread:", "chan:")):
+            c = await self.get_thread(int(key.split(":", 1)[1]))
+            if c:
+                for part in chunks(text):
+                    await c.send(part)
+                return  # posted where the owner was talking
+        await self.deliver(text, "normal" if r["status"] == "done" else "urgent")
+
+    async def send_reply(self, ch, text: str, speak: bool = False):
+        for part in chunks(text):
+            await ch.send(part)
+        live = self._owner_in_voice() and not getattr(ch, "_jarvis_voice", False)
+        if live:
+            asyncio.create_task(self.speak(text, posted=time.time()))
+        if speak and config.VOICE_ENABLED and not live:  # in the call he hears it live; skip the voice note
+            try:
+                path = await voice.tts(text, "ogg")
+                await ch.send(file=discord.File(path, filename="jarvis.ogg"))
+                os.unlink(path)
+            except Exception:
+                log.exception("tts reply failed")
+
+    # ---------- worker sink ----------
+    async def worker_text(self, w: Worker, text: str):
+        t = await self.get_thread(w.thread_id)
+        if not t:
+            return
+        for part in chunks(text):
+            await t.send(part)
+        await self._worker_answered(w)
+        if w.kind == "planner" and "PLAN READY:" in text:
+            path = text.split("PLAN READY:", 1)[1].strip().split()[0]
+            await t.send("Plan's ready. Build it?", view=BuildView(w.id, path))
+            await self.deliver(f"The {w.project} plan is ready for your go-ahead: {t.jump_url}", "normal")
+        if self._owner_in_voice() and w.kind == "planner":
+            asyncio.create_task(self.speak(text))
+
+    async def worker_tools(self, w: Worker, lines: list[str]):
+        t = await self.get_thread(w.thread_id)
+        if t:
+            shown = lines[:10] + ([f"…and {len(lines) - 10} more"] if len(lines) > 10 else [])
+            await t.send("\n".join(f"-# {ln}" for ln in shown), silent=True, **QUIET)
+
+    async def worker_result(self, w: Worker, result: str, cost: float):
+        t = await self.get_thread(w.thread_id)
+        if t:
+            await t.send(f"-# ⏸ {w.id} waiting for you · turn {w.turns}", silent=True, **QUIET)
+        await self._worker_answered(w)
+
+    async def worker_exit(self, w: Worker, rc: int, err: str):
+        t = await self.get_thread(w.thread_id)
+        await self._worker_answered(w, ok=False)
+        note = f"⚠️ worker {w.id} exited ({rc}). Send a message here to resume it."
+        if t:
+            await t.send(note + (f"\n```{err[-800:]}```" if err.strip() else ""), silent=True, **QUIET)
+        await self.audit_post(f"{note} [{w.project}]")
+
+    async def worker_note(self, wid: str, text: str, urgency: str):
+        w = manager.get(wid)
+        t = await self.get_thread(w.thread_id) if w else None
+        if t:
+            for part in chunks(f"📣 {text}"):
+                await t.send(part)
+        if urgency in ("normal", "urgent", "critical"):
+            await self.deliver(f"[{w.project if w else wid}] {text}" + (f" — {t.jump_url}" if t else ""), urgency,
+                               skip_post=True)
+
+    async def post_question(self, qid: str):
+        r = db.one("SELECT * FROM questions WHERE id=?", qid)
+        w = manager.get(r["worker_id"])
+        opts = json.loads(r["options"] or "[]")
+        auto = await brain.try_autoanswer(w.line() if w else r["worker_id"], r["question"], opts)
+        t = await self.get_thread(w.thread_id) if w else None
+        if auto:
+            api.answer_question(qid, auto, by="jarvis")
+            if t:
+                await t.send(f"❓ {r['question']}\n-# Answered from memory: **{auto}** (reply here to override)")
+            return
+        body = f"❓ **{w.project if w else 'worker'} asks:** {r['question']}"
+        if t:
+            view = QuestionView(qid, opts) if opts else None
+            parts = chunks(body)
+            for p in parts[:-1]:
+                await t.send(p)
+            await t.send(parts[-1] + ("\n-# Pick one, or reply in this thread." if opts else "\n-# Reply in this thread to answer."),
+                         view=view)
+        db.ex("UPDATE questions SET pings=1, last_ping=? WHERE id=?", time.time(), qid)
+        await self.deliver(f"{w.project if w else 'A worker'} needs you: {r['question'][:300]}"
+                           + (f" — {t.jump_url}" if t else ""), r["urgency"] or "normal", skip_post=True)
+
+    # ---------- workers ----------
+    async def open_worker(self, kind: str, project: str, cwd: str, brief: str, thread_id: int | None) -> str:
+        cwd = config.expand(cwd)
+        busy = manager.busy_in(cwd)
+        if busy and kind == "builder" and config.get("behaviour.one_agent_per_repo", True):
+            return f"ERROR: {busy[0].id} is already working in {cwd}; one agent per repo."
+        q = shlex.quote(cwd)
+        await host.sh(f"[ -e {q} ] || {{ mkdir -p {q}" + (f" && git -C {q} init -q" if kind == "planner" else "") + "; }", 30)
+        # one thread per project: reuse the project's thread unless one was given explicitly
+        thread_id = thread_id or threads.thread_for(project)
+        t = await self.get_thread(thread_id) if thread_id else None
+        if not t:
+            pc = self.chan("projects")
+            t = await pc.create_thread(name=threads.title(project)[:90],
+                                       type=discord.ChannelType.public_thread, auto_archive_duration=10080)
+        threads.set_thread(project, t.id)
+        w = manager.create(project, cwd, kind, t.id, brief[:500])
+        role = "Planner" if kind == "planner" else "Builder"
+        # the thread-start notice never pings the owner (no mention, suppressed notification)
+        await t.send(thread_start_text(role, w.id, project, config.tilde(cwd)), silent=True, **QUIET)
+        await w.send(brief)
+        return f"started {kind} {w.id} in thread {t.jump_url} (thread_id {t.id})"
+
+    # ---------- delivery ----------
+    async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False):
+        route = av.route(urgency)
+        db.audit("jarvis", f"deliver:{route}", text[:500])
+        if route == "queue":
+            db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
+            return
+        if route == "post":
+            if not skip_post:
+                tgt = (await self.get_thread(thread_id)) if thread_id else self.chan("inbox")
+                if tgt:
+                    for part in chunks(text):
+                        await tgt.send(part, silent=True, **QUIET)
+            return
+        owner = await self.owner()
+        try:
+            for part in chunks(text):
+                await owner.send(part)
+        except Exception:
+            log.exception("DM failed")
+            inbox = self.chan("inbox")
+            if inbox:
+                for part in chunks(f"<@{config.DISCORD_OWNER_ID}> {text}"):
+                    await inbox.send(part)
+        if route == "voice":
+            asyncio.create_task(self.call(text))
+
+    def _owner_in_voice(self) -> bool:
+        g = self.get_guild(config.DISCORD_GUILD_ID)
+        m = g.get_member(config.DISCORD_OWNER_ID) if g else None
+        return bool(m and m.voice and m.voice.channel and m.voice.channel.id == self.ch.get("voice"))
+
+    async def join_voice(self):
+        vch = self.get_channel(self.ch.get("voice", 0))
+        if not vch:
+            return None
+        if self.vc and self.vc.is_connected():
+            return self.vc
+        try:
+            from discord.ext import voice_recv
+            from . import voice_listen
+            self.vc = await vch.connect(self_deaf=False, cls=voice_recv.VoiceRecvClient)
+            loop = asyncio.get_running_loop()
+            sink = voice_listen.UtteranceSink(
+                config.DISCORD_OWNER_ID,
+                lambda uid, pcm: asyncio.run_coroutine_threadsafe(self._heard(pcm), loop))
+            self.vc.listen(sink)
+        except Exception:
+            log.exception("voice connect/listen failed")
+            if not (self.vc and self.vc.is_connected()):
+                self.vc = None
+        self.vc_idle_since = time.time()
+        return self.vc
+
+    async def _heard(self, pcm: bytes):
+        from . import voice_listen
+        t0 = time.time()
+        text = await voice.stt_array(voice_listen.pcm48_stereo_to_16k_mono(pcm))
+        t_stt = time.time()
+        if len(text.split()) < 2 and text.lower().strip(" .!?") not in ("yes", "no", NAME.lower(), "stop"):
+            return
+        inbox = self.chan("inbox")
+        if inbox:
+            await inbox.send(f"-# 🎙️ (voice) {text}")
+        reply = await brain.handle("main", text, f"{VOICE_CHANNEL} channel ({OWNER} is speaking live; your reply is "
+                                   "spoken aloud, keep it short)")
+        t_reply = time.time()
+        log.info("voice turn: stt %.2fs, llm %.2fs, %d chars (%r)", t_stt - t0, t_reply - t_stt, len(reply), text[:60])
+        # the owner may have left while we were thinking: don't rejoin just to speak, the text still goes to #inbox
+        task = asyncio.create_task(self.speak(reply, posted=t_reply)) \
+            if self.vc and self.vc.is_connected() else None  # start speech before posting text
+        if inbox:
+            for part in chunks(reply):
+                await inbox.send(part)
+        if task:
+            await task
+
+    async def leave_voice(self, reason: str = ""):
+        """Disconnect and clean up: abort any speech in progress (stops TTS synthesis too), stop listening."""
+        vc, self.vc = self.vc, None
+        src, self._cur_src = self._cur_src, None
+        if src:
+            src.abort()
+        if not vc:
+            return
+        for fn in ("stop_listening", "stop"):
+            try:
+                getattr(vc, fn, lambda: None)()
+            except Exception:
+                log.exception("voice %s failed", fn)
+        try:
+            if vc.is_connected():
+                await vc.disconnect(force=True)
+        except Exception:
+            log.exception("voice disconnect failed")
+        log.info("left voice%s", f" ({reason})" if reason else "")
+
+    async def on_voice_state_update(self, member, before, after):
+        if member.guild.id != config.DISCORD_GUILD_ID:
+            return
+        if self.user and member.id == self.user.id:
+            if before.channel and not after.channel and self.vc:  # kicked / dropped: just clean up
+                await self.leave_voice("bot disconnected")
+            return
+        vc = self.vc
+        if vc and vc.is_connected() and vc.channel:
+            bch = vc.channel
+            left = bool(before.channel and before.channel.id == bch.id and not (after.channel and after.channel.id == bch.id))
+            humans = sum(1 for m in bch.members if not m.bot)
+            if voice.should_auto_leave(member.bot, left, member.id == config.DISCORD_OWNER_ID, humans):
+                await self.leave_voice(f"{member.display_name} left")
+                return
+        if member.id != config.DISCORD_OWNER_ID:
+            return
+        vid = self.ch.get("voice")
+        if after.channel and after.channel.id == vid and not (before.channel and before.channel.id == vid):
+            vc = await self.join_voice()
+            if vc:
+                await self.speak(config.render(config.get("voice.greeting") or "I'm listening."))
+
+    async def speak(self, text: str, posted: float | None = None):
+        """Stream speech into the voice channel: sentence chunks are synthesised in a thread and played as they
+        arrive, so the first audio comes ~1 chunk after the text. Logs per-stage timings (voice.TIMINGS)."""
+        if not config.VOICE_ENABLED:
+            return
+        posted = posted or time.time()
+        chunks_ = voice.sentence_chunks(text)
+        if not chunks_:
+            return
+        async with self._speak_lock:  # one utterance at a time, in order
+            vc = await self.join_voice()
+            if not vc:
+                return
+            t_req = time.time()
+            src = self._cur_src = voice.StreamSource()
+            first = asyncio.Event()
+            synth: list[float] = []
+            loop = self.loop
+
+            def produce():
+                try:
+                    for c in chunks_:
+                        if src.done:  # stopped/disconnected
+                            break
+                        t = time.time()
+                        src.feed(voice.synth_pcm48(c))
+                        synth.append(time.time() - t)
+                        if len(synth) == 1:
+                            loop.call_soon_threadsafe(first.set)
+                finally:
+                    src.finish()
+                    loop.call_soon_threadsafe(first.set)
+
+            prod = asyncio.create_task(asyncio.to_thread(produce))
+            await first.wait()
+            t_first = time.time()
+            if self._cur_src is not src or not vc.is_connected():  # left voice while synthesising
+                await prod
+                return
+            done = asyncio.Event()
+            try:
+                vc.play(src,
+                        after=lambda e: loop.call_soon_threadsafe(done.set))
+            except Exception:
+                log.exception("voice play failed")
+                src.finish()
+                await prod
+                return
+            await done.wait()
+            await prod
+            if self._cur_src is src:
+                self._cur_src = None
+            t_end = time.time()
+            rec = {"chars": sum(map(len, chunks_)), "chunks": len(chunks_),
+                   "posted_to_tts": round(t_req - posted, 2),
+                   "first_chunk_synth": round(t_first - t_req, 2),
+                   "posted_to_first_audio": round((src.first_audio or t_end) - posted, 2),
+                   "synth_total": round(sum(synth), 2), "speech_end": round(t_end - posted, 2)}
+            voice.TIMINGS.append(rec)
+            del voice.TIMINGS[:-20]
+            log.info("voice timing %s", rec)
+            self.vc_idle_since = time.time()
+
+    async def call(self, text: str):
+        """'Call' the owner: join the voice channel, ping, and say it."""
+        inbox = self.chan("inbox")
+        vch = self.get_channel(self.ch.get("voice", 0))
+        if inbox and vch:
+            await inbox.send(f"📞 <@{config.DISCORD_OWNER_ID}> join {vch.mention} — {text[:300]}")
+        await self.speak(text)
+
+    # ---------- background ----------
+    async def _background(self):
+        while True:
+            try:
+                await self._tick()
+            except Exception:
+                log.exception("background tick failed")
+            await asyncio.sleep(60)
+
+    async def _tick(self):
+        if config.get("monitors.enabled") and \
+                time.time() - getattr(self, "_last_mon", 0) > 60 * float(config.get("monitors.interval_minutes") or 15):
+            self._last_mon = time.time()
+            from . import monitors
+            try:
+                await monitors.check(self.deliver)
+            except Exception:
+                log.exception("monitors failed")
+        for d in av.expire_directives():
+            await self.audit_post(f"Directive ended: {d['text']} (#{d['id']}). Now: {av.current().line()}")
+        if av.route("normal") != "queue":
+            queued = db.q("SELECT * FROM outbox WHERE delivered=0 ORDER BY id")
+            if queued:
+                db.ex("UPDATE outbox SET delivered=1 WHERE delivered=0")
+                lines = "\n".join(f"• {r['text']}" for r in queued)
+                top = max((av.URGENCIES.index(r["urgency"]) for r in queued if r["urgency"] in av.URGENCIES), default=1)
+                try:
+                    brief = await brain.handle(
+                        "main", f"(system) {config.possessive(OWNER)} quiet period just ended. These were held for him:\n" + lines +
+                        "\nWrite a short welcome-back brief: what needs him first, then the rest in a line or two. "
+                        "Check workers action=list if useful.", "background: end of quiet period")
+                except Exception:
+                    brief = f"While you were busy:\n{lines}"
+                await self.deliver(brief, av.URGENCIES[max(top, 1)])
+        # re-ping unanswered urgent questions every 15 min, up to 4 times
+        for r in db.q("SELECT * FROM questions WHERE status='pending' AND urgency IN ('urgent','critical') "
+                      "AND pings < 4 AND (last_ping IS NULL OR last_ping < ?)", time.time() - 900):
+            db.ex("UPDATE questions SET pings=pings+1, last_ping=? WHERE id=?", time.time(), r["id"])
+            w = manager.get(r["worker_id"])
+            t = await self.get_thread(w.thread_id) if w else None
+            await self.deliver(f"Still waiting on you ({w.project if w else '?'}): {r['question'][:200]}"
+                               + (f" — {t.jump_url}" if t else ""), r["urgency"], skip_post=True)
+        await manager.suspend_idle(int(60 * float(config.get("workers.idle_suspend_minutes") or 30)))
+        if time.time() - getattr(self, "_last_archive", 0) > 1800:
+            self._last_archive = time.time()
+            try:
+                await self.auto_archive()
+            except Exception:
+                log.exception("auto-archive failed")
+        try:
+            await self.community.drain()
+        except Exception:
+            log.exception("community drain failed")
+        # leave voice after 10 idle minutes if the owner isn't there
+        if self.vc and self.vc.is_connected() and not self.vc.is_playing() and not self._owner_in_voice() \
+                and time.time() - self.vc_idle_since > 600:
+            await self.leave_voice("idle")
+
+    # ---------- project thread archive ----------
+    async def project_threads(self) -> list:
+        pc = self.chan("projects")
+        g = self.get_guild(config.DISCORD_GUILD_ID)
+        if not pc or not g:
+            return []
+        found = {t.id: t for t in await g.active_threads() if t.parent_id == pc.id}
+        async for t in pc.archived_threads(limit=100):
+            found.setdefault(t.id, t)
+        return list(found.values())
+
+    def _thread_live(self, tid: int) -> tuple[list[str], bool, bool]:
+        rows = db.q("SELECT id, status FROM workers WHERE thread_id=?", tid)
+        live = False
+        for r in rows:
+            w = manager.get(r["id"])
+            if w and (w.busy or (w.proc and w.proc.returncode is None)):
+                live = True
+        pend = bool(rows) and bool(db.q(
+            "SELECT 1 FROM questions WHERE status='pending' AND worker_id IN (%s)" % ",".join("?" * len(rows)),
+            *[r["id"] for r in rows]))
+        return [r["status"] for r in rows], live, pend
+
+    async def archive_project_thread(self, t, note: str = "") -> str:
+        path = await threads.archive_thread(t, note=note)
+        for w in list(manager.workers.values()):
+            if w.thread_id == t.id:
+                manager.workers.pop(w.id, None)
+        await self.audit_post(f"🗄️ Archived thread **{t.name}** ({t.id}) to `{path}` and deleted it. {note}".strip())
+        return path
+
+    async def auto_archive(self):
+        """Archive + delete project threads that have gone quiet (nothing running, no pending question)."""
+        for t in await self.project_threads():
+            states, live, pend = self._thread_live(t.id)
+            last = discord.utils.snowflake_time(t.last_message_id).timestamp() if t.last_message_id \
+                else t.created_at.timestamp()
+            if threads.due(last, states, live, pend):
+                await self.archive_project_thread(t, "auto: project quiet")
+
+    # ---------- slash commands ----------
+    def _register_commands(self):
+        tree = self.tree
+
+        def owner_only(inter: discord.Interaction) -> bool:
+            return inter.user.id == config.DISCORD_OWNER_ID
+
+        @tree.command(description="How Jarvis may reach you right now, budget, workers")
+        async def status(inter: discord.Interaction):
+            if not owner_only(inter):
+                return await inter.response.send_message("No.", ephemeral=True)
+            ws = "\n".join(w.line() for w in manager.workers.values() if w.status != "stopped") or "(none)"
+            await inter.response.send_message(f"**Availability:** {av.current().line()}\n**{llm.budget_line()}**\n**Workers:**\n{ws}")
+
+        @tree.command(description="Active memories, directives and grants")
+        async def rules(inter: discord.Interaction):
+            if not owner_only(inter):
+                return await inter.response.send_message("No.", ephemeral=True)
+            rows = av.active_memories()
+            txt = "\n".join(av.describe(r) for r in rows) or "(nothing remembered yet)"
+            await inter.response.send_message(chunks(txt)[0] + "\n-# /forget <id> to remove")
+
+        @tree.command(description="Forget a memory or directive by id")
+        async def forget(inter: discord.Interaction, id: int):
+            if not owner_only(inter):
+                return await inter.response.send_message("No.", ephemeral=True)
+            ok = av.forget(id)
+            await inter.response.send_message(f"Forgot #{id}." if ok else f"No active #{id}.")
+
+        @tree.command(description="Stop a worker (or all)")
+        async def stop(inter: discord.Interaction, worker_id: str = "all"):
+            if not owner_only(inter):
+                return await inter.response.send_message("No.", ephemeral=True)
+            await inter.response.defer()
+            if worker_id == "all":
+                await manager.stop_all()
+                return await inter.followup.send("All workers stopped.")
+            w = manager.get(worker_id)
+            if w:
+                await w.stop()
+            await inter.followup.send(f"{worker_id} stopped." if w else "No such worker.")
+
+        @tree.command(description="Join or leave the voice channel")
+        @app_commands.choices(action=[app_commands.Choice(name="join", value="join"),
+                                      app_commands.Choice(name="leave", value="leave")])
+        async def voicechat(inter: discord.Interaction, action: app_commands.Choice[str]):
+            if not owner_only(inter):
+                return await inter.response.send_message("No.", ephemeral=True)
+            await inter.response.defer()
+            if action.value == "join":
+                vc = await self.join_voice()
+                await inter.followup.send("In the voice channel." if vc else "Couldn't join voice.")
+                if vc:
+                    asyncio.create_task(self.speak("At your service."))
+            else:
+                await self.leave_voice("/voicechat leave")
+                await inter.followup.send("Left voice.")
+
+        @tree.command(description="Say something in the voice channel (TTS test)")
+        async def say(inter: discord.Interaction, text: str):
+            if not owner_only(inter):
+                return await inter.response.send_message("No.", ephemeral=True)
+            await inter.response.send_message(f"-# speaking: {text[:100]}")
+            await self.speak(text)
+
+
+def run():
+    bot = JarvisBot()
+    bot.run(config.DISCORD_TOKEN, log_handler=None)

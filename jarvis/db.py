@@ -1,0 +1,104 @@
+"""SQLite storage. One connection, used only from the asyncio thread."""
+import json
+import sqlite3
+import time
+
+from . import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,            -- fact | pref | grant | note | directive
+  text TEXT NOT NULL,
+  mode TEXT,                     -- directives: voice | dm | queue | silent
+  start_ts REAL, end_ts REAL,    -- one-off window / expiry (unix seconds)
+  rrule TEXT, duration_min INTEGER,   -- recurring directives
+  break_through TEXT,            -- none | urgent | critical
+  created REAL NOT NULL,
+  source TEXT,
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS history (
+  key TEXT PRIMARY KEY, messages TEXT NOT NULL, updated REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spend (
+  day TEXT NOT NULL, model TEXT NOT NULL, usd REAL NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, model)
+);
+CREATE TABLE IF NOT EXISTS workers (
+  id TEXT PRIMARY KEY, project TEXT, cwd TEXT, kind TEXT, session_id TEXT, thread_id INTEGER,
+  status TEXT, created REAL, task TEXT, last_result TEXT, turns INTEGER DEFAULT 0, cost_usd REAL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS questions (
+  id TEXT PRIMARY KEY, worker_id TEXT, question TEXT, options TEXT, urgency TEXT,
+  answer TEXT, status TEXT, created REAL, answered REAL, pings INTEGER DEFAULT 0, last_ping REAL
+);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, urgency TEXT, thread_id INTEGER, created REAL, delivered INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, actor TEXT, action TEXT, detail TEXT
+);
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS community_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, msg_id TEXT UNIQUE, channel TEXT, author TEXT, link TEXT,
+  text TEXT, summary TEXT, severity TEXT, status TEXT, dup_of INTEGER, worker_id TEXT, folder TEXT,
+  created REAL, acted REAL
+);  -- status: queued | dispatched | attached | duplicate
+CREATE TABLE IF NOT EXISTS promises (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, project TEXT, due_ts REAL, created REAL,
+  source TEXT, status TEXT DEFAULT 'open', last_review REAL, nags INTEGER DEFAULT 0, done_ts REAL, note TEXT
+);  -- things the assistant told the owner it would do later; status: open | done | dropped
+"""
+
+_conn: sqlite3.Connection | None = None
+
+
+def conn() -> sqlite3.Connection:
+    global _conn
+    if _conn is None:
+        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, isolation_level=None)
+        _conn.row_factory = sqlite3.Row
+        _conn.execute("PRAGMA journal_mode=WAL")
+        _migrate(_conn)
+        _conn.executescript(SCHEMA)
+    return _conn
+
+
+def _migrate(c: sqlite3.Connection, renames: dict | None = None) -> None:
+    """Renames from older installs (config storage.legacy_renames: {tables: {old: new}, kv_prefixes: {old: new}})."""
+    renames = renames if renames is not None else (config.get("storage.legacy_renames") or {})
+    names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for old, new in (renames.get("tables") or {}).items():
+        if old in names and new not in names:
+            c.execute(f'ALTER TABLE "{old}" RENAME TO "{new}"')
+    if "kv" in names:
+        for old, new in (renames.get("kv_prefixes") or {}).items():
+            for (k,) in c.execute("SELECT k FROM kv WHERE substr(k, 1, ?) = ?", (len(old), old)).fetchall():
+                c.execute("UPDATE OR IGNORE kv SET k=? WHERE k=?", (new + k[len(old):], k))
+
+
+def q(sql: str, *args) -> list[sqlite3.Row]:
+    return conn().execute(sql, args).fetchall()
+
+
+def one(sql: str, *args) -> sqlite3.Row | None:
+    return conn().execute(sql, args).fetchone()
+
+
+def ex(sql: str, *args) -> int:
+    cur = conn().execute(sql, args)
+    return cur.lastrowid
+
+
+def kv_get(k: str, default=None):
+    r = one("SELECT v FROM kv WHERE k=?", k)
+    return json.loads(r["v"]) if r else default
+
+
+def kv_set(k: str, v) -> None:
+    ex("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, json.dumps(v))
+
+
+def audit(actor: str, action: str, detail: str = "") -> None:
+    ex("INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)", time.time(), actor, action, detail[:4000])

@@ -1,0 +1,38 @@
+[project]
+name = "jarvis"
+version = "0.2.0"
+description = "A proactive personal orchestrator: a Discord brain on a capped Claude API key that delegates real work to Claude Code workers"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+  "discord.py[voice]==2.7.1",
+  "anthropic>=2.18",
+  "python-dateutil>=2.9",
+  "mcp>=2.3",
+  "aiohttp>=3.9",
+  "faster-whisper>=1.2",
+  "kokoro-onnx>=0.6",
+  "soundfile>=0.12",
+  "numpy>=2",
+  "discord-ext-voice-recv>=0.5.2a179",
+  "onnxruntime>=1.20",
+  "tokenizers>=0.20",
+  "pyyaml>=6",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+jarvis = "jarvis.main:main"
+jarvis-mcp = "jarvis.worker_mcp:main"
+jarvis-recall = "jarvis.recall:main"
+jarvis-config = "jarvis.config:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["jarvis"]

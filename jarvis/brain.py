@@ -1,0 +1,791 @@
+"""The brain: a capped Claude API tool loop. It routes, remembers and delegates; heavy thinking and building go
+to Claude Code workers on the subscription. Tools for optional features are only offered when enabled in config."""
+import asyncio
+import json
+import logging
+import os
+import re
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+from . import availability as av
+from . import config, db, host, jobs, llm, proactive, prompts, ssh_access, sunshine, transcripts
+from .workers import manager
+
+log = logging.getLogger("jarvis.brain")
+
+SYSTEM = prompts.system_prompt()   # built once from config (stable, so the prompt cache holds)
+OWNER, WS = config.OWNER, config.WORKSTATION
+
+
+S = lambda *t: {"type": list(t) if len(t) > 1 else t[0]}  # noqa: E731  (schema shorthand)
+STR, NSTR, NINT = S("string"), S("string", "null"), S("integer", "null")
+
+# Grouped tools: one tool per area with an `action`, so the list stays far under the API's 20-strict-tool cap.
+# _tool() translates (tool, action) back to the internal handlers via GROUPED.
+TOOLS = [
+    {"name": "memory", "description": (
+        f"{config.possessive(OWNER)} memories and availability. action: remember (kind fact|pref|grant|note, text, expires ISO or null="
+        "permanent) | list (kind or null=all) | forget (id) | directive (how {OWNER} may be contacted: mode voice "
+        "(calls ok) | dm (text only) | queue (hold everything) | silent; one-off: start/end ISO or null (start null="
+        "now, end null=until revoked); recurring: rrule RFC5545 e.g. FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;"
+        "BYMINUTE=0 + duration_minutes; break_through none|urgent|critical; text=description) | promise (record "
+        f"something you told {OWNER} you'd do later: text, expires=due ISO or null; the proactive loop nags you until "
+        "it is resolved) | promises (list open ones) | resolve (id=promise number, text=what was delivered; "
+        "kind='dropped' if obsolete). Unused fields null."),
+     "input_schema": {"type": "object", "additionalProperties": False,
+        "properties": {"action": {"type": "string", "enum": ["remember", "list", "forget", "directive",
+                                                             "promise", "promises", "resolve"]},
+                       "kind": NSTR,
+                       "text": NSTR, "expires": NSTR, "id": NINT,
+                       "mode": NSTR,
+                       "start": NSTR, "end": NSTR, "rrule": NSTR, "duration_minutes": NINT,
+                       "break_through": NSTR},
+        "required": ["action", "kind", "text", "expires", "id", "mode", "start", "end", "rrule",
+                     "duration_minutes", "break_through"]}},
+    {"name": "workers", "description": (
+        f"Claude Code workers on {WS} (on {config.possessive(OWNER)} subscription). action: start_planner (opens/reuses "
+        f"the project's thread; {OWNER} chats with the planner there; text=full brief) | start_builder (full autonomy; text=precise "
+        "task incl. plan path; thread_id null = the project's own thread) | send (worker_id, text) | list | stop "
+        "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
+        "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
+        "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active: done "
+        "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it). cwd: project "
+        "directory (created if missing). Unused fields null."),
+     "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
+        "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
+                                                             "stop", "projects", "audit", "mark"]},
+                       "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
+        "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
+    {'name': 'run_shell',
+     'description': f'Run a bash command on {WS} as the worker user. For quick checks; delegate '
+                    'long work. Output is truncated to 6000 chars. background: null=auto (timeout_seconds > 30 '
+                    'detaches into a background job after ~20s and returns a job id), true=detach now, false=always '
+                    'wait.',
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'command': {'type': 'string'},
+                                     'timeout_seconds': {'type': 'integer'},
+                                     'background': {'type': ['boolean', 'null']}},
+                      'required': ['command', 'timeout_seconds', 'background']}},
+    {"name": "pass", "description": (
+        f"{config.possessive(OWNER)} Proton Pass (you never see values). action: search (query: item name/url/username) | "
+        f"run (bash command on {WS} with secrets injected as env vars, e.g. env DB_PASS ref pass://Personal/My DB/"
+        "password; masked output). Vital items (money, identity, Proton/email accounts) need a stored grant first. "
+        "reason is logged in Pass's audit. background: null=auto (timeout_seconds > 30 detaches after ~20s), "
+        "true=detach now, false=always wait. Unused fields null / []."),
+     "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
+        "properties": {"action": {"type": "string", "enum": ["search", "run"]},
+                       "query": NSTR, "command": NSTR, "reason": STR,
+                       "secrets": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                           "properties": {"env": STR, "ref": STR}, "required": ["env", "ref"]}},
+                       "timeout_seconds": NINT, "background": S("boolean", "null")},
+        "required": ["action", "query", "command", "reason", "secrets", "timeout_seconds", "background"]}},
+    {'name': 'ssh',
+     'description': (f"Run a command over SSH on one of {config.possessive(OWNER)} machines. host: "
+                     f"{' | '.join(sorted(ssh_access.hosts())) or '(none)'}. background: null=auto "
+                     '(timeout_seconds > 30 detaches into a background job after ~20s and returns a job id), '
+                     'true=detach now, false=always wait.'),
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'host': {'type': 'string'},
+                                     'command': {'type': 'string'},
+                                     'timeout_seconds': {'type': 'integer'},
+                                     'background': {'type': ['boolean', 'null']}},
+                      'required': ['host', 'command', 'timeout_seconds', 'background']}},
+    {'name': 'job_status',
+     'description': 'Background jobs (long run_shell/ssh/pass_run calls). job_id null: list recent jobs. action '
+                    "status: a job's state and output (output arrives when it finishes). action cancel: stop a "
+                    'running job.',
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'job_id': {'type': ['string', 'null']},
+                                     'action': {'type': 'string', 'enum': ['status', 'cancel']}},
+                      'required': ['job_id', 'action']}},
+    {"name": "archive", "description": (
+        "Jarvis's long-term memory and archives. action: ask (BEST FIRST STEP to recall anything: hybrid semantic+"
+        "keyword search over ALL history: DMs/#inbox/voice, compaction transcripts, archived threads, every "
+        "worker/builder/planner/agent session on the worker host, worker results, audit log, memories, community reports, repo "
+        "HANDOFF/CLAUDE/LEDGER docs, git changelogs; query=natural language; optional filters source (conversation|"
+        "transcript|thread-archive|agent|worker|audit|memory|community|repo-doc|changelog, comma-separated), since/"
+        "until (YYYY-MM-DD), agent (worker id or name), thread (project), limit (default 8); returns ranked "
+        "snippets with doc, date, source and offset) | search (exact words ANDed per line over archived threads + "
+        "~/transcripts; empty query = indexes) | read (file: a file name or a doc id from an ask hit; long files "
+        "come in pages, pass offset from the hit or page footer) | thread (thread_id: save a project thread's "
+        "transcript and delete it; quiet threads are archived automatically, use this when asked or a project "
+        "is done). Compaction summaries name their verbatim history as 'full transcript: <file>'. Unused fields null."),
+     "input_schema": {"type": "object", "additionalProperties": False,
+        "properties": {"action": {"type": "string", "enum": ["ask", "search", "read", "thread"]},
+                       "query": NSTR, "file": NSTR, "offset": NINT, "thread_id": NINT,
+                       "source": NSTR, "since": NSTR, "until": NSTR, "agent": NSTR, "thread": NSTR, "limit": NINT},
+        "required": ["action"]}},
+    {'name': 'notify',
+     'description': (f'Proactively message {OWNER}, routed by availability. urgency: low|normal|urgent|critical. '
+                     f'Only for things {OWNER} should hear outside the current conversation.'),
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'text': {'type': 'string'},
+                                     'urgency': {'type': 'string', 'enum': ['low', 'normal', 'urgent', 'critical']}},
+                      'required': ['text', 'urgency']}},
+    {'name': 'proxmox',
+     'description': ("Call the Proxmox VE API (/api2/json) with a scoped token. " + (config.get("proxmox.description") or "")
+                     + " path like /cluster/resources or /nodes/<node>/lxc/<vmid>/status/current. params_json is a "
+                     'JSON object string ({} for none). Returns JSON (truncated). Async actions return a UPID; poll '
+                     '/nodes/<node>/tasks/{upid}/status.'),
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'method': {'type': 'string', 'enum': ['GET', 'POST', 'PUT', 'DELETE']},
+                                     'path': {'type': 'string'},
+                                     'params_json': {'type': 'string'}},
+                      'required': ['method', 'path', 'params_json']}},
+    {'name': 'sunshine',
+     'description': f"Control {config.possessive(WS)} Sunshine/Moonlight. action=api: raw Sunshine REST call (method+path, e.g. GET "
+                    '/api/apps); action=status | restart | wake_display (recover a stuck stream / asleep display).',
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'action': {'type': 'string',
+                                                'enum': ['api', 'status', 'restart', 'wake_display']},
+                                     'method': {'type': 'string'},
+                                     'path': {'type': 'string'},
+                                     'body': {'type': 'string'}},
+                      'required': ['action', 'method', 'path', 'body']}},
+    {'name': 'self_evolve',
+     'description': (f"Extend your own capabilities. Starts a builder in your own repo on {WS} that "
+                     'implements the task, tests it, commits, pushes, deploys and restarts you (auto-rollback if '
+                     f'unhealthy). Use when you need a tool/feature you lack, or {OWNER} asks for one. Describe the '
+                     'capability concretely.'),
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'task': {'type': 'string'}},
+                      'required': ['task']}},
+    {'name': 'community',
+     'description': (f"The silent read-only watcher on {config.get('community_watch.name')}. It triages every message, "
+                     "saves bug reports and dispatches builders. action: status (state, invite link if not joined, "
+                     "recent reports) | pause | resume | drain (dispatch queued now). You can never post there; that "
+                     "is enforced in code."),
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'action': {'type': 'string', 'enum': ['status', 'pause', 'resume', 'drain']}},
+                      'required': ['action']}},
+    {"type": "web_search_20260318", "name": "web_search", "max_uses": 3},
+]
+
+
+def _feature_on(name: str) -> bool:
+    """Optional tools are offered only when their feature is configured."""
+    from . import pass_vault
+    return {"pass": pass_vault.enabled,
+            "ssh": lambda: bool(ssh_access.hosts()),
+            "proxmox": lambda: config.enabled("proxmox"),
+            "sunshine": lambda: config.enabled("sunshine"),
+            "self_evolve": lambda: config.enabled("self_evolve"),
+            "community": lambda: config.enabled("community_watch"),
+            }.get(name, lambda: True)()
+
+
+TOOLS = [t for t in TOOLS if _feature_on(t["name"])]
+
+def _g_memory(i):
+    a = i.get("action")
+    if a == "promise":
+        return "promise_add", {"text": i.get("text") or "", "due": i.get("expires")}
+    if a == "promises":
+        return "promise_list", {}
+    if a == "resolve":
+        return "promise_resolve", {"id": i.get("id"), "note": i.get("text") or "",
+                                   "status": "dropped" if i.get("kind") == "dropped" else "done"}
+    for f, ok in (("kind", ("fact", "pref", "grant", "note")), ("mode", ("voice", "dm", "queue", "silent")),
+                  ("break_through", ("none", "urgent", "critical"))):
+        if i.get(f) is not None and i[f] not in ok:
+            raise ValueError(f"{f} must be one of {'|'.join(ok)}")
+    if a == "remember":
+        return "remember", {"kind": i.get("kind") or "note", "text": i.get("text") or "", "expires": i.get("expires")}
+    if a == "list":
+        return "list_memories", {"kind": i.get("kind")}
+    if a == "forget":
+        return "forget", {"id": i.get("id")}
+    return "set_directive", {"mode": i.get("mode") or "dm", "description": i.get("text") or "", "start": i.get("start"),
+                             "end": i.get("end"), "rrule": i.get("rrule"), "duration_minutes": i.get("duration_minutes"),
+                             "break_through": i.get("break_through") or "none"}
+
+
+def _g_workers(i):
+    a = i.get("action")
+    if a == "start_planner":
+        return a, {"project": i.get("project") or "", "cwd": i.get("cwd") or "", "brief": i.get("text") or ""}
+    if a == "start_builder":
+        return a, {"project": i.get("project") or "", "cwd": i.get("cwd") or "", "task": i.get("text") or "",
+                   "thread_id": i.get("thread_id")}
+    if a == "send":
+        return "send_to_worker", {"worker_id": i.get("worker_id") or "", "text": i.get("text") or ""}
+    if a == "stop":
+        return "stop_worker", {"worker_id": i.get("worker_id") or ""}
+    if a == "audit":
+        return "proactive_audit", {}
+    if a == "mark":
+        return "mark_project", {"project": i.get("project") or "", "state": (i.get("text") or "").strip().lower()}
+    return ("list_projects" if a == "projects" else "list_workers"), {}
+
+
+def _g_pass(i):
+    if i.get("action") == "search":
+        return "pass_search", {"query": i.get("query") or "", "reason": i.get("reason") or ""}
+    return "pass_run", {"command": i.get("command") or "", "secrets": i.get("secrets") or [],
+                        "reason": i.get("reason") or "", "timeout_seconds": i.get("timeout_seconds") or 120,
+                        "background": i.get("background")}
+
+
+def _g_archive(i):
+    if i.get("action") == "ask":
+        return "recall_search", {"query": i.get("query") or "", "source": i.get("source"), "since": i.get("since"),
+                                 "until": i.get("until"), "agent": i.get("agent"), "thread": i.get("thread"),
+                                 "k": i.get("limit") or 8}
+    if i.get("action") == "thread":
+        return "archive_thread", {"thread_id": i.get("thread_id")}
+    if i.get("action") == "read":
+        return "archive_search", {"query": "", "file": i.get("file"), "offset": i.get("offset") or 0}
+    return "archive_search", {"query": i.get("query") or "", "file": None}
+
+
+STRICT_TOOL_MAX, STRICT_UNION_MAX = 20, 16  # API limits; exceeding either 400s every turn
+
+
+def _is_union(sch) -> bool:
+    return isinstance(sch, dict) and (isinstance(sch.get("type"), list) or "anyOf" in sch)
+
+
+def _union_params(sch) -> int:
+    """Count union-typed (type array / anyOf) parameters anywhere in a schema."""
+    if not isinstance(sch, dict):
+        return 0
+    n = 0
+    for v in (sch.get("properties") or {}).values():
+        n += _is_union(v) + _union_params(v)
+    n += _union_params(sch.get("items"))
+    return n
+
+
+def tool_limits(tools=None) -> tuple[int, int]:
+    strict = [t for t in (tools or TOOLS) if t.get("strict")]
+    return len(strict), sum(_union_params(t.get("input_schema")) for t in strict)
+
+
+_names = [t["name"] for t in TOOLS]
+assert len(_names) == len(set(_names)), f"duplicate tool names: {sorted({n for n in _names if _names.count(n) > 1})}"
+_ns, _nu = tool_limits()
+assert _ns <= STRICT_TOOL_MAX and _nu <= STRICT_UNION_MAX, \
+    f"strict tools {_ns}/{STRICT_TOOL_MAX}, union params in strict tools {_nu}/{STRICT_UNION_MAX}: the API will 400"
+
+COMPACT_MSGS = 50          # history limits; compaction starts at COMPACT_AT of either
+COMPACT_CHARS = 200_000
+COMPACT_AT = 0.6
+COMPACT_SAVE_TIMEOUT = 30  # seconds: transcript write+verify
+COMPACT_SUMMARY_TIMEOUT = 60
+COMPACT_TIMEOUT = 120      # whole background compaction
+COMPACT_BACKOFF = 300      # after a failed compaction, don't retry this key for 5 minutes
+
+GROUPED = {"memory": _g_memory, "workers": _g_workers, "pass": _g_pass, "archive": _g_archive}
+
+
+COMPACT_NOTICE = "-# Compacting my memory, back in a moment."
+COMPACT_DONE = "-# Done compacting."
+
+
+async def _safe(cb, text: str):
+    try:
+        await cb(text)
+    except Exception:
+        log.exception("notice send failed")
+
+
+def describe_tool(name: str, inp: dict) -> str:
+    """Short human label for a running tool call ('ssh web: systemctl status ...')."""
+    inp = inp or {}
+    arg = inp.get("host") or inp.get("action") or ""
+    detail = inp.get("command") or inp.get("query") or inp.get("task") or inp.get("path") or ""
+    s = name + (f" {arg}" if arg else "") + (f": {' '.join(str(detail).split())[:70]}" if detail else "")
+    return s
+
+
+def auto_ack_line(uses, enabled: bool) -> str:
+    """'-# On it: ssh web: uptime' for the first slow tool in a tool-only response, or '' (behaviour.auto_ack_tools,
+    behaviour.slow_tools). Quiet channels (DM/#inbox with discord.quiet_dm) pass enabled=False."""
+    if not (enabled and config.get("behaviour.auto_ack_tools")):
+        return ""
+    slow = set(config.get("behaviour.slow_tools") or [])
+    for u in uses:
+        if u.name in slow:
+            return "-# On it: " + describe_tool(u.name, u.input)
+    return ""
+
+
+class Brain:
+    def __init__(self):
+        self.bot = None  # set by bot.py
+        self.locks: dict[str, asyncio.Lock] = {}
+        self.failed: dict[str, bool] = {}  # key -> last turn ended in an error/safe-mode reply (bot shows ❌)
+        self._compacting: dict[str, asyncio.Task] = {}
+        self._compact_backoff: dict[str, float] = {}
+        self._splicing: set[str] = set()  # keys whose compaction is writing the result (holds the lock briefly)
+        self.activity: dict[str, str] = {}  # key -> what the running turn is doing now (for 'still working')
+        self._last_text: dict[str, str] = {}  # key -> all text the last turn said (promise capture)
+        self.inflight: dict[str, float] = {}  # key -> start time of the turn being processed (deploy waits on it)
+
+    # ---------- context ----------
+    def context_block(self, where: str) -> str:
+        now = av.now()
+        a = av.current()
+        mems = av.active_memories()
+        mem_lines = [av.describe(m) for m in mems][-int(config.get("memory.max_in_context") or 60):]
+        workers = [w.line() for w in manager.workers.values() if w.status != "stopped"][-12:]
+        try:
+            job_lines = jobs.context_lines()
+        except Exception:
+            job_lines = []
+        try:
+            prom = [proactive.promise_line(r) for r in proactive.open_promises()][-15:]
+        except Exception:
+            prom = []
+        return ("<context>\n"
+                f"now: {now.strftime('%A %Y-%m-%d %H:%M %Z')} ({now.isoformat(timespec='minutes')})\n"
+                f"where: {where}\n"
+                f"availability: {a.line()}\n"
+                f"{llm.budget_line()}\n"
+                "memories:\n" + ("\n".join(mem_lines) or "(none)") + "\n"
+                "workers:\n" + ("\n".join(workers) or "(none)") + "\n"
+                "background jobs:\n" + ("\n".join(job_lines) or "(none)") + "\n"
+                f"open promises (owed to {OWNER}):\n" + ("\n".join(prom) or "(none)") + "\n</context>")
+
+    # ---------- history ----------
+    def _load(self, key: str) -> list:
+        r = db.one("SELECT messages FROM history WHERE key=?", key)
+        return json.loads(r["messages"]) if r else []
+
+    def _save(self, key: str, msgs: list):
+        db.ex("INSERT INTO history(key,messages,updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+              "messages=excluded.messages, updated=excluded.updated", key, json.dumps(msgs), time.time())
+
+    # Compaction runs in the background after a turn, never on the reply path. It starts at 60% of the
+    # limits below, and every step is time-capped so a slow disk or a slow summary can't wedge anything.
+    def needs_compact(self, msgs: list) -> bool:
+        return len(msgs) >= COMPACT_MSGS * COMPACT_AT or len(json.dumps(msgs)) >= COMPACT_CHARS * COMPACT_AT
+
+    async def _maybe_compact(self, key: str, msgs: list) -> list:
+        """Return the compacted history (or `msgs` itself if small, or if the transcript can't be saved)."""
+        if not self.needs_compact(msgs):
+            return msgs
+        size = len(json.dumps(msgs))
+        # Save the FULL verbatim history before anything is dropped. If it can't be saved, don't compact:
+        # keep the history (and retry later) rather than lose it.
+        try:
+            path = await asyncio.wait_for(asyncio.to_thread(transcripts.save, key, msgs), COMPACT_SAVE_TIMEOUT)
+        except Exception as e:
+            log.critical("COMPACTION ABORTED for %s: transcript save failed, keeping full history (%d msgs, "
+                         "%d chars): %r", key, len(msgs), size, e)
+            db.audit("jarvis", "compact_aborted", f"{key}: {e!r}"[:500])
+            return msgs
+        log.info("saved pre-compaction transcript for %s: %s (%d msgs, %d chars)", key, path, len(msgs), size)
+        earlier = transcripts.carried_refs(msgs)
+        transcript = []
+        for m in msgs:
+            c = m["content"]
+            if isinstance(c, str):
+                transcript.append(f"{m['role']}: {c[:1500]}")
+            else:
+                for b in c:
+                    if b.get("type") == "text":
+                        transcript.append(f"{m['role']}: {b['text'][:1500]}")
+        try:
+            summary = await asyncio.wait_for(llm.quick(
+                f"Summarize this conversation between {OWNER} and {config.NAME} for {config.possessive(config.NAME)} own continuity: open threads, "
+                "decisions, promises, anything pending. Max 250 words.\n\n" + "\n".join(transcript)[-60000:]),
+                COMPACT_SUMMARY_TIMEOUT)
+        except Exception as e:
+            # the verbatim transcript is safe on disk, so compact anyway with a crude tail summary
+            log.warning("compaction summary failed for %s (%r); using the recent tail instead", key, e)
+            summary = "(automatic summary unavailable; most recent lines)\n" + "\n".join(
+                t[:300] for t in transcript[-12:])
+        db.audit("jarvis", "compact", f"{key} -> {path}")
+        refs = f"\n{transcripts.MARK}{path}" + (f"\nearlier transcripts: {' '.join(earlier)}" if earlier else "") + \
+            "\n(read with the archive tool: action read, file <name>)"
+        return [{"role": "user", "content": f"<earlier-conversation-summary>\n{summary}\n{refs}\n"
+                                            "</earlier-conversation-summary>"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Understood; continuing from there."}]}]
+
+    def schedule_compact(self, key: str) -> asyncio.Task | None:
+        """Start a background compaction of `key` unless one is running or one failed recently."""
+        t = self._compacting.get(key)
+        if t and not t.done():
+            return None
+        if time.time() < self._compact_backoff.get(key, 0):
+            return None
+        t = asyncio.create_task(self._compact_bg(key))
+        self._compacting[key] = t
+        return t
+
+    async def _compact_bg(self, key: str) -> bool:
+        """Compact a snapshot without holding the conversation lock, then splice: messages added by turns that
+        ran meanwhile are kept after the summary. Whole thing capped at COMPACT_TIMEOUT."""
+        t0 = time.time()
+        try:
+            snap = self._load(key)
+            if not self.needs_compact(snap):
+                return False
+            out = await asyncio.wait_for(self._maybe_compact(key, snap), COMPACT_TIMEOUT)
+            if out is snap:
+                self._compact_backoff[key] = time.time() + COMPACT_BACKOFF
+                return False
+            lock = self.locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                self._splicing.add(key)
+                try:
+                    cur = self._load(key)
+                    if cur[:len(snap)] != snap:
+                        log.warning("compaction of %s skipped: history changed underneath", key)
+                        return False
+                    self._save(key, out + cur[len(snap):])
+                finally:
+                    self._splicing.discard(key)
+            log.info("compacted %s in background: %d -> %d msgs in %.1fs", key, len(snap),
+                     len(out) + len(cur) - len(snap), time.time() - t0)
+            return True
+        except Exception as e:
+            log.error("background compaction of %s failed after %.1fs: %r", key, time.time() - t0, e)
+            self._compact_backoff[key] = time.time() + COMPACT_BACKOFF
+            return False
+
+    # ---------- main entry ----------
+    def compacting(self, key: str) -> bool:
+        t = self._compacting.get(key)
+        return bool(t and not t.done())
+
+    async def handle(self, key: str, text: str, where: str, on_progress=None, on_notice=None,
+                     auto_ack: bool = False) -> str:
+        """on_progress(text): awaited with the acknowledgement/what-I'm-doing text the model writes alongside
+        tool calls, so the owner sees it before the tools run. If the final text was already sent that way, the
+        return value is "" (nothing more to send)."""
+        lock = self.locks.setdefault(key, asyncio.Lock())
+        self.activity[key] = "waiting for the previous message to finish" if lock.locked() else "thinking"
+        # Compaction holds the lock only for its final splice (a DB read+write). If a reply would wait on it,
+        # say so (on_notice) and say when it's done; otherwise the reply runs on the existing history.
+        waited_on_compact = lock.locked() and key in self._splicing
+        if waited_on_compact and on_notice:
+            await _safe(on_notice, COMPACT_NOTICE)
+        async with lock:
+            if waited_on_compact and on_notice:
+                await _safe(on_notice, COMPACT_DONE)
+            self.inflight[key] = time.time()
+            try:
+                reply = await self._turn(key, text, where, on_progress, auto_ack)
+                try:
+                    proactive.capture_promises(self._last_text.get(key, ""), key)
+                except Exception:
+                    log.debug("promise capture failed", exc_info=True)
+                return reply
+            finally:
+                self.inflight.pop(key, None)
+                self.activity.pop(key, None)
+                if self.needs_compact(self._load(key)):
+                    self.schedule_compact(key)  # background; never delays this or the next reply
+
+    async def _turn(self, key: str, text: str, where: str, on_progress, auto_ack: bool = False) -> str:
+        msgs = self._load(key)
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": self.context_block(where)},
+            {"type": "text", "text": text}]})
+        final = ""
+        sent: set[str] = set()
+        acked = False
+        self.failed[key] = False
+        try:
+            for _ in range(int(config.get("models.max_tool_rounds") or 14)):
+                kw = dict(model=config.BRAIN_MODEL, max_tokens=8000, system=SYSTEM, tools=TOOLS,
+                          messages=msgs, cache_control={"type": "ephemeral"}, output_config={"effort": config.get("models.effort") or "low"},
+                          # history survives prompt/tool changes: stale thinking blocks are dropped, not 400
+                          thinking={"type": "adaptive",
+                                    "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+                          betas=["thinking-binding-controls-2026-08-01"])
+                self.activity[key] = "thinking"
+                try:
+                    resp = await llm.create(**kw)
+                except Exception as e:
+                    if "thinking" not in str(e).lower():
+                        raise
+                    log.warning("thinking-binding error, stripping thinking blocks from history: %s", str(e)[:200])
+                    for m in msgs:
+                        if m["role"] == "assistant" and isinstance(m["content"], list):
+                            m["content"] = [b for b in m["content"] if b.get("type") not in ("thinking", "redacted_thinking")] \
+                                or [{"type": "text", "text": "(ok)"}]
+                    kw["messages"] = msgs
+                    resp = await llm.create(**kw)
+                content = [b.model_dump(exclude_none=True) for b in resp.content]
+                msgs.append({"role": "assistant", "content": content})
+                texts = [b.text for b in resp.content if b.type == "text"]
+                if texts:
+                    final = "\n".join(t.strip() for t in texts if t.strip())
+                if resp.stop_reason == "refusal":
+                    final = final or "I can't help with that one."
+                    break
+                if resp.stop_reason == "pause_turn":
+                    continue
+                uses = [b for b in resp.content if b.type == "tool_use"]
+                if not uses:
+                    break
+                if on_progress and texts and final and final not in sent:
+                    sent.add(final)
+                    try:
+                        await on_progress(final)
+                    except Exception:
+                        log.exception("progress send failed")
+                elif on_progress and not texts and not acked and auto_ack_line(uses, auto_ack):
+                    # ack-first, enforced: the model went straight to a slow tool without saying so
+                    acked = True
+                    try:
+                        await on_progress(auto_ack_line(uses, auto_ack))
+                    except Exception:
+                        log.exception("auto-ack send failed")
+                self.activity[key] = "; ".join(describe_tool(u.name, u.input) for u in uses)[:200]
+                results = await asyncio.gather(*(self._run_tool(u.name, u.input, key) for u in uses))
+                msgs.append({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": u.id, "content": r[:12000],
+                     **({"is_error": True} if r.startswith("ERROR") else {})}
+                    for u, r in zip(uses, results)]})
+        except llm.BudgetExceeded as e:
+            self.failed[key] = True
+            final = (f"My API budget is spent ({e}). I'm in safe mode: I can still relay to workers "
+                     "and they run on your subscription.")
+        except Exception as e:
+            log.exception("brain failure")
+            self.failed[key] = True
+            final = f"Something went wrong on my side: {type(e).__name__}: {str(e)[:300]}"
+            msgs = msgs[:-1] if msgs and msgs[-1]["role"] == "user" else msgs
+            # drop a dangling unanswered tool_use to keep history valid
+            while msgs and msgs[-1]["role"] == "assistant" and any(
+                    b.get("type") == "tool_use" for b in (msgs[-1]["content"] if isinstance(msgs[-1]["content"], list) else [])):
+                msgs.pop()
+            if msgs and msgs[-1]["role"] == "user":
+                msgs.pop()
+        self._save(key, msgs)
+        self._last_text[key] = "\n".join(sent | ({final} if final else set()))
+        if final and final in sent:
+            return ""
+        return final or "Done."
+
+    # ---------- tools ----------
+    async def _run_tool(self, name: str, inp: dict, key: str) -> str:
+        try:
+            return await self._tool(name, inp, key)
+        except Exception as e:
+            log.exception("tool %s failed", name)
+            return f"ERROR: {type(e).__name__}: {e}"
+
+    async def _tool(self, name: str, inp: dict, key: str) -> str:
+        db.audit("brain", f"tool:{name}", json.dumps(inp)[:1000])
+        if name in GROUPED:
+            name, inp = GROUPED[name](inp)
+        if name == "remember":
+            exp = av.parse_time(inp.get("expires"))
+            ttl = float(config.get("memory.note_default_ttl_hours") or 0)
+            if inp["kind"] == "note" and exp is None and ttl > 0:  # notes are short-lived by definition
+                exp = time.time() + ttl * 3600
+            mid = av.remember(inp["kind"], inp["text"], exp, source=key)
+            return f"stored #{mid}" + (f" (expires {av.fmt_ts(exp)})" if exp else "")
+        if name == "set_directive":
+            mid = av.add_directive(inp["mode"], inp["description"], av.parse_time(inp.get("start")),
+                                   av.parse_time(inp.get("end")), inp.get("rrule") or None,
+                                   inp.get("duration_minutes"), inp.get("break_through") or "none", source=key)
+            return f"directive #{mid} set. Current availability now: {av.current().line()}"
+        if name == "list_memories":
+            rows = av.active_memories(inp.get("kind") or None)
+            return "\n".join(av.describe(r) for r in rows) or "(none)"
+        if name == "forget":
+            return "forgotten" if av.forget(int(inp["id"])) else "no such active memory"
+        if name == "list_projects":
+            return await list_projects()
+        if name == "list_workers":
+            return "\n".join(w.line() for w in manager.workers.values()) or "(no workers)"
+        if name == "stop_worker":
+            w = manager.get(inp["worker_id"])
+            if not w:
+                return "ERROR: no such worker"
+            await w.stop()
+            return f"{w.id} stopped"
+        if name == "send_to_worker":
+            w = manager.get(inp["worker_id"])
+            if not w:
+                return "ERROR: no such worker"
+            await w.send(inp["text"])
+            return f"sent to {w.id}"
+        if name == "start_planner":
+            return await self.bot.open_worker("planner", inp["project"], inp["cwd"], inp["brief"], None)
+        if name == "start_builder":
+            return await self.bot.open_worker("builder", inp["project"], inp["cwd"], inp["task"], inp.get("thread_id"))
+        if name == "run_shell":
+            t = max(5, min(int(inp.get("timeout_seconds") or 60), 900))
+            return await jobs.run("run_shell", inp["command"], run_shell(inp["command"], t), key, t,
+                                  inp.get("background"))
+        if name == "job_status":
+            return jobs.status_text(inp.get("job_id") or None, inp.get("action") or "status")
+        if name == "pass_search":
+            from . import pass_vault
+            return await pass_vault.search(inp["query"], inp["reason"])
+        if name == "pass_run":
+            from . import pass_vault
+            refs = {x["env"]: x["ref"] for x in inp["secrets"]}
+            t = max(5, min(int(inp.get("timeout_seconds") or 120), 900))
+            return await jobs.run("pass_run", inp["command"],
+                                  pass_vault.run_with_secrets(inp["command"], refs, inp["reason"], t), key, t,
+                                  inp.get("background"))
+        if name == "proxmox":
+            return await proxmox_call(inp["method"], inp["path"], inp.get("params_json") or "{}")
+        if name == "ssh":
+            t = max(5, min(int(inp.get("timeout_seconds") or 120), 1800))
+            return await jobs.run("ssh", f"{inp['host']}: {inp['command']}",
+                                  ssh_access.run(inp["host"], inp["command"], t), key, t, inp.get("background"))
+        if name == "sunshine":
+            a = inp["action"]
+            if a == "api":
+                return await sunshine.call(inp.get("method") or "GET", inp.get("path") or "/", inp.get("body") or "")
+            if a == "status":
+                return await sunshine.status()
+            if a == "restart":
+                return await sunshine.restart()
+            if a == "wake_display":
+                return await sunshine.wake_display()
+            return "ERROR: bad action"
+        if name == "self_evolve":
+            task = prompts.self_evolve_brief() + "\n\nCapability to add:\n" + inp["task"]
+            return await self.bot.open_worker("builder", config.NAME.lower(), config.get("self_evolve.repo"), task, None)
+        if name == "community":
+            h, a = self.bot.community, inp["action"]
+            if a in ("pause", "resume"):
+                db.kv_set("community_paused", a == "pause")
+            elif a == "drain":
+                await h.drain()
+            return h.status()
+        if name == "recall_search":
+            from . import recall
+            return await asyncio.to_thread(recall.search, inp.get("query") or "", inp.get("k") or 8, inp.get("source"),
+                                           inp.get("since"), inp.get("until"), inp.get("agent"), inp.get("thread"))
+        if name == "archive_search":
+            from . import threads
+            if inp.get("file"):
+                return threads.read(inp["file"], inp.get("offset") or 0)
+            return threads.search(inp.get("query") or "")
+        if name == "archive_thread":
+            t = await self.bot.get_thread(int(inp["thread_id"]))
+            if not t:
+                return "ERROR: no such thread"
+            return "archived to " + await self.bot.archive_project_thread(t, "on request")
+        if name == "promise_add":
+            pid = proactive.promise_add(inp["text"], av.parse_time(inp.get("due")), source=key)
+            return f"promise P{pid} recorded; the proactive loop checks it until you resolve it"
+        if name == "promise_list":
+            return "\n".join(proactive.promise_line(r) for r in proactive.open_promises()) or "(no open promises)"
+        if name == "promise_resolve":
+            if inp.get("id") is None:
+                return "ERROR: id required"
+            return "resolved" if proactive.promise_resolve(int(inp["id"]), inp.get("note") or "", inp["status"]) \
+                else "ERROR: no such open promise"
+        if name == "proactive_audit":
+            a = await proactive.audit(manager)
+            return a.report()
+        if name == "mark_project":
+            pkey = proactive.mark_project(inp["project"], inp["state"])
+            out = f"{pkey} marked {inp['state']}"
+            if inp["state"] == "done":
+                from . import threads
+                tid = threads.thread_for(pkey)
+                t = await self.bot.get_thread(tid) if tid else None
+                if t:
+                    out += "; thread archived to " + await self.bot.archive_project_thread(t, "project done")
+            return out
+        if name == "notify":
+            await self.bot.deliver(inp["text"], inp["urgency"])
+            return "delivered (routed by availability)"
+        return f"ERROR: unknown tool {name}"
+
+    # ---------- worker questions ----------
+    async def try_autoanswer(self, worker_line: str, question: str, options: list[str]) -> str | None:
+        """Answer a worker's question from memory if it is clearly covered; else None."""
+        mems = "\n".join(av.describe(m) for m in av.active_memories() if m["kind"] != "directive")
+        if not mems:
+            return None
+        if not config.get("behaviour.autoanswer_from_memory"):
+            return None
+        prompt = (f"A Claude Code worker ({worker_line}) asks {OWNER}:\n{question}\nOptions: {options or 'free text'}\n\n"
+                  f"{config.possessive(OWNER)} stored facts, preferences and grants:\n{mems}\n\n"
+                  "If these memories clearly and specifically settle the question, reply exactly 'ANSWER: <answer>'. "
+                  "If not clearly settled, reply exactly 'ASK'. Do not guess.")
+        try:
+            out = await llm.quick(prompt, model=config.BRAIN_MODEL, max_tokens=600)
+        except Exception:
+            return None
+        return out[7:].strip() if out.startswith("ANSWER:") else None
+
+
+def _list_projects_cmd() -> str:
+    roots = " ".join((r.rstrip("/") + "/*") for r in (config.get("workers.project_roots") or ["~"]))
+    return (f"for d in {roots}; do [ -d \"$d/.git\" ] || continue\n"
+            "echo \"$d — $(git -C \"$d\" log -1 --format='%cr: %s' 2>/dev/null | cut -c1-100)\"; done")
+
+
+async def list_projects() -> str:
+    _, out = await host.sh(_list_projects_cmd(), 30)
+    lines = [config.tilde(l) for l in out.splitlines() if l.strip()]
+    w = [x.line() for x in manager.workers.values() if x.status != "stopped"]
+    return "\n".join(lines) + ("\n\nworkers:\n" + "\n".join(w) if w else "")
+
+
+async def proxmox_call(method: str, path: str, params_json: str) -> str:
+    import aiohttp
+    url, tid, sec = (os.environ.get(k, "") for k in ("PROXMOX_URL", "PROXMOX_TOKEN_ID", "PROXMOX_TOKEN_SECRET"))
+    if not (url and tid and sec):
+        return "ERROR: Proxmox token not configured"
+    try:
+        params = json.loads(params_json) if params_json.strip() else {}
+        assert isinstance(params, dict)
+    except Exception:
+        return "ERROR: params_json must be a JSON object"
+    db.audit("brain", "proxmox", f"{method} {path} {json.dumps(params)[:300]}")
+    path = "/" + path.lstrip("/")
+    if path.startswith("/api2/json"):
+        path = path[len("/api2/json"):]
+    hdr = {"Authorization": f"PVEAPIToken={tid}={sec}"}
+    kw = {"params": {k: str(v) for k, v in params.items()}} if method in ("GET", "DELETE") else {"data": params}
+    try:
+        async with aiohttp.ClientSession(headers=hdr) as s:
+            async with s.request(method, url.rstrip("/") + "/api2/json" + path,
+                                 ssl=None if config.get("proxmox.verify_tls") else False,
+                                 timeout=aiohttp.ClientTimeout(total=60), **kw) as r:
+                text = await r.text()
+                status = r.status
+    except Exception as e:
+        return f"ERROR: {type(e).__name__}: {e}"
+    if status in (401, 403):
+        text = f"(permission denied; the token's scope doesn't cover this) {text}"
+    if len(text) > 8000:
+        text = text[:8000] + "…[truncated]"
+    return f"HTTP {status}\n{text}"
+
+
+async def run_shell(cmd: str, timeout: int) -> str:
+    db.audit("brain", "shell", cmd)
+    rc, text = await host.sh(cmd, timeout)
+    if rc == 124 and text.startswith("(timed out"):
+        return text
+    if len(text) > 6000:
+        text = text[:2500] + "\n…[truncated]…\n" + text[-3300:]
+    return f"exit {rc}\n{text}"
+
+
+brain = Brain()

@@ -1,0 +1,360 @@
+"""Claude Code workers on the subscription (the `claude` CLI), one long-lived process per worker.
+
+Each worker speaks stream-json on stdin/stdout, so the owner's messages can be fed in at any time. Output is
+relayed to the worker's Discord thread through a `sink` (set by the bot). Sessions are resumable: if the
+process dies or Jarvis restarts, the next message starts it again with --resume.
+"""
+import asyncio
+import json
+import re
+import logging
+import os
+import secrets
+import time
+import uuid
+from pathlib import Path
+
+from . import config, db, prompts
+
+log = logging.getLogger("jarvis.workers")
+QUICK_EXIT_S = 30  # a nonzero exit this soon after start is a launch failure: restart automatically
+
+class Sink:
+    """Interface the bot implements."""
+    async def worker_text(self, w: "Worker", text: str): ...
+    async def worker_tools(self, w: "Worker", lines: list[str]): ...
+    async def worker_result(self, w: "Worker", result: str, cost: float): ...
+    async def worker_exit(self, w: "Worker", rc: int, err: str): ...
+
+
+def _tool_line(block: dict) -> str:
+    name = block.get("name", "?")
+    inp = block.get("input") or {}
+    if name == "Bash":
+        arg = inp.get("description") or inp.get("command", "")
+    elif name in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        arg = inp.get("file_path", "")
+        arg = config.tilde(arg)
+    elif name in ("Grep", "Glob"):
+        arg = inp.get("pattern", "")
+    elif name in ("WebFetch", "WebSearch"):
+        arg = inp.get("url") or inp.get("query", "")
+    elif name == "TodoWrite":
+        todos = inp.get("todos") or []
+        act = [t.get("content", "") for t in todos if t.get("status") == "in_progress"]
+        arg = ("now: " + act[0]) if act else f"{len(todos)} todos"
+    elif name.startswith("mcp__jarvis__"):
+        return ""  # surfaced separately
+    else:
+        arg = json.dumps(inp)[:80]
+    arg = " ".join(str(arg).split())
+    return f"`{name}` {arg[:110]}"
+
+
+class Worker:
+    def __init__(self, row):
+        self.id: str = row["id"]
+        self.project: str = row["project"]
+        self.cwd: str = row["cwd"]
+        self.kind: str = row["kind"]
+        self.session_id: str = row["session_id"]
+        self.thread_id: int = row["thread_id"]
+        self.task: str = row["task"] or ""
+        self.turns: int = row["turns"] or 0
+        self.proc: asyncio.subprocess.Process | None = None
+        self.busy = False
+        # A session exists once the process was ever launched (status leaves 'new'), even with 0 finished
+        # turns: a restart mid-first-turn must --resume it; --session-id on an existing session exits rc=1.
+        self.started_once = bool(row["turns"]) or (row["status"] or "new") != "new"
+        self.started_at = 0.0
+        self.last_input: str | None = None  # last message sent, re-sent if the process dies right at start
+        self._quick_retries = 0
+        self._reader: asyncio.Task | None = None
+        self._tool_buf: list[str] = []
+        self._last_flush = time.time()
+        self.extra_dirs: list[str] = []
+        self.last_activity = time.time()
+
+    @property
+    def status(self) -> str:
+        r = db.one("SELECT status FROM workers WHERE id=?", self.id)
+        return r["status"] if r else "gone"
+
+    def set_status(self, s: str):
+        db.ex("UPDATE workers SET status=? WHERE id=?", s, self.id)
+
+    def line(self) -> str:
+        r = db.one("SELECT * FROM workers WHERE id=?", self.id)
+        live = "running" if self.busy else ("idle" if self.proc and self.proc.returncode is None else "stopped")
+        last = " ".join((r["last_result"] or "").split())[:160]
+        return (f"{self.id} [{self.kind}] {self.project} ({config.tilde(self.cwd)}) — {live}, "
+                f"{r['turns']} turns, thread_id {self.thread_id} — task: {self.task[:80]}"
+                + (f" — last: {last}" if last else ""))
+
+    # ---- process
+    def _mcp_cfg_dict(self) -> dict:
+        if config.WORKER_HOST:
+            py, root = f"{config.REMOTE_JARVIS_DIR}/.venv/bin/python", config.REMOTE_JARVIS_DIR
+        else:
+            py, root = os.sys.executable, str(Path(__file__).resolve().parent.parent)
+        feats = [f for f, on in (("ssh", config.enabled("ssh")), ("sunshine", config.enabled("sunshine"))) if on]
+        env = {"JARVIS_WORKER_ID": self.id, "JARVIS_API_PORT": str(config.API_PORT), "PYTHONPATH": root,
+               "JARVIS_OWNER": config.OWNER, "JARVIS_NAME": config.NAME, "JARVIS_MCP_FEATURES": ",".join(feats)}
+        if config.WORKER_API_URL:
+            env["JARVIS_API_URL"] = config.WORKER_API_URL
+        if config.API_TOKEN:
+            env["JARVIS_API_TOKEN"] = config.API_TOKEN
+        servers = {"jarvis": {"command": py, "args": ["-m", "jarvis.worker_mcp"], "env": env}}
+        dm = config.get("workers.desktop_mcp") or {}
+        if self.kind == "builder" and dm.get("enabled") and dm.get("command"):
+            # optional desktop-control MCP for builders (e.g. kwin-mcp via deploy/kwin-mcp-jarvis)
+            servers[dm.get("name") or "desktop"] = {"command": config.expand(dm["command"]),
+                                                    "args": [str(x) for x in dm.get("args") or []]}
+        return {"mcpServers": servers}
+
+    def _mcp_config(self) -> str:
+        p = config.WORK / f"{self.id}-mcp.json"
+        p.write_text(json.dumps(self._mcp_cfg_dict()))
+        if config.WORKER_HOST:
+            return f"/tmp/jarvis-{self.id}-mcp.json"  # written remotely in ensure_running
+        return str(p)
+
+    def _cmd(self) -> list[str]:
+        if self.kind == "planner":
+            plan_path = str(Path(self.cwd) / "PLAN.md")
+            sysp = prompts.planner_prompt(plan_path)
+        else:
+            sysp = prompts.builder_prompt()
+        claude = "claude" if config.WORKER_HOST else config.CLAUDE_BIN
+        cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose", "--model", config.WORKER_MODEL, "--permission-mode", "bypassPermissions",
+               "--mcp-config", self._mcp_config(), "--append-system-prompt", sysp,
+               "-n", f"{config.NAME.lower()}-{self.project}-{self.kind}"]
+        cmd += ["--resume", self.session_id] if self.started_once else ["--session-id", self.session_id]
+        for d in self.extra_dirs:
+            cmd += ["--add-dir", d]
+        return cmd
+
+    async def ensure_running(self):
+        if self.proc and self.proc.returncode is None:
+            return
+        env = dict(os.environ)
+        env.pop("ANTHROPIC_API_KEY", None)  # workers use the subscription login, never the capped API key
+        env["MCP_TOOL_TIMEOUT"] = str(7 * 24 * 3600 * 1000)
+        env["JARVIS_WORKER_ID"] = self.id
+        if config.WORKER_HOST:
+            import shlex
+            cfg = json.dumps(self._mcp_cfg_dict())
+            # A Jarvis restart kills the ssh link but not the remote claude, which keeps working orphaned (its
+            # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
+            # survivor holding this session first.
+            remote = (f"{reap_cmd(self.session_id)}; "
+                      f"mkdir -p {shlex.quote(self.cwd)} && umask 077 && printf %s {shlex.quote(cfg)} > "
+                      f"/tmp/jarvis-{self.id}-mcp.json && cd {shlex.quote(self.cwd)} && "
+                      f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} exec "
+                      + " ".join(shlex.quote(c) for c in self._cmd()))
+            argv, run_cwd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", config.WORKER_HOST, remote], None
+        else:
+            Path(self.cwd).mkdir(parents=True, exist_ok=True)
+            argv, run_cwd = self._cmd(), self.cwd
+        self.proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=run_cwd, env=env, limit=64 * 1024 * 1024,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        self.started_once = True
+        self.started_at = time.time()
+        self._reader = asyncio.create_task(self._read_loop())
+        self.set_status("idle")
+        log.info("worker %s started pid=%s", self.id, self.proc.pid)
+
+    async def send(self, text: str):
+        await self.ensure_running()
+        msg = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+        self.last_input = text
+        self.proc.stdin.write((json.dumps(msg) + "\n").encode())
+        await self.proc.stdin.drain()
+        self.busy = True
+        self.set_status("running")
+        db.audit("jarvis", "worker_send", f"{self.id}: {text[:300]}")
+
+    async def stop(self):
+        if self.proc and self.proc.returncode is None:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(self.proc.wait(), 5)
+            except asyncio.TimeoutError:
+                self.proc.terminate()
+                try:
+                    await asyncio.wait_for(self.proc.wait(), 10)
+                except asyncio.TimeoutError:
+                    self.proc.kill()
+        self.busy = False
+        self.set_status("stopped")
+        db.kv_set("last_deliberate_stop", time.time())  # the proactive loop never auto-resumes these
+
+    async def suspend(self):
+        """Free the process while idle; the session resumes on the next message (status stays 'idle')."""
+        if self.proc and self.proc.returncode is None and not self.busy:
+            try:
+                self.proc.stdin.close()
+                await asyncio.wait_for(self.proc.wait(), 10)
+            except Exception:
+                self.proc.terminate()
+            self.set_status("idle")
+            log.info("worker %s suspended (idle)", self.id)
+
+    async def interrupt(self):
+        """Hard stop of the current turn; the session can be resumed with the next message."""
+        if self.proc and self.proc.returncode is None:
+            self.proc.terminate()
+        self.busy = False
+
+    async def _flush_tools(self, force=False):
+        if self._tool_buf and (force or time.time() - self._last_flush > 25 or len(self._tool_buf) >= 12):
+            lines, self._tool_buf = self._tool_buf, []
+            self._last_flush = time.time()
+            await manager.sink.worker_tools(self, lines)
+
+    async def _read_loop(self):
+        proc = self.proc
+        assert proc and proc.stdout
+        while True:
+            try:
+                raw = await proc.stdout.readline()
+            except Exception as e:  # line too long etc.
+                log.warning("worker %s read error %s", self.id, e)
+                continue
+            if not raw:
+                break
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            t = ev.get("type")
+            self.last_activity = time.time()
+            try:
+                if t == "assistant":
+                    for b in ev.get("message", {}).get("content", []):
+                        if b.get("type") == "text" and b.get("text", "").strip():
+                            await self._flush_tools(force=True)
+                            await manager.sink.worker_text(self, b["text"].strip())
+                        elif b.get("type") == "tool_use":
+                            ln = _tool_line(b)
+                            if ln:
+                                self._tool_buf.append(ln)
+                    await self._flush_tools()
+                elif t == "result":
+                    await self._flush_tools(force=True)
+                    self.busy = False
+                    self._quick_retries = 0
+                    self.turns += 1
+                    cost = float(ev.get("total_cost_usd") or 0)
+                    res = ev.get("result") or ""
+                    db.ex("UPDATE workers SET turns=?, last_result=?, cost_usd=?, status='idle' WHERE id=?",
+                          self.turns, res[:4000], cost, self.id)
+                    await manager.sink.worker_result(self, res, cost)
+            except Exception:
+                log.exception("worker %s event handling failed", self.id)
+        rc = await proc.wait()
+        err = ""
+        if proc.stderr:
+            try:
+                err = (await asyncio.wait_for(proc.stderr.read(), 2)).decode(errors="replace")[-1500:]
+            except Exception:
+                pass
+        was_busy, self.busy = self.busy, False
+        if self.status not in ("stopped", "idle"):
+            self.set_status("exited")
+        log.info("worker %s exited rc=%s", self.id, rc)
+        if rc in (0, -15, None):
+            return
+        log.error("worker %s exited rc=%s after %.0fs; stderr:\n%s", self.id, rc, time.time() - self.started_at,
+                  err.strip() or "(empty)")
+        if self.should_quick_restart(rc):
+            self._quick_retries += 1
+            # flip --session-id/--resume if the session state disagreed with what we assumed
+            if re.search(r"already in use|No conversation found|session.*not found", err, re.I):
+                self.started_once = "already in use" in err
+            log.warning("worker %s died %.0fs after start; auto-restart %d (resume=%s)", self.id,
+                        time.time() - self.started_at, self._quick_retries, self.started_once)
+            await asyncio.sleep(2)
+            try:
+                if was_busy and self.last_input and self.status != "stopped":
+                    await self.send(self.last_input)
+                    return
+            except Exception:
+                log.exception("worker %s auto-restart failed", self.id)
+        await manager.sink.worker_exit(self, rc, err)
+
+    def should_quick_restart(self, rc) -> bool:
+        """Auto-restart a worker whose process failed (rc!=0) within QUICK_EXIT_S of starting, at most twice."""
+        return (rc not in (0, -15, None) and time.time() - self.started_at < QUICK_EXIT_S
+                and self._quick_retries < 2 and self.status != "stopped")
+
+
+def reap_cmd(session_id: str) -> str:
+    """Shell snippet: TERM (then KILL) every `claude` process whose argv holds this session id."""
+    sid = re.sub(r"[^0-9a-fA-F-]", "", session_id)
+    if len(sid) < 8:  # never match broadly
+        return "true"
+    return (f"for p in $(pgrep -x claude); do grep -qa -- {sid} /proc/$p/cmdline 2>/dev/null && "
+            f"{{ echo jarvis-reap $p >&2; kill $p; }}; done; for i in 1 2 3 4 5 6 7 8 9 10; do "
+            f"s=; for p in $(pgrep -x claude); do grep -qa -- {sid} /proc/$p/cmdline 2>/dev/null && s=$p; done; "
+            f"[ -z \"$s\" ] && break; sleep 0.5; done; [ -n \"$s\" ] && kill -9 $s; true")
+
+
+def _reap_local(session_id: str) -> None:
+    import subprocess
+    subprocess.run(["bash", "-c", reap_cmd(session_id)], capture_output=True, timeout=15)
+
+
+class Manager:
+    def __init__(self):
+        self.workers: dict[str, Worker] = {}
+        self.sink: Sink = Sink()
+
+    def load(self):
+        # workers mid-turn when Jarvis went down: the proactive loop resumes them once their session is free
+        cut = {r["id"]: time.time() for r in db.q("SELECT id FROM workers WHERE status='running'")}
+        if cut:
+            db.kv_set("interrupted_workers", {**(db.kv_get("interrupted_workers", {}) or {}), **cut})
+        for r in db.q("SELECT * FROM workers WHERE status NOT IN ('stopped','gone')"):
+            w = Worker(r)
+            self.workers[w.id] = w
+            db.ex("UPDATE workers SET status='idle' WHERE id=?", w.id)
+
+    def create(self, project: str, cwd: str, kind: str, thread_id: int, task: str,
+               extra_dirs: list[str] | None = None) -> Worker:
+        wid = "w" + secrets.token_hex(2)
+        db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
+              "VALUES(?,?,?,?,?,?,?,?,?,0)", wid, project, cwd, kind, str(uuid.uuid4()), thread_id, "new",
+              time.time(), task)
+        w = Worker(db.one("SELECT * FROM workers WHERE id=?", wid))
+        w.extra_dirs = extra_dirs or []
+        self.workers[wid] = w
+        db.audit("jarvis", "worker_create", f"{wid} {kind} {project} {cwd}")
+        return w
+
+    def by_thread(self, thread_id: int) -> Worker | None:
+        live = [w for w in self.workers.values() if w.thread_id == thread_id and w.status not in ("stopped", "gone")]
+        return live[-1] if live else None
+
+    def get(self, wid: str) -> Worker | None:
+        return self.workers.get(wid)
+
+    def busy_in(self, cwd: str) -> list[Worker]:
+        return [w for w in self.workers.values() if w.cwd == cwd and w.busy]
+
+    async def suspend_idle(self, after_s: int = 1800):
+        for w in list(self.workers.values()):
+            if w.proc and w.proc.returncode is None and not w.busy and time.time() - w.last_activity > after_s:
+                await w.suspend()
+
+    async def stop_all(self):
+        for w in list(self.workers.values()):
+            await w.stop()
+
+
+manager = Manager()

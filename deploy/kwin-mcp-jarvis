@@ -1,0 +1,9 @@
+#!/bin/bash
+# kwin-mcp for Jarvis workers started over ssh: borrow the live Plasma session's env so session_connect
+# reaches the real desktop (session_start still makes an isolated virtual one).
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+while IFS='=' read -r k v; do
+  case "$k" in WAYLAND_DISPLAY|DISPLAY) [ -z "${!k}" ] && export "$k=$v";; esac
+done < <(systemctl --user show-environment 2>/dev/null)
+exec "${KWIN_MCP_BIN:-$HOME/.local/bin/kwin-mcp}" "$@"

@@ -1,0 +1,18 @@
+[Unit]
+Description=Jarvis orchestrator (Discord brain + Claude Code workers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/jarvis
+ExecStart=%h/jarvis/.venv/bin/jarvis
+Restart=always
+RestartSec=10
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Environment=PYTHONUNBUFFERED=1
+# workers must outlive nothing: stopping Jarvis stops its workers (sessions stay resumable)
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

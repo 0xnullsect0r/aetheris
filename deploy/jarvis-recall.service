@@ -1,0 +1,16 @@
+[Unit]
+Description=Jarvis long-term memory: incremental reindex (all conversations, transcripts, agents, docs)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/jarvis
+ExecStart=%h/jarvis/.venv/bin/jarvis-recall index
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=2
+Environment=JARVIS_RECALL_THREADS=4
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=200%
+TimeoutStartSec=3h

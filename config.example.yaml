@@ -1,0 +1,179 @@
+# Jarvis configuration. Copy to ~/.config/jarvis/config.yaml (or ./config.yaml, or point JARVIS_CONFIG at it).
+# Everything here is optional: missing keys fall back to the defaults in jarvis/config.py (shown below).
+# Secrets do NOT go here; they go in the .env file (see .env.example).
+# Free-text fields may use {name}, {owner}, {Owner}, {owner_possessive} and {workstation}.
+# Check your settings with:  python -m jarvis.config check     (and `show` to print the merged result)
+
+assistant:
+  name: Jarvis                     # what it calls itself (also the Discord category / voice channel defaults)
+  persona: "a calm, dry, capable British butler-engineer: brief, warm, a little wry, never fawning"
+  wake_word: jarvis                # in project threads, "jarvis, ..." talks to the brain instead of the worker
+
+owner:
+  name: Alex                       # how the assistant refers to you
+  full_name: ""
+  timezone: America/Los_Angeles    # IANA zone; all relative times ("in an hour") resolve here
+  about: ""                        # optional: who you are and how you like to work (goes into the prompt)
+
+environment:
+  # Free text about your machines and services, injected into the system prompt. Be concrete: what runs where,
+  # what must never be restarted without asking, where the assistant itself runs.
+  description: |
+    The workstation runs Linux; workers and run_shell run there. A small homelab hosts the websites.
+  # Extra standing rules, one per item, appended to the prompt.
+  standing_rules:
+    - "Never restart the database server during business hours without asking."
+
+discord:
+  category: Jarvis                 # created on first start, with the channels below
+  channels: {inbox: inbox, projects: projects, audit: audit}
+  voice_channel: "{name} Voice"
+  bridged_channels: []             # channel ids owned by another bridge bot: only wake-word messages reach the brain
+  quiet_dm: true                   # DM/#inbox show only the typing indicator (no status lines or reactions)
+
+models:
+  brain: claude-sonnet-5-5         # the always-on router (API key, capped)
+  small: claude-haiku-5-5          # cheap jobs: summaries, triage
+  effort: low
+  max_tool_rounds: 14
+
+budget:                            # hard caps, enforced in code before every API call
+  daily_usd: 5
+  monthly_usd: 50
+
+workers:                           # Claude Code workers (the `claude` CLI, on your subscription)
+  host: ""                         # ssh alias of the machine that runs workers; "" = the brain's own machine
+  host_label: the workstation      # what to call that machine in messages
+  remote_dir: ~/jarvis             # a checkout of this repo on the worker host (its venv runs the worker MCP)
+  claude_bin: ~/.local/bin/claude
+  model: opus
+  project_roots: ["~", "~/Projects"]   # where `workers action=projects` and long-term memory look for git repos
+  new_project_root: ~/Projects
+  idle_suspend_minutes: 30         # idle worker processes are stopped; the session resumes on the next message
+  builder_notes: ""                # appended to every builder's system prompt
+  desktop_mcp:                     # optional desktop-control MCP server for builders
+    enabled: false
+    name: kwin
+    command: ~/.local/bin/kwin-mcp-jarvis   # see deploy/kwin-mcp-jarvis (KDE Plasma / KWin)
+    args: ["--screenshot-images", "--screenshot-max-edge", "1600"]
+    notes: ""
+
+api:                               # the brain's HTTP API, used by the workers' MCP server
+  host: 127.0.0.1                  # bind address; anything but loopback requires JARVIS_API_TOKEN in .env
+  port: 8787
+  worker_url: ""                   # how workers reach it when they run elsewhere, e.g. http://203.0.113.5:8787
+
+behaviour:                         # the generic rules, enforced in code where possible
+  ack_first: true                  # prompt: the first line of a reply says what is about to happen
+  auto_ack_tools: true             # code: a slow tool call with no text gets an automatic "On it: ..." line
+  slow_tools: [ssh, run_shell, pass, proxmox, workers, self_evolve, web_search]
+  background_inline_seconds: 20    # long commands run inline this long, then detach into a background job
+  redact_outbound: true            # code: secret-looking strings are scrubbed from everything posted to Discord
+  one_agent_per_repo: true
+  autoanswer_from_memory: true     # worker questions clearly settled by stored facts/grants are answered for you
+
+proactive:                         # the audit loop: runs every tick without being asked
+  enabled: true
+  tick_minutes: 10
+  startup_delay_seconds: 90
+  probe_hosts: []                  # ssh aliases (from ssh.hosts) checked each tick; alerts only on a change
+  quiet_hosts: []                  # probed and reported, never alerted (e.g. a laptop)
+  mass_stop_min: 3                 # this many workers stopping in one tick = a mass stop (root-caused + resumed)
+  resume_max: 3                    # auto-resumes per worker per window before it is left for you
+  resume_window_hours: 6
+  digest_repeat_hours: 6           # an unchanged digest is not repeated sooner than this
+  load_alert_factor: 2.0           # alert when worker-host load > factor x cpus
+  command_timeout_seconds: 25      # host probes: TCP connect first, then a trivial command this long (retried once)
+  down_ticks: 3                    # "down" only after the TCP connect fails this many ticks in a row
+  slow_alert_minutes: 30           # TCP fine but commands time out = overloaded; alert only after this long
+
+promises:                          # "I'll report back" is tracked until delivered
+  capture: true                    # code: such sentences in replies are recorded automatically
+  stale_minutes: 30                # an open promise with no due time is reviewed after this long
+  nag_every_minutes: 60
+
+memory:
+  note_default_ttl_hours: 72       # notes without an expiry lapse after this (facts, prefs and grants never do)
+  max_in_context: 60
+
+threads:                           # one Discord thread per project
+  idle_hours: 12                   # archive a quiet thread whose workers are idle
+  stopped_hours: 0.5               # ... or whose workers are all stopped
+  archive_dir: ~/archive/threads
+  families: []                     # fold project labels into one key/thread, e.g.
+  #  - {pattern: '^(old-name|new-name)\b', key: new-name, title: New Name}
+
+voice:                             # free, local: Kokoro TTS + faster-whisper STT
+  enabled: true
+  tts_voice: bm_george
+  stt_model: small.en
+  greeting: "Hello, {owner}. I'm listening."
+
+ssh:                               # the `ssh` tool (brain and builders). The key must be authorized on each host.
+  enabled: false
+  key: ~/.ssh/jarvis_master
+  hosts: {}
+  #  web:   {user: root, address: 192.0.2.10, description: "web server, Docker sites in /opt/sites"}
+  #  nas:   {user: admin, address: 192.0.2.20, port: 2222, description: "file server"}
+
+proxmox:                           # the `proxmox` tool; URL and token go in .env (PROXMOX_*)
+  enabled: false
+  description: ""                  # e.g. "The token only sees pool LAB (node pve1)."
+  verify_tls: false
+
+sunshine:                          # the `sunshine` tool: Sunshine/Moonlight on the worker host
+  enabled: false
+  api_url: https://localhost:47990
+  user: sunshine
+  password_file: ~/.config/sunshine/password.txt   # on the worker host
+  units: [app-dev.lizardbyte.app.Sunshine, sunshine]
+
+secrets_vault:                     # the `pass` tool; the assistant never sees secret values
+  provider: none                   # none | proton-pass (then run deploy/pass-setup.sh on the worker host)
+  env_file: ~/.config/jarvis/pass.env
+  # vital_pattern: regex of item names that always need your OK (default: banks, identity, email, 2FA, ...)
+
+monitors:                          # cheap health checks; alert on change
+  enabled: true
+  interval_minutes: 15
+  sites: {}
+  #  My site: https://example.com/
+  disks: {}
+  #  /home: 95                     # mount point on the worker host: alert percent
+
+community_watch:                   # silent, read-only watcher on another Discord server (bug-report triage)
+  enabled: false
+  guild_id: 0                      # or find it by name:
+  guild_name_regex: ""
+  name: community
+  description: "the Discord community of my open-source project"
+  project: ""                      # project / thread name for its builders
+  repo: ""                         # repo on the worker host where builders reproduce and fix reports
+  reports_dir: ~/Projects/community-reports
+  max_per_hour: 3                  # builder dispatches per hour; the rest queue
+  max_classify_per_day: 400
+  budget_fraction: 0.8             # stop LLM triage above this share of the API budget
+  keyword_regex: ""                # pre-filter; default covers crash/bug/error/lag/... wording
+  strong_regex: ""                 # when the budget is tight, only these words (plus context) become reports
+  builder_rules: []                # extra rules for report builders, e.g. "Work on the develop branch."
+
+self_evolve:                       # the `self_evolve` tool: a builder extends the assistant's own code
+  enabled: false
+  repo: ~/jarvis-src               # a git checkout of this repo on the worker host
+  deploy_command: bash deploy/self-deploy.sh
+  notes: ""
+
+recall:                            # long-term memory (hybrid semantic + keyword search over all history)
+  enabled: true
+  remote_export: true              # also index Claude Code sessions and repo docs on the worker host
+  threads: 4                       # embedder threads (kept low on purpose; runs at nice 19)
+
+deploy:                            # used by deploy/self-deploy.sh
+  target: ""                       # ssh target of the brain host (e.g. jarvis@192.0.2.40); "" = this machine
+  api_url: ""                      # the brain API as seen from that host; default http://127.0.0.1:8787
+  wait_seconds: 900                # wait this long for the brain to go idle before restarting
+
+storage:                           # one-time renames when upgrading an older install's database
+  legacy_renames:
+    tables: {}                     # {old_table: new_table}
+    kv_prefixes: {}                # {old_prefix_: new_prefix_}

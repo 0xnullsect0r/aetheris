@@ -1,0 +1,188 @@
+"""Memory with lifetimes, and the availability engine that decides how the assistant may reach its owner.
+
+Modes, loudest first: voice (may join the voice channel and ping) > dm > queue (hold until later) > silent.
+Most specific wins: an active one-off directive beats a recurring one, which beats the default (voice).
+Ties go to the most recently created directive.
+"""
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from dateutil import parser as dtparser
+from dateutil.rrule import rrulestr
+
+from . import config, db
+
+MODES = ("voice", "dm", "queue", "silent")
+URGENCIES = ("low", "normal", "urgent", "critical")
+
+
+def now() -> datetime:
+    return datetime.now(config.TZ)
+
+
+def parse_time(s: str | None) -> float | None:
+    if not s:
+        return None
+    dt = dtparser.parse(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=config.TZ)
+    return dt.timestamp()
+
+
+def fmt_ts(ts: float | None) -> str:
+    if ts is None:
+        return "-"
+    d = datetime.fromtimestamp(ts, config.TZ)
+    today = now().date()
+    if d.date() == today:
+        return d.strftime("%-I:%M %p")
+    return d.strftime("%a %b %-d %-I:%M %p")
+
+
+# ---------- memory ----------
+
+def remember(kind: str, text: str, expires_ts: float | None = None, source: str = "") -> int:
+    mid = db.ex("INSERT INTO memories(kind,text,end_ts,created,source) VALUES(?,?,?,?,?)",
+                kind, text, expires_ts, time.time(), source)
+    db.audit("jarvis", "remember", f"#{mid} {kind}: {text}")
+    return mid
+
+
+def add_directive(mode: str, text: str, start_ts=None, end_ts=None, rrule=None, duration_min=None,
+                  break_through="none", source="") -> int:
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}")
+    if rrule:
+        rrulestr(rrule, dtstart=datetime.fromtimestamp(start_ts or time.time(), config.TZ))  # validate
+        if not duration_min:
+            raise ValueError("recurring directives need duration_minutes")
+    mid = db.ex(
+        "INSERT INTO memories(kind,text,mode,start_ts,end_ts,rrule,duration_min,break_through,created,source)"
+        " VALUES('directive',?,?,?,?,?,?,?,?,?)",
+        text, mode, start_ts, end_ts, rrule, duration_min, break_through or "none", time.time(), source)
+    db.audit("jarvis", "directive", f"#{mid} {mode}: {text}")
+    return mid
+
+
+def forget(mid: int) -> bool:
+    r = db.one("SELECT id FROM memories WHERE id=? AND active=1", mid)
+    if not r:
+        return False
+    db.ex("UPDATE memories SET active=0 WHERE id=?", mid)
+    db.audit("jarvis", "forget", f"#{mid}")
+    return True
+
+
+def active_memories(kind: str | None = None) -> list:
+    rows = db.q("SELECT * FROM memories WHERE active=1 ORDER BY id")
+    t = time.time()
+    out = []
+    for r in rows:
+        if r["end_ts"] and r["end_ts"] < t and not r["rrule"]:
+            continue
+        if kind and r["kind"] != kind:
+            continue
+        out.append(r)
+    return out
+
+
+def describe(r) -> str:
+    if r["kind"] != "directive":
+        exp = f" (until {fmt_ts(r['end_ts'])})" if r["end_ts"] else ""
+        return f"#{r['id']} [{r['kind']}] {r['text']}{exp}"
+    when = ""
+    if r["rrule"]:
+        when = f"recurring {r['rrule']} for {r['duration_min']} min"
+    else:
+        a = fmt_ts(r["start_ts"]) if r["start_ts"] else "now"
+        b = fmt_ts(r["end_ts"]) if r["end_ts"] else "until revoked"
+        when = f"{a} → {b}"
+    bt = f", lets {r['break_through']} through" if r["break_through"] and r["break_through"] != "none" else ""
+    return f"#{r['id']} [{r['mode']}] {r['text']} ({when}{bt})"
+
+
+# ---------- availability ----------
+
+@dataclass
+class Availability:
+    mode: str
+    directive_id: int | None
+    reason: str
+    break_through: str
+    until: float | None
+
+    def line(self) -> str:
+        if self.directive_id is None:
+            return "default: voice calls allowed"
+        u = f" until {fmt_ts(self.until)}" if self.until else ""
+        bt = f"; {self.break_through} can break through" if self.break_through != "none" else ""
+        return f"{self.mode}{u} — {self.reason} (#{self.directive_id}{bt})"
+
+
+def _recurring_window(r, at: datetime) -> tuple[float, float] | None:
+    start = datetime.fromtimestamp(r["start_ts"] or r["created"], config.TZ)
+    rule = rrulestr(r["rrule"], dtstart=start)
+    occ = rule.before(at, inc=True)
+    if occ is None:
+        return None
+    end = occ + timedelta(minutes=r["duration_min"] or 0)
+    if occ <= at < end:
+        if r["end_ts"] and occ.timestamp() > r["end_ts"]:
+            return None
+        return occ.timestamp(), end.timestamp()
+    return None
+
+
+def current(at: datetime | None = None) -> Availability:
+    at = at or now()
+    ts = at.timestamp()
+    oneoff, recurring = [], []
+    for r in db.q("SELECT * FROM memories WHERE active=1 AND kind='directive'"):
+        if r["rrule"]:
+            w = _recurring_window(r, at)
+            if w:
+                recurring.append((r, w[1]))
+        else:
+            s = r["start_ts"] or r["created"]
+            e = r["end_ts"]
+            if s <= ts and (e is None or ts < e):
+                oneoff.append((r, e))
+    pick = None
+    for group in (oneoff, recurring):
+        if group:
+            pick = max(group, key=lambda x: x[0]["created"])
+            break
+    if not pick:
+        return Availability("voice", None, "default", "none", None)
+    r, until = pick
+    return Availability(r["mode"], r["id"], r["text"], r["break_through"] or "none", until)
+
+
+def route(urgency: str, av: Availability | None = None) -> str:
+    """Return how to deliver: 'voice' (ping + join VC), 'dm' (DM with mention), 'post' (thread/inbox, no ping), 'queue'."""
+    av = av or current()
+    u = URGENCIES.index(urgency) if urgency in URGENCIES else 1
+    bt = {"none": 99, "urgent": 2, "critical": 3}.get(av.break_through, 99)
+    breaks = u >= bt
+    if av.mode == "voice":
+        return "voice" if u >= 2 else ("dm" if u == 1 else "post")
+    if av.mode == "dm":
+        if breaks:
+            return "voice"
+        return "dm" if u >= 1 else "post"
+    if av.mode == "queue":
+        if breaks:
+            return "voice" if u >= 3 else "dm"
+        return "queue"
+    # silent
+    return "dm" if breaks else "queue"
+
+
+def expire_directives() -> list:
+    """Deactivate finished one-off directives and memories. Returns the directive rows that just ended."""
+    t = time.time()
+    ended = db.q("SELECT * FROM memories WHERE active=1 AND end_ts IS NOT NULL AND end_ts < ? AND rrule IS NULL", t)
+    for r in ended:
+        db.ex("UPDATE memories SET active=0 WHERE id=?", r["id"])
+    return [r for r in ended if r["kind"] == "directive"]

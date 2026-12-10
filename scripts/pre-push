@@ -1,0 +1,12 @@
+#!/bin/bash
+# git pre-push hook: privacy check + gitleaks on the commits being pushed. Install:
+#   ln -sf ../../scripts/pre-push .git/hooks/pre-push
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+python3 scripts/check_public.py
+if command -v gitleaks >/dev/null; then
+  gitleaks git --redact --no-banner -c .gitleaks.toml . >/dev/null || { echo "pre-push: gitleaks found secrets"; exit 1; }
+  gitleaks dir --redact --no-banner -c .gitleaks.toml . >/dev/null || { echo "pre-push: gitleaks found secrets in the tree"; exit 1; }
+else
+  echo "pre-push: gitleaks not installed; skipping secret scan (CI still runs it)"
+fi

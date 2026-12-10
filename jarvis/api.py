@@ -1,0 +1,139 @@
+"""Local HTTP API (127.0.0.1 only) used by the workers' MCP server: questions and notes."""
+import asyncio
+import logging
+import secrets
+import time
+
+from aiohttp import web
+
+from . import config, db, jobs, ssh_access, sunshine as _sun
+
+log = logging.getLogger("jarvis.api")
+_events: dict[str, asyncio.Event] = {}
+
+
+def answer_question(qid: str, answer: str, by: str = "owner") -> bool:
+    r = db.one("SELECT status FROM questions WHERE id=?", qid)
+    if not r or r["status"] != "pending":
+        return False
+    db.ex("UPDATE questions SET answer=?, status='answered', answered=? WHERE id=?", answer, time.time(), qid)
+    db.audit(by, "answer", f"{qid}: {answer[:500]}")
+    ev = _events.get(qid)
+    if ev:
+        ev.set()
+    return True
+
+
+@web.middleware
+async def _auth(request: web.Request, handler):
+    if config.API_TOKEN and request.headers.get("X-Jarvis-Token") != config.API_TOKEN:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return await handler(request)
+
+
+def make_app(bot) -> web.Application:
+    if config.API_HOST not in ("127.0.0.1", "localhost") and not config.API_TOKEN:
+        raise SystemExit("JARVIS_API_TOKEN is required when the API is not bound to loopback")
+    app = web.Application(middlewares=[_auth])
+
+    async def ask(req: web.Request):
+        d = await req.json()
+        qid = "q" + secrets.token_hex(3)
+        db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES(?,?,?,?,?,?,?)",
+              qid, d.get("worker_id"), d.get("question", ""), __import__("json").dumps(d.get("options") or []),
+              d.get("urgency", "normal"), "pending", time.time())
+        _events[qid] = asyncio.Event()
+        asyncio.create_task(bot.post_question(qid))
+        return web.json_response({"id": qid})
+
+    async def answer(req: web.Request):
+        qid = req.match_info["qid"]
+        wait = min(float(req.query.get("wait", "0")), 60)
+        r = db.one("SELECT status, answer FROM questions WHERE id=?", qid)
+        if not r:
+            return web.json_response({"status": "cancelled"})
+        if r["status"] == "pending" and wait:
+            ev = _events.setdefault(qid, asyncio.Event())
+            try:
+                await asyncio.wait_for(ev.wait(), wait)
+            except asyncio.TimeoutError:
+                pass
+            r = db.one("SELECT status, answer FROM questions WHERE id=?", qid)
+        return web.json_response({"status": r["status"], "answer": r["answer"]})
+
+    async def notify(req: web.Request):
+        d = await req.json()
+        asyncio.create_task(bot.worker_note(d.get("worker_id"), d.get("text", ""), d.get("urgency", "low")))
+        return web.json_response({"ok": True})
+
+    async def ssh_route(req: web.Request):
+        d = await req.json()
+        t = max(5, min(int(d.get("timeout") or 120), 1800))
+        coro = ssh_access.run(d["host"], d["command"], t)
+        if d.get("background"):
+            # builders poll job_status themselves; the owner is not pinged for their jobs
+            out = await jobs.run("ssh", f"{d['host']}: {d['command']}", coro, f"worker:{d.get('worker_id')}",
+                                 t, True, notify=False)
+        else:
+            out = await coro
+        return web.json_response({"out": out})
+
+    async def job_route(req: web.Request):
+        d = await req.json()
+        return web.json_response({"out": jobs.status_text(d.get("job_id") or None, d.get("action") or "status")})
+
+    async def sunshine_route(req: web.Request):
+        d = await req.json()
+        a = d.get("action", "status")
+        if a == "api":
+            out = await _sun.call(d.get("method") or "GET", d.get("path") or "/", d.get("body") or "")
+        elif a == "restart":
+            out = await _sun.restart()
+        elif a == "wake_display":
+            out = await _sun.wake_display()
+        else:
+            out = await _sun.status()
+        return web.json_response({"out": out})
+
+    async def archive_route(req: web.Request):
+        from . import threads
+        d = await req.json()
+        out = threads.read(d["file"], d.get("offset") or 0) if d.get("file") else threads.search(d.get("query") or "")
+        return web.json_response({"out": out})
+
+    async def recall_route(req: web.Request):
+        from . import recall
+        d = await req.json()
+        out = await asyncio.to_thread(recall.search, d.get("query") or "", d.get("k") or 8, d.get("source"),
+                                      d.get("since"), d.get("until"), d.get("agent"), d.get("thread"))
+        return web.json_response({"out": out})
+
+    async def proactive_route(req: web.Request):
+        """Builders: the proactive audit as a read-only report (no resumes, no state changes)."""
+        from . import proactive
+        from .workers import manager
+        a = await proactive.audit(manager, act=False)
+        return web.json_response({"out": a.report()})
+
+    async def health(_req):
+        return web.json_response({"ok": True})
+
+    async def busy(_req):
+        """Deploy gate: in-flight brain turns / owner messages being handled / background compactions."""
+        b = bot.busy() if hasattr(bot, "busy") else {"messages": 0, "turns": {}, "compacting": []}
+        b["idle"] = not (b["messages"] or b["turns"] or b["compacting"])
+        return web.json_response(b)
+
+    app.add_routes([web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify),
+                    web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
+                    web.get("/busy", busy)])
+    return app
+
+
+async def start(bot) -> web.AppRunner:
+    runner = web.AppRunner(make_app(bot))
+    await runner.setup()
+    site = web.TCPSite(runner, config.API_HOST, config.API_PORT)
+    await site.start()
+    log.info("api on %s:%s", config.API_HOST, config.API_PORT)
+    return runner
