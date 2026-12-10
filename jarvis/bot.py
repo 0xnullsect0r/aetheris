@@ -46,8 +46,11 @@ INTERIM_REPEAT = 90     # then at most this often while the silence lasts
 RECOVER_MAX_AGE = 3 * 3600  # on startup, answer the owner's dropped/unanswered messages up to this old
 WORKER_TYPING_CAP = 120  # typing in a worker thread until it answers (tool lines show progress after)
 TYPING_CAP = 45         # the typing indicator never stays on longer than this per stretch
-TYPING_EVERY = 8        # DM/#inbox: re-send typing this often (Discord shows it ~10s, a sent message clears it)
-DM_TYPING_CAP = 1800    # DM/#inbox: safety cap on one turn's typing indicator (long tool calls included)
+TYPING_EVERY = float(config.get("discord.typing_every") or 8)  # DM/#inbox: re-trigger typing this often (Discord
+#                                   shows one trigger ~10s, and a message the bot sends clears it at once)
+DM_TYPING_CAP = float(config.get("discord.typing_cap_seconds") or 10800)  # safety cap on one keepalive's lifetime
+TYPING_TIMEOUT = 6      # one typing trigger never blocks the keepalive longer than this (hung HTTP / 429 sleep)
+TYPING_MIN_GAP = 1.0    # pokes (re-trigger right after the bot sent something) are rate-limited to this
 IGNORE_CHANNELS = {int(x) for x in (config.get("discord.bridged_channels") or [])}
 
 
@@ -148,21 +151,129 @@ def shows_indicators(ch) -> bool:
 
 
 async def keep_typing(ch, every: float | None = None, cap: float | None = None):
-    """Typing indicator from now until cancelled: a one-shot typing trigger every `every` seconds, so it
-    survives long tool calls and comes back after progress lines (sending a message clears it client-side).
-    Never raises; a failed trigger is retried on the next tick."""
-    every, end = every or TYPING_EVERY, time.monotonic() + (cap or DM_TYPING_CAP)
+    """Typing indicator from now until cancelled (one holder; see TypingKeeper for the shared, ref-counted one)."""
+    k = TypingKeeper(ch, every, cap)
+    k.hold()
     try:
-        while time.monotonic() < end:
-            try:
-                await ch.typing()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.debug("typing trigger failed", exc_info=True)
-            await asyncio.sleep(every)
+        await asyncio.Event().wait()
     except asyncio.CancelledError:
         pass
+    finally:
+        k.release()
+
+
+class TypingKeeper:
+    """Discord's typing indicator for one channel, kept alive while anyone holds it.
+
+    A single trigger lasts ~10s and any message the bot posts clears it client-side, so the keepalive
+    re-triggers every `every` seconds measured from the previous trigger's start (not after it returns), and
+    immediately when poked after the bot posts a progress line or another message's reply. Holders are
+    ref-counted per channel: concurrent messages share one loop, and the indicator stops only when the last
+    holder releases (its reply is sent or its turn failed). A failed, slow or rate-limited trigger never ends
+    the loop; the loop is restarted on the next hold/poke if it ever dies."""
+
+    def __init__(self, ch, every: float | None = None, cap: float | None = None):
+        self.ch = ch
+        self.every = every or TYPING_EVERY
+        self.cap = cap or DM_TYPING_CAP
+        self.holders = 0
+        self.triggers = 0
+        self.task: asyncio.Task | None = None
+        self._wake = asyncio.Event()
+
+    @property
+    def active(self) -> bool:
+        return bool(self.task and not self.task.done())
+
+    def hold(self):
+        self.holders += 1
+        self._ensure()
+
+    def release(self):
+        self.holders = max(0, self.holders - 1)
+        if self.holders == 0:
+            if self.task:
+                self.task.cancel()
+            self.task = None
+        else:
+            self.poke()  # another turn is still working here; the reply just sent cleared the indicator
+
+    def poke(self):
+        """The bot just posted here: re-show typing now instead of waiting for the next tick."""
+        if self.holders:
+            self._wake.set()
+            self._ensure()
+
+    def _ensure(self):
+        if self.holders and not self.active:
+            self.task = asyncio.create_task(self._run())
+
+    async def _trigger(self) -> float | None:
+        """One trigger; returns a retry delay when Discord rate-limited it, else None. Never raises (except cancel)."""
+        try:
+            await asyncio.wait_for(self.ch.typing(), TYPING_TIMEOUT)
+            self.triggers += 1
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            log.debug("typing trigger timed out")
+        except Exception as e:
+            ra = getattr(e, "retry_after", None)
+            if ra is None and getattr(e, "status", None) == 429:
+                ra = 1.0
+            log.debug("typing trigger failed (%r)", e)
+            return float(ra) if ra is not None else None
+        return None
+
+    async def _run(self):
+        end = time.monotonic() + self.cap
+        try:
+            while self.holders and time.monotonic() < end:
+                try:
+                    self._wake.clear()
+                    t0 = time.monotonic()
+                    retry = await self._trigger()
+                    delay = self.every - (time.monotonic() - t0)
+                    if retry is not None:
+                        delay = max(min(retry, self.every), min(0.5, self.every))
+                    if delay > 0:
+                        try:
+                            await asyncio.wait_for(self._wake.wait(), delay)
+                            # poked: re-trigger now, but not faster than TYPING_MIN_GAP (endpoint rate limit)
+                            gap = min(TYPING_MIN_GAP, self.every) - (time.monotonic() - t0)
+                            if gap > 0:
+                                await asyncio.sleep(gap)
+                        except asyncio.TimeoutError:
+                            pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("typing keepalive tick failed; continuing")
+                    await asyncio.sleep(min(2.0, self.every))
+        except asyncio.CancelledError:
+            pass
+
+
+def reply_footer(ts: float | None = None) -> str:
+    """The divider that closes a finished reply / notification in the DM and #inbox (discord.reply_footer;
+    empty = off). {name} -> assistant name, {time} -> a Discord timestamp shown in the reader's own time zone."""
+    tpl = config.get("discord.reply_footer")
+    if not tpl:
+        return ""
+    return str(tpl).replace("{name}", NAME).replace("{time}", f"<t:{int(ts or time.time())}:t>").strip()
+
+
+def with_footer(text: str, footer: str | None = None, limit: int = 2000) -> list[str]:
+    """chunks(text) with the reply divider on the last part (or as its own part if it would not fit)."""
+    parts = chunks(text) if (text or "").strip() else []
+    f = reply_footer() if footer is None else footer
+    if not f:
+        return parts or ["…"]
+    if parts and len(parts[-1]) + 1 + len(f) <= limit:
+        parts[-1] = f"{parts[-1]}\n{f}"
+    else:
+        parts.append(f)
+    return parts
 
 
 class JarvisBot(discord.Client, Sink):
@@ -178,6 +289,7 @@ class JarvisBot(discord.Client, Sink):
         self._speak_lock = asyncio.Lock()
         self._seen_msgs: dict[int, None] = {}
         self._wacks: dict[str, dict] = {}  # worker id -> owner's messages awaiting its answer + typing task
+        self._typers: dict[int, TypingKeeper] = {}  # channel id -> shared typing keepalive (DM/#inbox)
         self._inflight: dict[int, float] = {}  # owner's message ids being handled now (deploy waits for none)
         self._recovered: set[int] = set()  # message ids re-run after a restart
         self._recovery_done = False
@@ -294,6 +406,27 @@ class JarvisBot(discord.Client, Sink):
         inbox = getattr(self, "ch", {}).get("inbox")
         return isinstance(ch, discord.DMChannel) or (inbox is not None and getattr(ch, "id", None) == inbox)
 
+    # ---------- typing keepalive (DM/#inbox) ----------
+    def typing_hold(self, ch) -> TypingKeeper:
+        typers = self.__dict__.setdefault("_typers", {})
+        k = typers.get(ch.id)
+        if k is None or not k.holders:
+            k = typers[ch.id] = TypingKeeper(ch)
+        k.hold()
+        return k
+
+    def typing_release(self, ch):
+        k = self.__dict__.get("_typers", {}).get(getattr(ch, "id", None))
+        if k:
+            k.release()
+            if not k.holders:
+                self._typers.pop(ch.id, None)
+
+    def typing_poke(self, ch):
+        k = self.__dict__.get("_typers", {}).get(getattr(ch, "id", None))
+        if k:
+            k.poke()
+
     # ---------- inbound ----------
     async def on_message(self, msg: discord.Message):
         if is_readonly_guild(msg.guild):
@@ -316,7 +449,8 @@ class JarvisBot(discord.Client, Sink):
         self._track(msg)
         # DM/#inbox: typing from receipt until the reply is fully sent. Independent of the reaction path
         # (which never runs there), and stopped only here, after the handler has sent everything.
-        typer = asyncio.create_task(keep_typing(msg.channel)) if not show and self.shows_typing(msg.channel) else None
+        # Shared per channel (concurrent messages don't stop each other's), poked after every progress line.
+        typer = self.typing_hold(msg.channel) if not show and self.shows_typing(msg.channel) else None
         if show:
             await self._ack(msg, "👀")
         try:
@@ -328,7 +462,7 @@ class JarvisBot(discord.Client, Sink):
             return
         finally:
             if typer:
-                typer.cancel()
+                self.typing_release(msg.channel)
             self._untrack(msg)
         if done and show:
             await self._ack(msg, "✅", "👀")
@@ -447,6 +581,8 @@ class JarvisBot(discord.Client, Sink):
                                     quiet=self.shows_typing(ch))
         if reply:
             await self.send_reply(ch, reply, speak=spoke)
+        elif self.shows_typing(ch) and reply_footer():
+            await ch.send(reply_footer(), silent=True, **QUIET)  # the reply went out as progress text: close it
         if brain.failed.get(key) and shows_indicators(ch):
             raise RuntimeError("brain turn failed")  # -> ❌ (the error text was already posted)
         return True
@@ -487,6 +623,7 @@ class JarvisBot(discord.Client, Sink):
             last[0] = time.time()
             for part in chunks(t):
                 await ch.send(part)
+            self.typing_poke(ch)  # posting cleared the typing indicator; the turn is still working
 
         async def typing():
             try:
@@ -538,7 +675,7 @@ class JarvisBot(discord.Client, Sink):
         await self.deliver(text, "normal" if r["status"] == "done" else "urgent")
 
     async def send_reply(self, ch, text: str, speak: bool = False):
-        for part in chunks(text):
+        for part in (with_footer(text) if self.shows_typing(ch) else chunks(text)):
             await ch.send(part)
         live = self._owner_in_voice() and not getattr(ch, "_jarvis_voice", False)
         if live:
@@ -653,19 +790,23 @@ class JarvisBot(discord.Client, Sink):
             if not skip_post:
                 tgt = (await self.get_thread(thread_id)) if thread_id else self.chan("inbox")
                 if tgt:
-                    for part in chunks(text):
+                    for part in (chunks(text) if thread_id else with_footer(text)):
                         await tgt.send(part, silent=True, **QUIET)
+                    self.typing_poke(tgt)
             return
         owner = await self.owner()
         try:
-            for part in chunks(text):
+            for part in with_footer(text):
                 await owner.send(part)
+            if getattr(owner, "dm_channel", None):
+                self.typing_poke(owner.dm_channel)  # a turn may be working in the DM right now
         except Exception:
             log.exception("DM failed")
             inbox = self.chan("inbox")
             if inbox:
-                for part in chunks(f"<@{config.DISCORD_OWNER_ID}> {text}"):
+                for part in with_footer(f"<@{config.DISCORD_OWNER_ID}> {text}"):
                     await inbox.send(part)
+                self.typing_poke(inbox)
         if route == "voice":
             asyncio.create_task(self.call(text))
 
@@ -706,16 +847,25 @@ class JarvisBot(discord.Client, Sink):
         inbox = self.chan("inbox")
         if inbox:
             await inbox.send(f"-# 🎙️ (voice) {text}")
-        reply = await brain.handle("main", text, f"{VOICE_CHANNEL} channel ({OWNER} is speaking live; your reply is "
-                                   "spoken aloud, keep it short)")
+            self.typing_hold(inbox)
+        try:
+            reply = await brain.handle("main", text, f"{VOICE_CHANNEL} channel ({OWNER} is speaking live; your reply "
+                                       "is spoken aloud, keep it short)")
+        except BaseException:
+            if inbox:
+                self.typing_release(inbox)
+            raise
         t_reply = time.time()
         log.info("voice turn: stt %.2fs, llm %.2fs, %d chars (%r)", t_stt - t0, t_reply - t_stt, len(reply), text[:60])
         # the owner may have left while we were thinking: don't rejoin just to speak, the text still goes to #inbox
         task = asyncio.create_task(self.speak(reply, posted=t_reply)) \
             if self.vc and self.vc.is_connected() else None  # start speech before posting text
         if inbox:
-            for part in chunks(reply):
-                await inbox.send(part)
+            try:
+                for part in with_footer(reply):
+                    await inbox.send(part)
+            finally:
+                self.typing_release(inbox)
         if task:
             await task
 

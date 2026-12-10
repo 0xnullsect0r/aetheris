@@ -229,7 +229,7 @@ def test_dm_full_path_no_reaction_no_status():
         b = make_bot(None)
         del b._handle_owner_message  # use the real handler
         b.ch = {"inbox": 77}
-        b._ari_in_voice = lambda: False
+        b._owner_in_voice = lambda: False
         for mid, ch, guild in ((30, FakeDM(5), None), (31, Chan(), 1)):
             if not isinstance(ch, FakeDM):
                 ch = FakeDM(77)  # #inbox: a guild text channel with the inbox id
@@ -239,7 +239,7 @@ def test_dm_full_path_no_reaction_no_status():
             m.channel = ch
             asyncio.run(b.on_message(m))
             assert m.log == [], m.log  # no add_reaction / remove_reaction
-            assert sent == ["the answer"], sent
+            assert len(sent) == 1 and sent[0].startswith("the answer\n-# "), sent  # reply + divider, one message
             assert typed, "typing indicator must show"
             assert not any(e in t for t in sent for e in STATUS_EMOJI)
     finally:

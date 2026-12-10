@@ -30,6 +30,11 @@ discord:
   voice_channel: "{name} Voice"
   bridged_channels: []             # channel ids owned by another bridge bot: only wake-word messages reach the brain
   quiet_dm: true                   # DM/#inbox show only the typing indicator (no status lines or reactions)
+  typing_every: 8                  # re-trigger typing this often while working (one trigger lasts ~10s)
+  typing_cap_seconds: 10800        # safety cap on one typing keepalive
+  # Small-text divider closing every finished reply / notification in the DM and #inbox ("" turns it off).
+  # {name} = assistant name, {time} = a Discord timestamp shown in the reader's own time zone. Never spoken by TTS.
+  reply_footer: "-# ──────  {name} · {time}"
 
 models:
   brain: claude-sonnet-5-5         # the always-on router (API key, capped)

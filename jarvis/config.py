@@ -46,6 +46,11 @@ DEFAULTS: dict = {
         "voice_channel": "Jarvis Voice",
         "bridged_channels": [],        # channel ids owned by another bridge: only wake-word messages reach the brain
         "quiet_dm": True,              # DM/#inbox: typing indicator only, no status lines or reactions
+        "typing_every": 8,             # DM/#inbox: re-trigger the typing indicator this often (seconds, < 10)
+        "typing_cap_seconds": 10800,   # safety cap on one typing keepalive
+        # Small-text divider closing each finished reply / notification in the DM and #inbox ("" = off).
+        # {name} = assistant name, {time} = Discord timestamp rendered in the reader's time zone.
+        "reply_footer": "-# ──────  {name} · {time}",
     },
     "models": {"brain": "claude-sonnet-5-5", "small": "claude-haiku-5-5", "effort": "low", "max_tool_rounds": 14},
     "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},

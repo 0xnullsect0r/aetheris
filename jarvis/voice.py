@@ -44,7 +44,10 @@ def _whisper():
 
 
 def speakable(text: str) -> str:
-    t = re.sub(r"```.*?```", " (code omitted) ", text, flags=re.S)
+    t = re.sub(r"(?m)^-#\s.*$", "", text)  # Discord subtext (reply divider, meta lines) is never read aloud
+    t = re.sub(r"<t:-?\d+(?::[tTdDfFR])?>", "", t)
+    t = re.sub(r"[─━—⸻·•]{2,}", " ", t)
+    t = re.sub(r"```.*?```", " (code omitted) ", t, flags=re.S)
     t = re.sub(r"`([^`]*)`", r"\1", t)
     t = re.sub(r"<[#@]!?&?\d+>", "", t)
     t = re.sub(r"https?://\S+", "a link", t)

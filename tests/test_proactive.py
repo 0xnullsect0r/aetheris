@@ -371,7 +371,8 @@ def test_long_deliveries_are_chunked():
         run(b.deliver("x" * 4500, "normal"))
     finally:
         bot_mod.av.route = orig
-    assert len(sent) == 3 and sum(map(len, sent)) == 4500
+    foot = "\n" + bot_mod.reply_footer()  # the reply divider closes the last part
+    assert len(sent) == 3 and sent[-1].endswith(foot) and sum(map(len, sent)) == 4500 + len(foot)
     sent.clear()
     b._connection = types.SimpleNamespace(user=None)
 
