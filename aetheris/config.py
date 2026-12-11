@@ -79,6 +79,8 @@ DEFAULTS: dict = {
         "redact_outbound": True,       # scrub secret-looking strings from everything sent to Discord
         "one_agent_per_repo": True,
         "autoanswer_from_memory": True,
+        "question_redeliver_minutes": 30,
+        "question_redeliver_max": 3,
     },
     "proactive": {
         "enabled": True,

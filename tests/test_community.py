@@ -4,6 +4,8 @@ import os
 import sys
 import tempfile
 import types
+
+import pytest
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -116,6 +118,15 @@ class FakeBot:
     async def open_worker(self, kind, project, cwd, brief, tid):
         self.opened.append((kind, project, cwd, brief))
         return f"started builder wb{len(self.opened):03d} in thread x (thread_id 5)"
+
+
+@pytest.fixture(autouse=True)
+def _restore_patches():
+    """setup_watcher swaps host.sh and llm.create; put them back so later test files get the real ones."""
+    from aetheris import host
+    saved = host.sh, llm.create
+    yield
+    host.sh, llm.create = saved
 
 
 def setup_watcher(verdicts):

@@ -112,6 +112,31 @@ async def _read_image(src: str) -> bytes:
                 return await r.read()
     return Path(src).expanduser().read_bytes()
 
+def resolve_choice(text: str, options: list[str]) -> str:
+    """A reply to a worker question: a bare option number ("2", "#2", "2.") picks that option; anything else is
+    the answer verbatim."""
+    m = re.fullmatch(r"\s*#?(\d{1,2})\s*[.)]?\s*", text or "")
+    if m and options and 1 <= int(m.group(1)) <= len(options):
+        return options[int(m.group(1)) - 1]
+    return (text or "").strip()
+
+
+def question_text(who: str, question: str, options: list[str], link: str | None = None,
+                  reminder: bool = False) -> str:
+    """The owner-facing text of a worker question: the FULL question, numbered options, how to answer, and the
+    thread link only when there is a live thread."""
+    head = f"⏰ **Still waiting on you — {who} asks:**" if reminder else f"❓ **{who} asks:**"
+    lines = [head, (question or "").strip()]
+    if options:
+        lines.append("")
+        lines += [f"**{i}.** {o}" for i, o in enumerate(options, 1)]
+        how = "Tap a button, or reply to this message with the option number (e.g. `1`) or your own answer."
+    else:
+        how = "Reply to this message with your answer."
+    lines.append(f"-# {how}" + (f" Thread: {link}" if link else ""))
+    return "\n".join(lines)
+
+
 class QuestionView(discord.ui.View):
     def __init__(self, qid: str, options: list[str]):
         super().__init__(timeout=None)
@@ -629,13 +654,17 @@ class AetherisBot(discord.Client, Sink):
             if w and not addressed(text):
                 pend = db.q("SELECT id FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
                 if pend:
-                    api.answer_question(pend[-1]["id"], text)
+                    q = db.one("SELECT options FROM questions WHERE id=?", pend[-1]["id"])
+                    api.answer_question(pend[-1]["id"], resolve_choice(text, json.loads(q["options"] or "[]")))
                     return True
                 await w.send(text)
                 await self._ack(msg, "📨")  # delivered to the worker; 👀 -> ✅ when it answers
                 self._worker_pending(w, msg)
                 return False
             key, where = f"thread:{ch.id}", f"Discord thread #{ch.name}" + (f" (worker {w.id})" if w else "")
+        elif (isinstance(ch, discord.DMChannel) or ch.id == self.ch.get("inbox")) and \
+                await self.answer_from_dm(msg, text):
+            return True
         elif isinstance(ch, discord.DMChannel):
             key, where = "main", "Discord DM"
         else:
@@ -801,28 +830,155 @@ class AetherisBot(discord.Client, Sink):
             await self.deliver(f"[{w.project if w else wid}] {text}" + (f" — {t.jump_url}" if t else ""), urgency,
                                skip_post=True)
 
+    async def worker_thread(self, w: Worker | None, recreate: bool = True):
+        """The worker's project thread, or None. A thread that was deleted (or can't be fetched) is recreated
+        in #projects when possible, so links are never dead; on any failure the caller simply omits the link."""
+        if not w:
+            return None
+        t = await self.get_thread(w.thread_id) if w.thread_id else None
+        if t is not None or not recreate:
+            return t
+        pc = self.chan("projects")
+        if not pc:
+            return None
+        try:
+            t = await pc.create_thread(name=threads.title(w.project)[:90],
+                                       type=discord.ChannelType.public_thread, auto_archive_duration=10080)
+        except Exception:
+            log.exception("recreating the %s thread failed", w.project)
+            return None
+        if w.thread_id:
+            threads.forget_thread(w.thread_id)
+        threads.set_thread(w.project, t.id)
+        w.thread_id = t.id
+        db.ex("UPDATE workers SET thread_id=? WHERE id=?", t.id, w.id)
+        db.audit(NAME.lower(), "thread_recreated", f"{w.project}: {t.id} for {w.id}")
+        try:
+            await t.send(f"-# Thread recreated for **{w.project}** (worker {w.id}); the old one was gone.",
+                         silent=True, **QUIET)
+        except Exception:
+            pass
+        return t
+
     async def post_question(self, qid: str):
         r = db.one("SELECT * FROM questions WHERE id=?", qid)
         w = manager.get(r["worker_id"])
         opts = json.loads(r["options"] or "[]")
         auto = await brain.try_autoanswer(w.line() if w else r["worker_id"], r["question"], opts)
-        t = await self.get_thread(w.thread_id) if w else None
+        t = await self.worker_thread(w)
         if auto:
             api.answer_question(qid, auto, by="aetheris")
             if t:
-                await t.send(f"❓ {r['question']}\n-# Answered from memory: **{auto}** (reply here to override)")
+                for part in chunks(f"❓ {r['question']}\n-# Answered from memory: **{auto}** (reply here to override)"):
+                    await t.send(part)
             return
-        body = f"❓ **{w.project if w else 'worker'} asks:** {r['question']}"
         if t:
-            view = QuestionView(qid, opts) if opts else None
+            body = question_text(w.project if w else "worker", r["question"], opts)
+            body = body.rsplit("\n", 1)[0] + ("\n-# Pick one, or reply in this thread." if opts
+                                              else "\n-# Reply in this thread to answer.")
             parts = chunks(body)
-            for p in parts[:-1]:
-                await t.send(p)
-            await t.send(parts[-1] + ("\n-# Pick one, or reply in this thread." if opts else "\n-# Reply in this thread to answer."),
-                         view=view)
+            try:
+                for p in parts[:-1]:
+                    await t.send(p)
+                await t.send(parts[-1], view=QuestionView(qid, opts) if opts else None)
+            except Exception:
+                log.exception("posting question %s to its thread failed", qid)
+                t = None
         db.ex("UPDATE questions SET pings=1, last_ping=? WHERE id=?", time.time(), qid)
-        await self.deliver(f"{w.project if w else 'A worker'} needs you: {r['question'][:300]}"
-                           + (f" — {t.jump_url}" if t else ""), r["urgency"] or "normal", skip_post=True)
+        await self.deliver_question(qid, link=t.jump_url if t else None)
+
+    async def deliver_question(self, qid: str, link: str | None = None, reminder: bool = False) -> str:
+        """Send a pending worker question to the owner, routed by availability like deliver(). In the DM the
+        whole question goes out (chunked), with numbered options, buttons and how to answer; the DM message ids
+        are remembered so a reply to them answers the question. Returns the route used."""
+        r = db.one("SELECT * FROM questions WHERE id=?", qid)
+        if not r or r["status"] != "pending":
+            return "none"
+        w = manager.get(r["worker_id"])
+        opts = json.loads(r["options"] or "[]")
+        who = w.project if w else "A worker"
+        text = question_text(who, r["question"], opts, link, reminder)
+        urgency = r["urgency"] or "normal"
+        route = av.route(urgency)
+        if route in ("queue", "post"):
+            if not (reminder and route == "queue"):  # a queued question is already in the outbox
+                await self.deliver(text, urgency, skip_post=bool(link))
+            return route
+        db.audit("aetheris", f"deliver:{route}", f"question {qid}: {text[:400]}")
+        parts = with_footer(text)
+        sent = []
+        try:
+            owner = await self.owner()
+            for i, part in enumerate(parts):
+                last = i == len(parts) - 1
+                sent.append(await owner.send(part, view=QuestionView(qid, opts) if last and opts else None))
+            if getattr(owner, "dm_channel", None):
+                self.typing_poke(owner.dm_channel)
+        except Exception:
+            log.exception("question DM failed")
+            inbox = self.chan("inbox")
+            if inbox:
+                for i, part in enumerate(with_footer(f"<@{config.DISCORD_OWNER_ID}> {text}")):
+                    sent.append(await inbox.send(part))
+                self.typing_poke(inbox)
+        self._remember_question_msgs(qid, sent)
+        if route == "voice":
+            asyncio.create_task(self.call(f"{who} needs you: {r['question']}"))
+        return route
+
+    def _remember_question_msgs(self, qid: str, msgs: list):
+        m = db.kv_get("question_msgs", {}) or {}
+        live = {r["id"] for r in db.q("SELECT id FROM questions WHERE status='pending'")}
+        m = {k: v for k, v in m.items() if v in live}
+        for x in msgs:
+            if getattr(x, "id", None):
+                m[str(x.id)] = qid
+        db.kv_set("question_msgs", m)
+
+    async def answer_from_dm(self, msg, text: str) -> bool:
+        """DM/#inbox: a reply to a question message answers it (an option number picks that option); a bare
+        option number answers the only open question. True when the message was consumed as an answer."""
+        m = db.kv_get("question_msgs", {}) or {}
+        ref = getattr(getattr(msg, "reference", None), "message_id", None)
+        qid = m.get(str(ref)) if ref else None
+        if not qid:
+            if not re.fullmatch(r"\s*#?\d{1,2}\s*[.)]?\s*", text or ""):
+                return False
+            open_qs = db.q("SELECT id FROM questions WHERE status='pending' AND id IN (%s)"
+                           % ",".join("?" * len(set(m.values()))), *set(m.values())) if m else []
+            if len(open_qs) > 1:
+                await msg.channel.send("-# Several questions are open: reply to the one you mean.", **QUIET)
+                return True
+            if not open_qs:
+                return False
+            qid = open_qs[0]["id"]
+        r = db.one("SELECT * FROM questions WHERE id=?", qid)
+        if not r or r["status"] != "pending":
+            await msg.channel.send("-# That question was already answered.", **QUIET)
+            return True
+        ans = resolve_choice(text, json.loads(r["options"] or "[]"))
+        api.answer_question(qid, ans)
+        w = manager.get(r["worker_id"])
+        await msg.channel.send(f"-# answered{' ' + w.project if w else ''}: **{ans[:300]}**", **QUIET)
+        return True
+
+    async def remind_questions(self):
+        """Re-deliver still-pending questions: urgent/critical every 15 min (up to 4 times), the rest after
+        behaviour.question_redeliver_minutes (default 30), up to behaviour.question_redeliver_max times."""
+        now = time.time()
+        every = 60 * float(config.get("behaviour.question_redeliver_minutes") or 30)
+        cap = int(config.get("behaviour.question_redeliver_max") or 3)
+        for r in db.q("SELECT * FROM questions WHERE status='pending'"):
+            hot = r["urgency"] in ("urgent", "critical")
+            gap, limit = (900, 4) if hot else (every, cap + 1)
+            if (r["pings"] or 0) >= limit or (r["last_ping"] or r["created"] or 0) > now - gap:
+                continue
+            db.ex("UPDATE questions SET pings=COALESCE(pings,0)+1, last_ping=? WHERE id=?", now, r["id"])
+            t = await self.worker_thread(manager.get(r["worker_id"]))
+            try:
+                await self.deliver_question(r["id"], link=t.jump_url if t else None, reminder=True)
+            except Exception:
+                log.exception("re-delivering question %s failed", r["id"])
 
     # ---------- workers ----------
     async def open_worker(self, kind: str, project: str, cwd: str, brief: str, thread_id: int | None) -> str:
@@ -1100,14 +1256,7 @@ class AetherisBot(discord.Client, Sink):
                 except Exception:
                     brief = f"While you were busy:\n{lines}"
                 await self.deliver(brief, av.URGENCIES[max(top, 1)])
-        # re-ping unanswered urgent questions every 15 min, up to 4 times
-        for r in db.q("SELECT * FROM questions WHERE status='pending' AND urgency IN ('urgent','critical') "
-                      "AND pings < 4 AND (last_ping IS NULL OR last_ping < ?)", time.time() - 900):
-            db.ex("UPDATE questions SET pings=pings+1, last_ping=? WHERE id=?", time.time(), r["id"])
-            w = manager.get(r["worker_id"])
-            t = await self.get_thread(w.thread_id) if w else None
-            await self.deliver(f"Still waiting on you ({w.project if w else '?'}): {r['question'][:200]}"
-                               + (f" — {t.jump_url}" if t else ""), r["urgency"], skip_post=True)
+        await self.remind_questions()
         await manager.suspend_idle(int(60 * float(config.get("workers.idle_suspend_minutes") or 30)))
         if time.time() - getattr(self, "_last_archive", 0) > 1800:
             self._last_archive = time.time()
