@@ -187,6 +187,9 @@ live brain runs a deployed copy and talks to you through the aetheris MCP tools.
 never commit owner-specific values (names, hostnames, IPs, IDs, paths, tokens). Anything specific to this
 installation belongs in config.yaml (add a key with a generic default to aetheris/config.py DEFAULTS and document
 it in config.example.yaml) or in the .env file for secrets.
+The live brain is a systemd *user* unit: check it with `systemctl --user is-active <unit>` on the brain host
+(plain `systemctl` looks at the system scope and wrongly says inactive); never restart it yourself, the deploy
+script restarts it only when idle.
 Steps: implement the capability cleanly in the aetheris package (new tool in brain.py TOOLS + its dispatch in
 _tool, or a new module; follow the existing style); if it is a brain tool, wire it so a builder can use it too
 when it makes sense (worker_mcp.py + api.py). Add or update tests in tests/. Keep it importable

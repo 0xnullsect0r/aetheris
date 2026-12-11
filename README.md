@@ -42,6 +42,8 @@ mkdir -p ~/.config/systemd/user && cp deploy/aetheris.service ~/.config/systemd/
 systemctl --user daemon-reload && systemctl --user enable --now aetheris
 loginctl enable-linger "$USER"        # keep it running when you're logged out
 journalctl --user -u aetheris -f
+systemctl --user is-active aetheris   # it is a *user* unit: plain `systemctl is-active aetheris` checks the
+                                      # system scope and reports "inactive" even while it runs
 ```
 
 Creating the Discord bot: in the Developer Portal, create an application and add a bot. Enable the **Message Content** and **Server Members** intents, then invite it to your private server with the `bot` and `applications.commands` scopes and Administrator, or at least channel management and messaging permissions. Put the token, application id, server id and your user id in `.env`.

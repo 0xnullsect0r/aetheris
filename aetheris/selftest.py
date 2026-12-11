@@ -229,13 +229,27 @@ class SelfTest:
         for group in (self.memory, self.workers, self.shell_jobs, self.pass_, self.ssh, self.archive,
                       self.transcripts, self.notify_delivery, self.typing, self.proxmox, self.sunshine,
                       self.community, self.self_evolve, self.voice, self.proactive, self.promises, self.api_mcp,
-                      self.unknown):
+                      self.service, self.unknown):
             try:
                 await group()
             except Exception as e:  # a broken group must not hide the others
                 self.results.append(Result(group.__name__.rstrip("_"), "(group)", "error", 0,
                                            _short(f"{type(e).__name__}: {e}")))
         return self.results
+
+    async def service(self):
+        """The brain's systemd unit (a --user unit on the brain host: plain `systemctl is-active` looks at the
+        system scope and says 'inactive' even while it runs)."""
+        unit = config.get("deploy.unit") or "aetheris"
+
+        async def active():
+            p = await asyncio.create_subprocess_exec("systemctl", "--user", "is-active", unit,
+                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out = (await p.communicate())[0].decode().strip()
+            if out != "active":
+                raise Fail("error", f"systemctl --user is-active {unit}: {out}")
+            return f"systemctl --user is-active {unit}: active"
+        await self.probe("service", f"{unit} (--user)", active, needs_live=True)
 
     async def memory(self):
         m = lambda **k: self.tool("memory", **{"kind": None, "text": None, "expires": None, "id": None,  # noqa: E731
