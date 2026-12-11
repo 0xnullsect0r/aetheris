@@ -63,6 +63,33 @@ PROMISE_RX = re.compile(
     r"when (?:it|that|they|this)(?:'s| is| are)? (?:done|finished|ready|back))[^.!?\n]*[.!?]?", re.I)
 
 
+DONE_EVIDENCE_CMD = ("cd {q} 2>/dev/null || {{ echo 'repo missing'; exit 0; }}; "
+                     "git rev-parse --git-dir >/dev/null 2>&1 || {{ echo 'not a git repo'; exit 0; }}; "
+                     "echo \"head: $(git log -1 --format='%h %cr: %s' 2>/dev/null | cut -c1-120)\"; "
+                     "echo \"uncommitted files: $(git status --porcelain 2>/dev/null | wc -l)\"; "
+                     "echo \"branch: $(git status -sb 2>/dev/null | head -1)\"")
+
+
+async def done_evidence(cwd: str) -> str:
+    """Live git facts for a worker that claims DONE: last commit, uncommitted files, ahead/behind its remote."""
+    import shlex
+    try:
+        rc, out = await host.sh(DONE_EVIDENCE_CMD.format(q=shlex.quote(config.expand(cwd))), 20)
+    except Exception as e:
+        return f"(could not check: {e})"
+    return "; ".join(l.strip() for l in (out or "").splitlines() if l.strip())[:400] or f"(no output, exit {rc})"
+
+
+def done_contradicted(evidence: str) -> str | None:
+    """Why the evidence contradicts a DONE claim, or None."""
+    m = re.search(r"uncommitted files: (\d+)", evidence or "")
+    if m and int(m.group(1)) > 0:
+        return f"{m.group(1)} uncommitted file(s)"
+    if re.search(r"\[ahead \d+", evidence or ""):
+        return "commits not pushed (" + re.search(r"\[ahead[^\]]*\]", evidence).group(0) + ")"
+    return None
+
+
 # ---------------------------------------------------------------- promises (persistent todo store)
 def promise_add(text: str, due_ts: float | None = None, source: str = "", project: str | None = None) -> int:
     text = " ".join((text or "").split())[:500]
@@ -545,8 +572,17 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             continue
         res = res if len(res) <= 900 else "…" + res[-900:]
         age = int((now - (latest["created"] or now)) / 3600)
+        ev = ""
+        if looks_done:   # self-correction (worker_done_trusted): never relay a worker's DONE at face value
+            ev = await done_evidence(w.cwd)
+            bad = done_contradicted(ev)
+            if bad:
+                ev += f" — CONTRADICTS DONE: {bad}"
+                db.audit("aetheris", "done_contradicted", f"{w.id} ({key}): {bad}")
         what = ("says it is DONE: confirm (check the repo/live result), then mark it done and tell the owner, or "
-                "send it the next step") if looks_done else (
+                "send it the next step. Auto-checked evidence: " + ev + (
+                    ". If anything there contradicts DONE (uncommitted/unpushed work, no recent commit), it is NOT "
+                    "done: send it back, don't report it" if ev else "")) if looks_done else (
                 "says it is waiting on the owner but asked no question: ask the owner yourself in the DM (plainly, "
                 "your recommendation included) and mark it waiting, or unblock it yourself")
         a.review.append(f"project {threads.title(key)} (key {key}): newest worker {w.id} [{w.kind}] in "
@@ -641,6 +677,17 @@ async def tick(bot, use_llm: bool = True) -> Audit:
                 a.actions.append(f"added the owner to the {name} thread (it was hidden from them)")
         except Exception:
             log.debug("thread membership sweep failed", exc_info=True)
+    from . import selfcheck
+    if selfcheck.due():   # nightly self-correction audit (archive action=selfcheck runs it on demand)
+        try:
+            res = await asyncio.to_thread(selfcheck.run)
+            a.actions.append(f"self-correction audit: {len(res['cases'])} new admission(s)"
+                             + (f", escalated {', '.join(res['escalated'])}" if res["escalated"] else ""))
+            if res["escalated"]:
+                a.alerts.append("A known failure pattern came back, so its automatic fix was made stricter: "
+                                + "; ".join(res["escalated"]))
+        except Exception:
+            log.exception("selfcheck failed")
     if a.review and use_llm:
         waited = 0.0
         while "main" in brain.inflight and waited < JUDGE_WAIT_S:

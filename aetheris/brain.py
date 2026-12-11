@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import availability as av
-from . import config, db, host, jobs, llm, proactive, prompts, ssh_access, sunshine, transcripts
+from . import config, db, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
 log = logging.getLogger("aetheris.brain")
@@ -29,7 +29,8 @@ CLAIM_RX = re.compile(
     r"\b(?:is|are|was|were|has been|have been|it's|they're|now)\s+(?:still\s+|now\s+|all\s+)?(?:running|working on|"
     r"restarted|resumed|deployed|live|fixed|done|complete|completed|finished|sent|delivered|unlocked|resolved|"
     r"healthy|up|stopped|merged|pushed|published|released)\b|\bI(?:'ve| have)\s+(?:sent|delivered|restarted|"
-    r"resumed|deployed|fixed|unlocked|resolved|checked|verified|confirmed)\b", re.I)
+    r"resumed|deployed|fixed|unlocked|resolved|checked|verified|confirmed)\b|\bI'm (?:now )?(?:unlocking|restarting|"
+    r"deploying|fixing|sending|resuming|rebooting|installing|merging|pushing)\b[^.!?\n]*\bnow\b", re.I)
 FACT_CHECK_NUDGE = ("(system fact-check, not from the owner) Your reply states as fact: \"{claim}\", but you ran no "
                     "tool this turn, so it is not checked. Verify it now with your tools (workers action=list, "
                     "job_status, run_shell, ssh...) and answer from what they return, or rewrite the reply to say "
@@ -42,6 +43,39 @@ def unverified_claim(text: str) -> str | None:
         if CLAIM_RX.search(sent_):
             return " ".join(sent_.split())[:200]
     return None
+
+
+# words that say nothing about WHAT a claim is about (state words, fillers): the rest must show up in evidence
+_CLAIM_STOP = set("""the and that this those these with from into onto have been were they them their there then than
+now still also just all its it's is are was any some your you our for not but yes running working restarted resumed
+deployed live fixed done complete completed finished sent delivered unlocked resolved healthy stopped merged pushed
+published released checked verified confirmed again already back down over after before when will would could should
+here what which who whom been being has had does did doing about very really fully properly""".split())
+
+
+def claim_subjects(claim: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9][a-z0-9_.-]{3,}", (claim or "").lower()) if w not in _CLAIM_STOP}
+
+
+def unsupported_claim(text: str, evidence: list[str]) -> str | None:
+    """The first sentence asserting live state that nothing checked this turn supports, or None.
+    Supported = a tool ran this turn AND its output mentions what the claim is about (a subject word). Root cause
+    of a real case: "The keyring is fixed and unlocked" was sent while the turn's only check was `uptime; pgrep
+    brave; tmux ls` (any tool used counted as verification). Self-correction pattern unchecked_claim."""
+    ev = "\n".join(evidence).lower()
+    for sent_ in re.split(r"(?<=[.!?\n])\s+", text or ""):
+        if not CLAIM_RX.search(sent_):
+            continue
+        subj = claim_subjects(sent_)
+        if not evidence or (subj and not any(w in ev for w in subj)):
+            return " ".join(sent_.split())[:200]
+    return None
+
+
+CLAIM_TOOL_NUDGE = ("ERROR: not sent. (system fact-check, not from the owner) This message states as fact: \"{claim}\", "
+                    "but nothing you checked this turn shows it. Check it first (run_shell, ssh, workers action=list, "
+                    "job_status...) and send what the check returned, or reword it as unverified. Sending the same "
+                    "text again goes through.")
 
 
 # Grouped tools: one tool per area with an `action`, so the list stays far under the API's 20-strict-tool cap.
@@ -146,9 +180,10 @@ TOOLS = [
         "~/transcripts; empty query = indexes) | read (file: a file name or a doc id from an ask hit; long files "
         "come in pages, pass offset from the hit or page footer) | thread (thread_id: save a project thread's "
         "transcript and delete it; quiet threads are archived automatically, use this when asked or a project "
-        "is done). Compaction summaries name their verbatim history as 'full transcript: <file>'. Unused fields null."),
+        "is done) | selfcheck (self-correction audit: every time you admitted a failure since since=YYYY-MM-DD (null = "
+        "since the last run), grouped by root-cause pattern, with escalations; runs nightly by itself). Compaction summaries name their verbatim history as 'full transcript: <file>'. Unused fields null."),
      "input_schema": {"type": "object", "additionalProperties": False,
-        "properties": {"action": {"type": "string", "enum": ["ask", "search", "read", "thread"]},
+        "properties": {"action": {"type": "string", "enum": ["ask", "search", "read", "thread", "selfcheck"]},
                        "query": NSTR, "file": NSTR, "offset": NINT, "thread_id": NINT,
                        "source": NSTR, "since": NSTR, "until": NSTR, "agent": NSTR, "thread": NSTR, "limit": NINT},
         "required": ["action"]}},
@@ -297,6 +332,8 @@ def _g_archive(i):
                                  "k": i.get("limit") or 8}
     if i.get("action") == "thread":
         return "archive_thread", {"thread_id": i.get("thread_id")}
+    if i.get("action") == "selfcheck":
+        return "selfcheck", {"since": i.get("since")}
     if i.get("action") == "read":
         return "archive_search", {"query": "", "file": i.get("file"), "offset": i.get("offset") or 0}
     return "archive_search", {"query": i.get("query") or "", "file": None}
@@ -543,6 +580,23 @@ class Brain:
                 if self.needs_compact(self._load(key)):
                     self.schedule_compact(key)  # background; never delays this or the next reply
 
+    async def _checked_tool(self, u, key: str, evidence: list[str], checked: set[str]) -> str:
+        """Run a tool, except that a message to a worker or the owner asserting state nothing checked this turn
+        shows is sent back once (self-correction: claims relayed to workers were never fact-checked)."""
+        inp = u.input or {}
+        txt = None
+        if u.name == "workers" and inp.get("action") == "send":
+            txt = inp.get("text")
+        elif u.name in ("notify",):
+            txt = inp.get("text") or inp.get("message")
+        if txt and config.get("behaviour.fact_check", True) and txt not in checked:
+            claim = unsupported_claim(txt, evidence)
+            if claim:
+                checked.add(txt)
+                db.audit("aetheris", "fact_check_tool", f"{key}: {u.name} {claim!r} sent back")
+                return CLAIM_TOOL_NUDGE.format(claim=claim)
+        return await self._run_tool(u.name, u.input, key)
+
     async def _turn(self, key: str, text: str, where: str, on_progress, auto_ack: bool = False) -> str:
         msgs = self._load(key)
         msgs.append({"role": "user", "content": [
@@ -553,6 +607,8 @@ class Brain:
         acked = False
         tools_used = 0
         fact_checked = False
+        evidence: list[str] = []          # this turn's tool results: what claims may rest on
+        tool_checked: set[str] = set()    # outgoing texts already sent back once
         self.failed[key] = False
         try:
             for _ in range(int(config.get("models.max_tool_rounds") or 14)):
@@ -587,7 +643,7 @@ class Brain:
                     continue
                 uses = [b for b in resp.content if b.type == "tool_use"]
                 if not uses:
-                    claim = unverified_claim(final) if not tools_used and not fact_checked else None
+                    claim = unsupported_claim(final, evidence) if not fact_checked else None
                     if claim and config.get("behaviour.fact_check", True):
                         # fact-check, enforced: a status claim with no tool check behind it this turn goes back
                         fact_checked = True
@@ -595,6 +651,12 @@ class Brain:
                         msgs.append({"role": "user", "content": [{"type": "text", "text": FACT_CHECK_NUDGE.format(
                             claim=claim)}]})
                         continue
+                    if fact_checked and config.get("behaviour.fact_check", True) and selfcheck.level(
+                            "unchecked_claim") >= 2:
+                        left = unsupported_claim(final, evidence)
+                        if left:   # escalated: a claim still unsupported after the nudge is labelled, not hidden
+                            final += f"\n-# (not verified this turn: {left[:120]})"
+                            db.audit("aetheris", "fact_check_labelled", f"{key}: {left!r}")
                     break
                 tools_used += len(uses)
                 if on_progress and texts and final and final not in sent:
@@ -611,7 +673,8 @@ class Brain:
                     except Exception:
                         log.exception("auto-ack send failed")
                 self.activity[key] = "; ".join(describe_tool(u.name, u.input) for u in uses)[:200]
-                results = await asyncio.gather(*(self._run_tool(u.name, u.input, key) for u in uses))
+                results = await asyncio.gather(*(self._checked_tool(u, key, evidence, tool_checked) for u in uses))
+                evidence += [r for r in results if not r.startswith("ERROR: not sent. (system fact-check")]
                 msgs.append({"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": u.id, "content": r[:12000],
                      **({"is_error": True} if r.startswith("ERROR") else {})}
@@ -812,6 +875,13 @@ class Brain:
             threads.open_thread(tid, inp["on"])
             return f"thread {tid} " + ("opened: worker output is shown there" if inp["on"] else
                                        "closed: worker output stays in the transcript")
+        if name == "selfcheck":
+            import datetime as _dt
+            since = None
+            if inp.get("since"):
+                since = _dt.datetime.fromisoformat(inp["since"][:10]).timestamp()
+            res = await asyncio.to_thread(selfcheck.run, since, True)
+            return selfcheck.report(res)
         if name == "notify":
             if key != "main":  # only the main conversation writes to the owner: hand it over as input
                 await self.bot.report_to_main(f"the {key} conversation wants {OWNER} told: {inp['text']}",

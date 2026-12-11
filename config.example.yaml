@@ -212,6 +212,10 @@ recall:                            # long-term memory (hybrid semantic + keyword
   remote_export: true              # also index Claude Code sessions and repo docs on the worker host
   threads: 4                       # embedder threads (kept low on purpose; runs at nice 19)
 
+selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
+  enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
+  hour: 3                          # local hour after which the nightly run happens
+
 deploy:                            # used by deploy/self-deploy.sh
   target: ""                       # ssh target of the brain host (e.g. aetheris@192.0.2.40); "" = this machine
   api_url: ""                      # the brain API as seen from that host; default http://127.0.0.1:8787

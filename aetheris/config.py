@@ -157,6 +157,7 @@ DEFAULTS: dict = {
     "self_evolve": {"enabled": False, "repo": "~/aetheris-src", "deploy_command": "bash deploy/self-deploy.sh",
                     "notes": ""},
     "recall": {"enabled": True, "remote_export": True, "threads": 4},
+    "selfcheck": {"enabled": True, "hour": 3},
     "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris"},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }

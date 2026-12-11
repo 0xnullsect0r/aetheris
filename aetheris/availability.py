@@ -88,10 +88,22 @@ def active_memories(kind: str | None = None) -> list:
     return out
 
 
+def _age(r) -> str:
+    """Facts/notes carry their age so stale ones read as such (self-correction pattern stale_memory: a remembered
+    state was repeated as current). Only shown from a day old."""
+    try:
+        if r["kind"] not in ("fact", "note") or not r["created"]:
+            return ""
+    except (KeyError, IndexError):
+        return ""
+    d = int((time.time() - r["created"]) / 86400)
+    return f" (saved {d}d ago; re-check before stating it as current)" if d >= 1 else ""
+
+
 def describe(r) -> str:
     if r["kind"] != "directive":
         exp = f" (until {fmt_ts(r['end_ts'])})" if r["end_ts"] else ""
-        return f"#{r['id']} [{r['kind']}] {r['text']}{exp}"
+        return f"#{r['id']} [{r['kind']}] {r['text']}{exp}{_age(r)}"
     when = ""
     if r["rrule"]:
         when = f"recurring {r['rrule']} for {r['duration_min']} min"
