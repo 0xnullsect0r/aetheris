@@ -13,7 +13,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from . import api, availability as av, config, db, host, jobs, llm, threads, voice
+from . import api, availability as av, config, db, host, jobs, llm, relay, threads, voice
 from .community import CommunityWatcher
 from .guard import install_guard, is_readonly_guild
 from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
@@ -879,8 +879,8 @@ class AetherisBot(discord.Client, Sink):
             for part in chunks(f"📣 {text}"):
                 await t.send(part)
         if urgency in ("normal", "urgent", "critical"):
-            await self.deliver(f"[{w.project if w else wid}] {text}" + (f" — {t.jump_url}" if t else ""), urgency,
-                               skip_post=True)
+            # never the worker's raw text: the assistant says it in its own words (no tag, header or link)
+            await self.deliver(await relay.update(w.project if w else "A worker", text), urgency, skip_post=True)
 
     async def worker_thread(self, w: Worker | None, recreate: bool = True):
         """The worker's project thread, or None. A thread that was deleted (or can't be fetched) is recreated
@@ -949,7 +949,7 @@ class AetherisBot(discord.Client, Sink):
         w = manager.get(r["worker_id"])
         opts = json.loads(r["options"] or "[]")
         who = w.project if w else "A worker"
-        text = question_text(who, r["question"], opts, link, reminder)
+        text = await self.question_dm_text(qid, who, r["question"], opts, reminder)
         urgency = r["urgency"] or "normal"
         route = av.route(urgency)
         if route in ("queue", "post"):
@@ -963,6 +963,20 @@ class AetherisBot(discord.Client, Sink):
         if route == "voice":
             asyncio.create_task(self.call(f"{who} needs you: {r['question']}"))
         return route
+
+    async def question_dm_text(self, qid: str, who: str, question: str, opts: list[str],
+                               reminder: bool = False) -> str:
+        """What the owner reads in the DM: never the worker's raw text. The assistant rewrites it (relay.question)
+        as one natural question; cached per question so a reminder repeats the same wording."""
+        cache = db.kv_get("question_dm_text", {}) or {}
+        text = cache.get(qid)
+        if not text:
+            text = await relay.question(who, question, opts)
+            live = {r["id"] for r in db.q("SELECT id FROM questions WHERE status='pending'")}
+            cache = {k: v for k, v in cache.items() if k in live}
+            cache[qid] = text
+            db.kv_set("question_dm_text", cache)
+        return f"Still need your call on this one. {text}" if reminder else text
 
     def _remember_question_msgs(self, qid: str, msgs: list):
         m = db.kv_get("question_msgs", {}) or {}

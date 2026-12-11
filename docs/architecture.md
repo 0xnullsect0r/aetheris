@@ -48,6 +48,10 @@ The owner DM is the only main chat surface (besides project threads, `#audit` an
 text channel, and a `#inbox` left by older versions is deleted on startup. A failed DM is retried (`DM_RETRIES`),
 then logged and audited (`dm_failed` + a line in `#audit`); it never falls back to a mention in a channel.
 Voice transcripts and replies, call notices and restart recovery all use the DM.
+Worker questions (`ask_human`) and notes (`tell_owner`) never reach the DM raw: `relay.sanitize()` strips
+`[project]` tags, "Pending question for ..." headers, Discord links and Options:/Recommendation: labels, and
+`relay.question()` / `relay.update()` rewrite them with the small model as one concise DM in the assistant's voice
+(cached per question for reminders). The project thread keeps the worker's full question and options.
 
 ## Proactive loop
 

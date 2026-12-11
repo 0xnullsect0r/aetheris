@@ -1,5 +1,6 @@
-"""Offline tests: worker questions reach the owner in full (chunked), with numbered options and how to answer,
-never with a dead thread link; DM replies answer them; unanswered questions are re-delivered."""
+"""Offline tests: worker questions reach the owner's DM rewritten in the assistant's voice (never raw: no tag,
+header, thread link or options template; the rewrite falls back to the sanitized text), with buttons on the last
+part; DM replies answer them; unanswered questions are re-delivered with the same wording."""
 import asyncio
 import json
 import os
@@ -9,7 +10,7 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
-from aetheris import bot as bot_mod, config, db, threads  # noqa: E402
+from aetheris import bot as bot_mod, config, db, relay, threads  # noqa: E402
 from aetheris.brain import brain  # noqa: E402
 from aetheris.workers import manager  # noqa: E402
 from test_typing import make_bot, patched  # noqa: E402
@@ -85,14 +86,18 @@ def setup_bot(w, threads_by_id, owner, projects=None):
 
     async def no_auto(*a):
         return None
+
+    async def no_llm(*a, **k):
+        raise RuntimeError("offline")  # the rewrite falls back to the sanitized worker text
     b.get_thread, b.owner = get_thread, get_owner
     b.chan = lambda name: projects if name == "projects" else None
     b.typing_poke = lambda ch: None
     return b, [(manager, "get", lambda wid: w if w and wid == w.id else None),
-               (bot_mod.av, "route", lambda u: "dm"), (brain, "try_autoanswer", no_auto)]
+               (bot_mod.av, "route", lambda u: "dm"), (brain, "try_autoanswer", no_auto),
+               (relay.llm, "quick", no_llm)]
 
 
-def test_full_long_question_with_options_and_live_link():
+def test_full_long_question_with_options_no_template_no_link():
     db.ex("DELETE FROM questions")
     q = "Which database should the service use? " + ("Context line about tradeoffs. " * 150)
     assert len(q) > 2000
@@ -103,10 +108,10 @@ def test_full_long_question_with_options_and_live_link():
         asyncio.run(b.post_question("q1"))
     dm = "\n".join(m.content for m in owner.sent)
     assert len(owner.sent) >= 2 and all(len(m.content) <= 2000 for m in owner.sent)
-    assert q.strip() in "".join(m.content for m in owner.sent)  # the full question, not cut at 300 chars
-    assert "**1.** Postgres" in dm and "**2.** SQLite" in dm and "**3.** MySQL" in dm
-    assert "reply to this message" in dm.lower()
-    assert th.jump_url in dm
+    assert q.strip() in "".join(m.content for m in owner.sent)  # fallback: the full question, not cut
+    assert "**1.**" not in dm and "Options" not in dm and "asks:**" not in dm  # no template
+    assert th.jump_url not in dm and "http" not in dm  # no thread link in the DM
+    assert th.sent and "Postgres" in "\n".join(th.sent)  # the thread keeps the full question + options
     assert owner.sent[-1].view is not None and all(m.view is None for m in owner.sent[:-1])
     assert set((db.kv_get("question_msgs") or {}).values()) == {"q1"}
 
@@ -120,7 +125,7 @@ def test_missing_thread_is_recreated_never_dead_link():
         asyncio.run(b.post_question("q2"))
     dm = "\n".join(m.content for m in owner.sent)
     assert pc.created and w.thread_id == 5000 and threads.thread_for("demo") == 5000
-    assert "channels/1/5000" in dm and "#unknown" not in dm
+    assert "Deploy now?" in dm and "channels/" not in dm and "#unknown" not in dm
 
 
 def test_missing_thread_without_projects_channel_skips_link():
@@ -189,7 +194,7 @@ def test_redeliver_after_30_minutes_then_stop_at_cap():
         asyncio.run(b.remind_questions())
     dm = "\n".join(m.content for m in owner.sent)
     assert "Old one" in dm and "Still there?" not in dm and "Capped" not in dm
-    assert "Still waiting" in dm and "**1.** ok" in dm and th.jump_url in dm
+    assert "Still need your call" in dm and th.jump_url not in dm
     assert status("q8")["pings"] == 2
     with patched(*p):
         asyncio.run(b.remind_questions())  # not again right away

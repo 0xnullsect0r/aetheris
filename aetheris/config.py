@@ -81,6 +81,7 @@ DEFAULTS: dict = {
         "autoanswer_from_memory": True,
         "question_redeliver_minutes": 30,
         "question_redeliver_max": 3,
+        "rewrite_worker_relays": True,  # worker questions/notes reach the owner rewritten in the assistant's voice
     },
     "proactive": {
         "enabled": True,

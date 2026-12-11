@@ -31,7 +31,9 @@ server = MCPServer(
         f"You are a worker run by {NAME}, {_poss} orchestrator. {OWNER} is usually not watching your terminal. "
         f"Use ask_human when you truly need a decision only {OWNER} can make (taste, money, accounts, irreversible "
         "or outward-facing choices, ambiguous requirements). Prefer sensible defaults otherwise and keep going. "
-        "Use tell_owner for milestones and when you finish."
+        "Use tell_owner for milestones and when you finish. Both go to "
+        f"{NAME}, who relays them to {OWNER} in its own words: send one plain question (or a one-line update) with "
+        "your recommendation in a sentence; no [project] tags, headers, links or Options/Recommendation templates."
         + (" You also have ssh to the owner's machines through the orchestrator." if "ssh" in FEATURES else "")
         + (" sunshine controls the game-stream host." if "sunshine" in FEATURES else "")
     ),
@@ -59,8 +61,10 @@ def _get(path: str, timeout: float = 70) -> dict:
 @server.tool()
 def ask_human(question: str, options: list[str] | None = None, urgency: str = "normal") -> str:
     """Ask the owner a question and wait for the answer (can take minutes to hours; they may be away or asleep).
+    It goes to the orchestrator, which asks the owner in its own words.
 
-    question: self-contained; the owner has not seen your terminal. Say what you found and what you recommend.
+    question: ONE plain, self-contained question (the owner has not seen your terminal), with what you recommend
+      and why in a sentence. No "[project]" tag, "Question for ..." header, links or Options:/Recommendation: labels.
     options: 2-4 short choices if it is a pick-one decision (put your recommendation first), else omit.
     urgency: low | normal | urgent | critical. Use urgent only when you are blocked and nothing else can proceed.
     """
@@ -140,7 +144,8 @@ def aetheris_status() -> str:
 
 @server.tool()
 def tell_owner(message: str, urgency: str = "low") -> str:
-    """Send the owner a short note (milestone, finished, heads-up). Does not wait. urgency: low | normal | urgent."""
+    """Send the owner a short note (milestone, finished, heads-up) via the orchestrator, which relays it in its own
+    words. One plain sentence or two; no tags, headers or links. Does not wait. urgency: low | normal | urgent."""
     _post("/notify", {"worker_id": WORKER_ID, "text": message, "urgency": urgency})
     return "sent"
 

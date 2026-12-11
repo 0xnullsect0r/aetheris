@@ -7,6 +7,7 @@ environment come from `config.yaml`; you can add your own with `environment.stan
 |---|---|---|---|
 | Never leave the owner waiting: say what you're about to do before slow tools | yes | an unannounced slow tool call gets an automatic `On it: ...` line (not in the quiet DM) | `behaviour.ack_first`, `behaviour.auto_ack_tools`, `behaviour.slow_tools` |
 | Quiet DM: only the typing indicator there | yes | no reactions / status lines in the DM | `discord.quiet_dm` |
+| Worker relays are never forwarded raw | worker brief | `relay.py`: worker questions / notes are stripped of `[project]` tags, headers, thread links and Options/Recommendation labels, then rewritten as one natural DM in the assistant's voice (sanitized text if the model is unavailable); options stay as buttons | `behaviour.rewrite_worker_relays` |
 | Long commands go to the background | yes | calls with a timeout > 30 s detach after `background_inline_seconds`; the owner is told when they finish | `behaviour.background_inline_seconds` |
 | Proactive audit loop | yes | `proactive.py` runs every tick: resumes interrupted workers, root-causes mass stops, probes hosts, checks the vault | `proactive.*` |
 | Promises are tracked until delivered | yes | "I'll report back / let you know / DM you when ..." sentences are captured; stale ones are re-raised | `promises.*` |

@@ -86,6 +86,7 @@ behaviour:                         # the generic rules, enforced in code where p
   autoanswer_from_memory: true     # worker questions clearly settled by stored facts/grants are answered for you
   question_redeliver_minutes: 30   # an unanswered worker question is sent to you again after this long
   question_redeliver_max: 3        # ...at most this many times (urgent/critical: every 15 min, 4 times)
+  rewrite_worker_relays: true      # worker questions/notes are rewritten as a natural DM (false: sanitized worker text)
 
 proactive:                         # the audit loop: runs every tick without being asked
   enabled: true
