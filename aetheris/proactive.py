@@ -119,9 +119,16 @@ def mark_project(project: str, state: str, note: str = "") -> str:
 
 
 def _sig(project_key: str) -> str:
-    rows = [r for r in db.q("SELECT id, turns, project FROM workers ORDER BY created")
+    rows = [r for r in db.q("SELECT * FROM workers ORDER BY created")
             if threads.canonical(r["project"]) == project_key]
-    return f"{rows[-1]['id']}:{rows[-1]['turns']}" if rows else ""
+    r = _lead(rows)
+    return f"{r['id']}:{r['turns']}" if r else ""
+
+
+def _lead(rows):
+    """A project's lead worker record: its canonical open worker (workers.canonical_row), else the newest row."""
+    from .workers import canonical_row
+    return canonical_row(rows) or (rows[-1] if rows else None)
 
 
 # ---------------------------------------------------------------- probes
@@ -191,7 +198,21 @@ async def probe_worker_host() -> dict:
         res.update(load=load, cpus=cpus, top=" ".join(top.split())[:160], sessions=set(SID_RX.findall(procs)))
         return True
     state = await _two_stage(config.WORKER_HOST or None, cmd)
+    if state == "up":
+        _LAST_SESSIONS.update(ts=time.time(), sessions=set(res["sessions"]))
     return {"ok": state == "up", "state": state, **res}
+
+
+_LAST_SESSIONS: dict = {"ts": 0.0, "sessions": None}
+
+
+def recent_sessions(max_age: float | None = None) -> set | None:
+    """The claude sessions running on the worker host as of the last successful probe (None = none recent), so
+    the brain's context shows live worker state without probing on every turn."""
+    age = 2 * TICK_S if max_age is None else max_age
+    if _LAST_SESSIONS["sessions"] is None or time.time() - _LAST_SESSIONS["ts"] > age:
+        return None
+    return set(_LAST_SESSIONS["sessions"])
 
 
 async def probe_host(name: str) -> str:
@@ -305,7 +326,7 @@ def _note_resume(wid: str):
     db.kv_set("resume_log", log_)
 
 
-async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None) -> bool:
+async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, sessions: set | None = None) -> bool:
     ok, _ = _may_resume(w.id)
     if not ok:
         told = db.kv_get("resume_gaveup", {}) or {}
@@ -315,8 +336,13 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None) -> 
             a.alerts.append(f"{w.project}: worker {w.id} keeps stopping ({why}); auto-restarted {RESUME_MAX}x in "
                             f"{RESUME_WINDOW // 3600}h, leaving it for a look")
         return False
-    if [x for x in manager.busy_in(w.cwd) if x is not w]:
-        a.info.append(f"{threads.title(w.project)}: {w.id} not restarted, another worker is busy in {config.tilde(w.cwd)}")
+    # spawn guard at resume: DB + live state (a turn in flight here, or a session still running on the host)
+    guard = manager.spawn_guard(w.cwd, sessions, exclude=w) if hasattr(manager, "spawn_guard") else (
+        "busy" if [x for x in manager.busy_in(w.cwd) if x is not w] else None)
+    if guard:
+        a.info.append(f"{threads.title(w.project)}: {w.id} not restarted, another worker is active in "
+                      f"{config.tilde(w.cwd)}")
+        db.audit("aetheris", "auto_resume_refused", f"{w.id} ({w.project}): {guard}"[:400])
         return False
     try:
         await w.send(prompt or RESUME_PROMPT.format(why=why))
@@ -415,11 +441,16 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             for wid in dropped:
                 w = manager.get(wid)
                 if w and w.status != "stopped" and not _alive(w, sessions):
-                    await _resume(w, "mass stop: " + cause[:120], a, manager)
+                    await _resume(w, "mass stop: " + cause[:120], a, manager, sessions=sessions)
     if bookkeeping:
         db.kv_set("proactive_snapshot", {"ts": now, "working": working_now})
 
-    # ---- projects: verify the LIVE state of each open project's newest worker, never the DB status
+    # ---- duplicates: one canonical worker per repo; superseded, inactive records are retired (needs live sessions)
+    if act and hasattr(manager, "retire_duplicates"):
+        for old, keep in await manager.retire_duplicates(sessions, "proactive audit"):
+            a.actions.append(f"retired duplicate {old}: superseded by {keep}, the repo's canonical worker")
+
+    # ---- projects: verify the LIVE state of each open project's canonical worker, never the DB status
     rows = db.q("SELECT * FROM workers ORDER BY created")
     by: dict[str, list] = {}
     for r in rows:
@@ -431,7 +462,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     one_per_repo = config.get("behaviour.one_agent_per_repo", True)
     live_by_project: dict[str, str] = {}
     for key, rs in by.items():
-        latest = rs[-1]
+        latest = _lead(rs)
         if latest["status"] in ("stopped", "gone"):
             continue  # archived, deliberately stopped, or superseded: not an open project
         st = ps.get(key, {})
@@ -441,10 +472,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         w = manager.get_or_load(latest["id"]) if hasattr(manager, "get_or_load") else manager.get(latest["id"])
         if w is None:
             continue
-        # older open workers of the same kind in the same repo are superseded: retire them (one agent per repo),
+        # other open workers of the same kind in the same repo are superseded: retire them (one agent per repo),
         # unless still busy here or an orphan still inside its allowed window (it may be mid-deploy)
         if act and one_per_repo and hasattr(manager, "retire"):
-            for r in rs[:-1]:
+            for r in rs:
+                if r["id"] == latest["id"]:
+                    continue
                 o = manager.get_or_load(r["id"])
                 if not o or r["status"] in ("stopped", "gone") or o.cwd != w.cwd or o.kind != w.kind or o.busy:
                     continue
@@ -467,7 +500,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                               f"({int(age / 60)} min; resumed when it ends or after {ORPHAN_GRACE_S // 60} min)")
                 continue
             await _resume(w, f"orphaned by a {config.NAME} restart for {int(age / 60)} min (output was lost)", a,
-                          manager)
+                          manager, sessions=sessions)
             continue
         if any(r["id"] in pending for r in rs):
             a.info.append(f"{threads.title(key)}: waiting on the owner's answer to a worker question")
@@ -484,7 +517,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if latest["id"] in interrupted or latest["status"] == "exited":
             why = f"{config.NAME} restarted mid-turn" if latest["id"] in interrupted else "the worker process exited"
             if act:
-                await _resume(w, why, a, manager)
+                await _resume(w, why, a, manager, sessions=sessions)
             else:
                 a.review.append(f"{threads.title(key)}: {w.id} interrupted ({why}); would be resumed")
             continue
@@ -495,7 +528,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if idle_s >= NUDGE_IDLE_S:
                 if act:
                     await _resume(w, f"idle {int(idle_s / 60)} min with the task unfinished", a, manager,
-                                  prompt=NUDGE_PROMPT)
+                                  prompt=NUDGE_PROMPT, sessions=sessions)
                 else:
                     a.review.append(f"{threads.title(key)}: {w.id} idle {int(idle_s / 60)} min, unfinished; would "
                                     "be restarted")
@@ -549,7 +582,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         proj = threads.canonical(p["project"]) if p["project"] else _project_of(p["text"], by.keys())
         ctx, cur = "", ""
         if proj and proj in by:
-            lr = by[proj][-1]
+            lr = _lead(by[proj])
             cur = f"{lr['id']}:{lr['turns']}:{lr['status']}"
             pst = (ps.get(proj) or {}).get("state")
             ctx = (f" — linked project {proj}: worker {live_by_project.get(proj) or lr['id'] + ' ' + lr['status']}"

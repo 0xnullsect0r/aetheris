@@ -1188,10 +1188,27 @@ class AetherisBot(discord.Client, Sink):
 
     # ---------- workers ----------
     async def open_worker(self, kind: str, project: str, cwd: str, brief: str, thread_id: int | None) -> str:
+        """Start work in a repo. One canonical worker per repo and kind: if one is actively working there, nothing
+        is started (an error names it; for the assistant's own repo the task is queued for it instead); if the
+        repo has a suspended/idle canonical worker, it is RESUMED with the task, never duplicated."""
+        from . import proactive
         cwd = config.expand(cwd)
-        busy = manager.busy_in(cwd)
-        if busy and kind == "builder" and config.get("behaviour.one_agent_per_repo", True):
-            return f"ERROR: {busy[0].id} is already working in {cwd}; one agent per repo."
+        sessions = proactive.recent_sessions()
+        if kind == "builder":
+            guard = manager.spawn_guard(cwd, sessions)
+            if guard:
+                o = manager.busy_in(cwd, sessions)[-1]
+                if project == config.NAME.lower():    # self_evolve: never cut off the builder already on it
+                    manager.queue_task(o.id, brief)
+                    if o.live_state(sessions) == "idle":
+                        await o.send("(see the queued task below)")
+                    return (f"queued: {o.id} is already working in {config.tilde(cwd)}; the task was queued for it "
+                            "and is delivered with its next message (nothing was retired)")
+                db.audit("aetheris", "spawn_refused", guard[:400])
+                return guard
+            canon = manager.canonical(cwd, kind)
+            if canon is not None:
+                return await self._resume_canonical(canon, project, brief, sessions)
         q = shlex.quote(cwd)
         await host.sh(f"[ -e {q} ] || {{ mkdir -p {q}" + (f" && git -C {q} init -q" if kind == "planner" else "") + "; }", 30)
         # one thread per project: reuse the project's thread unless one was given explicitly
@@ -1205,13 +1222,7 @@ class AetherisBot(discord.Client, Sink):
         await self.ensure_owner_in_thread(t)
         if kind == "planner":
             open_thread(t.id)  # the owner chats with planners in their thread
-        # one agent per repo: an older idle builder in this repo is superseded by the new one (never two at once)
-        retired = []
-        if kind == "builder" and config.get("behaviour.one_agent_per_repo", True):
-            for o in list(manager.workers.values()):
-                if o.kind == "builder" and o.cwd == cwd and o.status not in ("stopped", "gone"):
-                    await manager.retire(o, "superseded by a new builder in the same repo")
-                    retired.append(o.id)
+        retired = []  # nothing is superseded at start any more: an existing canonical worker is resumed above
         w = manager.create(project, cwd, kind, t.id, brief[:500])
         role = "Planner" if kind == "planner" else "Builder"
         # the thread-start notice never pings the owner (no mention, suppressed notification)
@@ -1248,6 +1259,24 @@ class AetherisBot(discord.Client, Sink):
         if added:
             db.audit("aetheris", "thread_owner_sweep", f"added to {len(added)}: {', '.join(added)[:400]}")
         return added
+
+    async def _resume_canonical(self, w: Worker, project: str, brief: str, sessions) -> str:
+        """Give a new task to the repo's existing (suspended or idle) worker instead of spawning a duplicate."""
+        t = await self.worker_thread(w)
+        if t is not None:
+            await self.ensure_owner_in_thread(t)
+            try:
+                await t.send(f"-# New task for **{project}** given to the existing worker {w.id} (resumed, "
+                             "not a new one).", silent=True, **QUIET)
+            except Exception:
+                pass
+        await w.send(brief)
+        from . import proactive
+        ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
+        db.audit("aetheris", "worker_resumed_canonical", f"{w.id} ({project}): {detail}")
+        where = f" in thread {t.jump_url} (thread_id {t.id})" if t is not None else ""
+        return (f"resumed existing {w.kind} {w.id}{where} with the task (one worker per repo, no new one); "
+                f"verified: {detail}" if ok else f"ERROR: tried to resume {w.id} but it is NOT running: {detail}")
 
     async def ensure_owner_in_thread(self, t) -> bool:
         """Discord only lists threads you are a member of: keep the owner a member of every live project thread.
@@ -1622,7 +1651,8 @@ class AetherisBot(discord.Client, Sink):
         async def status(inter: discord.Interaction):
             if not owner_only(inter):
                 return await inter.response.send_message("No.", ephemeral=True)
-            ws = "\n".join(w.line() for w in manager.workers.values() if w.status != "stopped") or "(none)"
+            from . import proactive
+            ws = "\n".join(manager.view(proactive.recent_sessions())) or "(none)"
             await inter.response.send_message(f"**Availability:** {av.current().line()}\n**{llm.budget_line()}**\n**Workers:**\n{ws}")
 
         @tree.command(description="Active memories, directives and grants")

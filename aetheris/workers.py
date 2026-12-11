@@ -51,6 +51,24 @@ def _tool_line(block: dict) -> str:
     return f"`{name}` {arg[:110]}"
 
 
+OPEN = ("stopped", "gone")  # statuses of closed workers; everything else is an open worker record
+
+
+def norm_cwd(cwd: str) -> str:
+    return os.path.normpath(config.expand(cwd)) if cwd else ""
+
+
+def canonical_row(rows):
+    """The one worker a repo keeps: among the open records, the newest one with real work (finished turns), else
+    the newest that was ever launched (has a session), else the newest. Older/empty duplicates are superseded."""
+    rows = [r for r in rows if r["status"] not in OPEN]
+    if not rows:
+        return None
+    worked = [r for r in rows if r["turns"]]
+    started = [r for r in rows if r["status"] != "new"]
+    return max(worked or started or rows, key=lambda r: r["created"] or 0)
+
+
 class Worker:
     def __init__(self, row):
         self.id: str = row["id"]
@@ -101,9 +119,13 @@ class Worker:
             return "stopped"
         return "suspended" if sessions is not None else "unknown"
 
-    def line(self, sessions: set | None = None) -> str:
+    def active(self, sessions: set | None = None) -> bool:
+        """Actively working right now: a turn in flight here, or its session still running on the worker host."""
+        return self.live_state(sessions) in ("running", "orphaned")
+
+    def line(self, sessions: set | None = None, state: str | None = None) -> str:
         r = db.one("SELECT * FROM workers WHERE id=?", self.id)
-        live = self.live_state(sessions)
+        live = state or self.live_state(sessions)
         last = " ".join((r["last_result"] or "").split())[:160]
         return (f"{self.id} [{self.kind}] {self.project} ({config.tilde(self.cwd)}) — {live}, "
                 f"{r['turns']} turns, thread_id {self.thread_id} — task: {self.task[:80]}"
@@ -185,6 +207,10 @@ class Worker:
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
 
     async def send(self, text: str):
+        queued = manager.take_queued(self.id)
+        if queued:  # tasks parked while this worker was busy elsewhere (e.g. an orphaned session) ride along
+            text += "\n\n" + "\n\n".join(f"({config.NAME}) Additional task queued for you while you were busy, "
+                                         f"do it after the above:\n{q}" for q in queued)
         await self.ensure_running()
         msg = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
         self.last_input = text
@@ -356,10 +382,12 @@ class Manager:
         return w
 
     def by_thread(self, thread_id: int) -> Worker | None:
-        """The thread's newest open worker (suspended or orphaned ones included: sending resumes them), loaded from
-        the DB if it was dropped from memory."""
-        r = db.one("SELECT id FROM workers WHERE thread_id=? AND status NOT IN ('stopped','gone') "
-                   "ORDER BY created DESC LIMIT 1", thread_id)
+        """The thread's worker: one with a turn in flight, else its canonical open worker (suspended or orphaned
+        ones included: sending resumes them), loaded from the DB if it was dropped from memory."""
+        busy = [w for w in self.workers.values() if w.thread_id == thread_id and w.busy]
+        if busy:
+            return busy[-1]
+        r = canonical_row(db.q("SELECT * FROM workers WHERE thread_id=?", thread_id))
         return self.get_or_load(r["id"]) if r else None
 
     def get(self, wid: str) -> Worker | None:
@@ -404,8 +432,121 @@ class Manager:
         rc = getattr(w.proc, "returncode", None)
         return False, f"process exited (rc={rc}) right after the start"
 
-    def busy_in(self, cwd: str) -> list[Worker]:
-        return [w for w in self.workers.values() if w.cwd == cwd and w.busy]
+    def in_repo(self, cwd: str, kind: str | None = None) -> list[Worker]:
+        """Every open worker record in this repo (DB, not just memory: dropped ones are reloaded), oldest first."""
+        c = norm_cwd(cwd)
+        out = []
+        for r in db.q("SELECT id, cwd, kind FROM workers WHERE status NOT IN ('stopped','gone') ORDER BY created"):
+            if norm_cwd(r["cwd"]) == c and (kind is None or r["kind"] == kind):
+                w = self.get_or_load(r["id"])
+                if w:
+                    out.append(w)
+        # in-memory workers whose DB row says closed but that still have a turn in flight count too
+        out += [w for w in self.workers.values() if w not in out and norm_cwd(w.cwd) == c and w.busy
+                and (kind is None or w.kind == kind)]
+        return out
+
+    def canonical(self, cwd: str, kind: str = "builder") -> Worker | None:
+        """The repo's one worker of this kind to resume (see canonical_row), or None."""
+        ws = {w.id: w for w in self.in_repo(cwd, kind)}
+        rows = [r for r in db.q("SELECT * FROM workers WHERE status NOT IN ('stopped','gone')") if r["id"] in ws]
+        r = canonical_row(rows)
+        return ws[r["id"]] if r else None
+
+    def busy_in(self, cwd: str, sessions: set | None = None) -> list[Worker]:
+        """Workers actively working in this repo, from the DB plus LIVE state: a turn in flight here, or (sessions
+        = claude session ids running on the worker host) a session still running there, orphaned by a restart."""
+        return [w for w in self.in_repo(cwd) if w.active(sessions)]
+
+    def spawn_guard(self, cwd: str, sessions: set | None = None, exclude: Worker | None = None) -> str | None:
+        """One agent per repo, at start AND resume: an error naming the worker already active in the repo (and how
+        to reach it), or None when it is free. Never retires or supersedes anything."""
+        if not config.get("behaviour.one_agent_per_repo", True):
+            return None
+        busy = [w for w in self.busy_in(cwd, sessions) if w is not exclude]
+        if not busy:
+            return None
+        o = busy[-1]
+        st = o.live_state(sessions)
+        how = ("message it with workers action=send worker_id=" + o.id if st == "running" else
+               "it was cut off by a restart and is still running on the worker host; the proactive loop resumes it "
+               "when it ends, then message it with workers action=send worker_id=" + o.id)
+        return (f"ERROR: {o.kind} {o.id} ({o.project}) is already {st} in {config.tilde(norm_cwd(cwd))}; one agent per "
+                f"repo, nothing was started. To give it more work, {how}.")
+
+    def view(self, sessions: set | None = None, limit: int = 12) -> list[str]:
+        """The workers view for the brain: only workers that are running (orphaned ones say so), idle (process up
+        between turns), or suspended-to-resume (the canonical record of a repo with nothing active: the next
+        message resumes it). Never 'unknown': with the host unchecked, a worker without a process of ours is the
+        suspended one to resume. Superseded duplicates and stopped ones are left out, summarised in one count."""
+        rows = db.q("SELECT * FROM workers WHERE status NOT IN ('stopped','gone') ORDER BY created")
+        groups: dict[tuple, list] = {}
+        for r in rows:
+            groups.setdefault((norm_cwd(r["cwd"]), r["kind"]), []).append(r)
+        shown, hidden = [], 0
+        for rs in groups.values():
+            keep = canonical_row(rs)
+            for r in rs:
+                w = self.get_or_load(r["id"])
+                if w is None:
+                    continue
+                st = w.live_state(sessions)
+                if st == "orphaned":
+                    shown.append((r["created"] or 0, w.line(state="running (orphaned by a restart: output lost)")))
+                elif st in ("running", "idle"):
+                    shown.append((r["created"] or 0, w.line(state=st)))
+                elif st in ("suspended", "unknown") and r["id"] == keep["id"]:
+                    shown.append((r["created"] or 0, w.line(state="suspended (resumes on the next message)")))
+                else:
+                    hidden += 1
+        shown += [(0, w.line(state="running")) for w in self.workers.values()
+                  if w.busy and w.id not in {r["id"] for r in rows}]
+        out = [ln for _, ln in sorted(shown, key=lambda x: x[0])][-limit:]
+        if hidden:
+            out.append(f"(+{hidden} superseded duplicate record(s) hidden; retired automatically)")
+        return out
+
+    # ---- tasks parked for a worker that can't take input right now (delivered with its next message)
+    def queue_task(self, wid: str, text: str):
+        q = db.kv_get("worker_task_queue", {}) or {}
+        q.setdefault(wid, []).append(text)
+        db.kv_set("worker_task_queue", q)
+        db.audit("aetheris", "worker_task_queued", f"{wid}: {text[:300]}")
+
+    def take_queued(self, wid: str) -> list[str]:
+        q = db.kv_get("worker_task_queue", {}) or {}
+        out = q.pop(wid, None) or []
+        if out:
+            db.kv_set("worker_task_queue", q)
+        return out
+
+    async def retire_duplicates(self, sessions: set | None, why: str = "duplicate") -> list[tuple[str, str]]:
+        """Retire superseded duplicate records: per repo and kind, every open worker except the canonical one that
+        is not active (no turn in flight, no session on the worker host), has no pending question and nothing
+        queued. Needs the worker host's live sessions (None = not checked: nothing is retired, an orphan might be
+        mid-task). Idempotent; each retirement is audited. -> [(retired id, canonical id)]."""
+        if sessions is None:
+            return []
+        pending = {r["worker_id"] for r in db.q("SELECT worker_id FROM questions WHERE status='pending'")}
+        queued = db.kv_get("worker_task_queue", {}) or {}
+        rows = db.q("SELECT * FROM workers WHERE status NOT IN ('stopped','gone') ORDER BY created")
+        groups: dict[tuple, list] = {}
+        for r in rows:
+            groups.setdefault((norm_cwd(r["cwd"]), r["kind"]), []).append(r)
+        out = []
+        for rs in groups.values():
+            keep = canonical_row(rs)
+            if keep is None or len(rs) < 2:
+                continue
+            for r in rs:
+                if r["id"] == keep["id"] or r["id"] in pending or queued.get(r["id"]):
+                    continue
+                o = self.get_or_load(r["id"])
+                if o is None or o.active(sessions):
+                    continue
+                await self.retire(o, f"{why}: superseded by {keep['id']}, the repo's canonical worker")
+                out.append((o.id, keep["id"]))
+        return out
 
     async def suspend_idle(self, after_s: int = 1800):
         for w in list(self.workers.values()):

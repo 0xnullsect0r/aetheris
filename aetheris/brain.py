@@ -392,7 +392,7 @@ class Brain:
         a = av.current()
         mems = av.active_memories()
         mem_lines = [av.describe(m) for m in mems][-int(config.get("memory.max_in_context") or 60):]
-        workers = [w.line() for w in manager.workers.values() if w.status != "stopped"][-12:]
+        workers = manager.view(proactive.recent_sessions())  # running / idle / suspended-to-resume only
         try:
             job_lines = jobs.context_lines()
         except Exception:
@@ -689,8 +689,7 @@ class Brain:
             except Exception:
                 pc = {}
             sessions = pc.get("sessions") if pc.get("ok") else None
-            ws = [w for w in manager.workers.values() if w.status not in ("stopped", "gone")]
-            out = "\n".join(w.line(sessions) for w in ws) or "(no open workers)"
+            out = "\n".join(manager.view(sessions, limit=40)) or "(no open workers)"
             out += ("\n(live state checked on the worker host just now: running = turn in flight, idle = process up "
                     "between turns, suspended = no process, resumes on the next message, orphaned = still running "
                     "but cut off by a restart, its output is lost; the proactive loop resumes it)" if sessions is not None
@@ -856,7 +855,7 @@ def _list_projects_cmd() -> str:
 async def list_projects() -> str:
     _, out = await host.sh(_list_projects_cmd(), 30)
     lines = [config.tilde(l) for l in out.splitlines() if l.strip()]
-    w = [x.line() for x in manager.workers.values() if x.status != "stopped"]
+    w = manager.view(proactive.recent_sessions())
     return "\n".join(lines) + ("\n\nworkers:\n" + "\n".join(w) if w else "")
 
 
