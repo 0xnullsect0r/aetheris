@@ -32,8 +32,10 @@ History is compacted in the background at 60% of the limits: the full verbatim h
 
 ## Workers
 
-`workers.Worker` wraps one `claude` CLI process speaking stream-json. Text is relayed to the project thread,
-tool calls are batched into compact `-#` lines, results mark the worker idle. Sessions are resumable: a dead
+`workers.Worker` wraps one `claude` CLI process speaking stream-json. Its text and tool lines (batched into compact
+`-#` lines) are shown in the project thread only once the owner opened it (wrote there, a planner thread, or
+`workers action=watch`; `discord.relay_worker_text: true` = always); otherwise they stay in the transcript. Results
+mark the worker idle. Sessions are resumable: a dead
 process restarts with `--resume` on the next message; a nonzero exit within 30 s auto-restarts (twice). Idle
 processes are suspended after `workers.idle_suspend_minutes`. When the brain lives on another machine, workers
 are started over ssh and an orphaned process holding the same session is reaped first.
@@ -57,7 +59,15 @@ DM, with the question's buttons when the batch holds a single question. No separ
 the owner; if the main turn fails nothing is sent (questions are retried by the reminder loop). While the owner is
 unavailable, events wait in the outbox for the main context's welcome-back message. `deliver()` drops a
 near-identical delivery within `discord.dm_dedupe_seconds` as a safety net. The main context can answer a question
-itself with `workers action=answer`. The project thread keeps the worker's full question and options.
+itself with `workers action=answer`. An opened project thread also gets the worker's full question and options.
+A DM reply/number that answers a question gets a ✅ reaction (no receipt message); an ambiguous or stale one goes to
+the main conversation. A thread conversation's `notify` / voice is handed to the main conversation too.
+
+Enforcement: `guard.py` wraps discord.py's HTTP client. A new message in the owner DM is refused (`SendBlocked`,
+audit `dm_blocked`) unless the sender is tagged as the main conversation (`outgoing.source("main:...")`, set only
+around the main context's own send calls; `bot.dm_send(source=...)` requires it). Every outgoing message, including
+interaction and webhook posts, is audited as `discord_out` with `src=` (explicit tag, else `auto:<module.function>`
+from the call stack) and `dest=`. `tests/test_owner_dm_guard.py` fails if a non-main path reaches the DM.
 
 ## Proactive loop
 

@@ -386,6 +386,8 @@ def test_long_deliveries_are_chunked():
     w = add(m, "longnote")
     orig_mgr = bot_mod.manager.workers
     bot_mod.manager.workers = m.workers
+    from aetheris import threads
+    threads.open_thread(w.thread_id)
     try:
         run(b.worker_note(w.id, "y" * 3000, "low"))
     finally:

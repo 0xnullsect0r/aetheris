@@ -14,11 +14,12 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from . import api, availability as av, config, db, host, jobs, llm, prompts, relay, threads, voice
+from . import api, availability as av, config, db, host, jobs, llm, outgoing, prompts, relay, threads, voice
 from .community import CommunityWatcher
-from .guard import install_guard, is_readonly_guild
+from .guard import SendBlocked, install_guard, is_readonly_guild
 from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
 from .brain import brain
+from .threads import open_thread, thread_is_open
 from .workers import Sink, Worker, manager
 
 log = logging.getLogger("aetheris.bot")
@@ -155,11 +156,12 @@ class QuestionView(discord.ui.View):
         async def cb(inter: discord.Interaction):
             if inter.user.id != config.DISCORD_OWNER_ID:
                 return await inter.response.send_message("Not for you.", ephemeral=True)
-            ok = api.answer_question(qid, opt)
-            for item in self.children:
+            api.answer_question(qid, opt)
+            for item in self.children:  # the receipt is the picked button turning green (no extra message)
                 item.disabled = True
+                if getattr(item, "label", None) == opt[:80]:
+                    item.style = discord.ButtonStyle.success
             await inter.response.edit_message(view=self)
-            await inter.followup.send(f"-# answered: **{opt}**" if ok else "-# already answered")
         return cb
 
 
@@ -501,10 +503,16 @@ class AetherisBot(discord.Client, Sink):
         owner = await self.owner()
         return owner.dm_channel or await owner.create_dm()
 
-    async def dm_send(self, parts: list[str], *, view=None, silent: bool = False, what: str = "message") -> list:
-        """Send parts to the owner DM (view on the last part). Retries the unsent parts with a fresh DM channel
-        (DM_RETRIES); on final failure logs and audits it. Never falls back to a channel or a mention ping.
-        Returns the sent messages."""
+    async def dm_send(self, parts: list[str], *, source: str, view=None, silent: bool = False,
+                      what: str = "message") -> list:
+        """Send parts to the owner DM (view on the last part). Only the main conversation's text may come here:
+        `source` must be a main source (outgoing.is_main), else nothing is sent. Retries the unsent parts with a
+        fresh DM channel (DM_RETRIES); on final failure logs and audits it. Never falls back to a channel or a
+        mention ping. Returns the sent messages."""
+        if not outgoing.is_main(source):
+            log.error("dm_send refused: %s is not the main conversation", source)
+            db.audit("guard", "dm_blocked", f"src={source} :: {' '.join(parts)[:400]}")
+            return []
         sent: list = []
         err = None
         for wait in DM_RETRIES:
@@ -517,10 +525,14 @@ class AetherisBot(discord.Client, Sink):
                     kw = {"silent": True, **QUIET} if silent else {}
                     if view is not None and i == len(parts) - 1:
                         kw["view"] = view
-                    sent.append(await owner.send(parts[i], **kw))
+                    with outgoing.source(source):
+                        sent.append(await owner.send(parts[i], **kw))
                 if getattr(owner, "dm_channel", None):
                     self.typing_poke(owner.dm_channel)  # a turn may be working in the DM right now
                 return sent
+            except SendBlocked as e:
+                err = e
+                break
             except Exception as e:
                 err = e
                 log.warning("DM %s failed (%d/%d sent): %s", what, len(sent), len(parts), e)
@@ -713,11 +725,13 @@ class AetherisBot(discord.Client, Sink):
             heard = await voice.stt(path)
             os.unlink(path)
             text = (text + " " + heard).strip()
-            await msg.reply(f"-# 🎙️ {heard or '(nothing heard)'}", mention_author=False)
+            with outgoing.source("main:heard" if isinstance(msg.channel, discord.DMChannel) else "heard"):
+                await msg.reply(f"-# 🎙️ {heard or '(nothing heard)'}", mention_author=False)
         if not text:
             return True
         ch = msg.channel
         if isinstance(ch, discord.Thread):
+            open_thread(ch.id)
             w = manager.by_thread(ch.id)
             if w and not addressed(text):
                 pend = db.q("SELECT id FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
@@ -744,9 +758,10 @@ class AetherisBot(discord.Client, Sink):
         reply = await self.run_turn(ch, key, text, where, indicators=shows_indicators(ch),
                                     quiet=self.shows_typing(ch))
         if reply:
-            await self.send_reply(ch, reply, speak=spoke)
+            await self.send_reply(ch, reply, speak=spoke, source=key)
         elif self.shows_typing(ch) and reply_footer():
-            await ch.send(reply_footer(), silent=True, **QUIET)  # the reply went out as progress text: close it
+            with outgoing.source(key):  # the reply went out as progress text: close it
+                await ch.send(reply_footer(), silent=True, **QUIET)
         if brain.failed.get(key) and shows_indicators(ch):
             raise RuntimeError("brain turn failed")  # -> ❌ (the error text was already posted)
         return True
@@ -786,7 +801,8 @@ class AetherisBot(discord.Client, Sink):
         async def send(t: str):
             last[0] = time.time()
             for part in chunks(t):
-                await ch.send(part)
+                with outgoing.source(key):  # this conversation's own text ("main" only for the DM turn)
+                    await ch.send(part)
             self.typing_poke(ch)  # posting cleared the typing indicator; the turn is still working
 
         async def typing():
@@ -838,50 +854,57 @@ class AetherisBot(discord.Client, Sink):
                 return  # posted where the owner was talking
         await self.report_to_main(f"background job finished: {text}", "normal" if r["status"] == "done" else "urgent")
 
-    async def send_reply(self, ch, text: str, speak: bool = False):
+    async def send_reply(self, ch, text: str, speak: bool = False, source: str = ""):
+        """A conversation's reply in its own channel. `source` = its conversation key ("main" for the DM)."""
+        src = source or outgoing.current()
         for part in (with_footer(text) if self.shows_typing(ch) else chunks(text)):
-            await ch.send(part)
+            with outgoing.source(src):
+                await ch.send(part)
         live = self._owner_in_voice() and not getattr(ch, "_aetheris_voice", False)
         if live:
             asyncio.create_task(self.speak(text, posted=time.time()))
         if speak and config.VOICE_ENABLED and not live:  # in the call he hears it live; skip the voice note
             try:
                 path = await voice.tts(text, "ogg")
-                await ch.send(file=discord.File(path, filename=f"{NAME.lower()}.ogg"))
+                with outgoing.source(src):
+                    await ch.send(file=discord.File(path, filename=f"{NAME.lower()}.ogg"))
                 os.unlink(path)
             except Exception:
                 log.exception("tts reply failed")
 
     # ---------- worker sink ----------
     async def worker_text(self, w: Worker, text: str):
-        t = await self.get_thread(w.thread_id)
-        if not t:
-            return
-        for part in chunks(text):
-            await t.send(part)
+        """A worker's plain text. It is never relayed to the DM, and shown in its project thread only once the
+        owner opened that thread (wrote there / asked for it / a planner they chat with); otherwise it stays in
+        the worker's transcript, where the main conversation can read it."""
         await self._worker_answered(w)
+        t = await self.get_thread(w.thread_id) if thread_is_open(w.thread_id) else None
+        if t:
+            for part in chunks(text):
+                await t.send(part)
         if w.kind == "planner" and "PLAN READY:" in text:
             path = text.split("PLAN READY:", 1)[1].strip().split()[0]
-            await t.send("Plan's ready. Build it?", view=BuildView(w.id, path))
+            if t:
+                await t.send("Plan's ready. Build it?", view=BuildView(w.id, path))
             await self.report_to_main(f"the {w.project} planner ({w.id}) finished the plan ({path}); it waits for "
                                       f"{OWNER}'s go-ahead (the Build it button in the project thread).", "normal")
         if self._owner_in_voice() and w.kind == "planner":
             asyncio.create_task(self.speak(text))
 
     async def worker_tools(self, w: Worker, lines: list[str]):
-        t = await self.get_thread(w.thread_id)
+        t = await self.get_thread(w.thread_id) if thread_is_open(w.thread_id) else None
         if t:
             shown = lines[:10] + ([f"…and {len(lines) - 10} more"] if len(lines) > 10 else [])
             await t.send("\n".join(f"-# {ln}" for ln in shown), silent=True, **QUIET)
 
     async def worker_result(self, w: Worker, result: str, cost: float):
-        t = await self.get_thread(w.thread_id)
+        t = await self.get_thread(w.thread_id) if thread_is_open(w.thread_id) else None
         if t:
             await t.send(f"-# ⏸ {w.id} waiting for you · turn {w.turns}", silent=True, **QUIET)
         await self._worker_answered(w)
 
     async def worker_exit(self, w: Worker, rc: int, err: str):
-        t = await self.get_thread(w.thread_id)
+        t = await self.get_thread(w.thread_id) if thread_is_open(w.thread_id) else None
         await self._worker_answered(w, ok=False)
         note = f"⚠️ worker {w.id} exited ({rc}). Send a message here to resume it."
         if t:
@@ -890,7 +913,7 @@ class AetherisBot(discord.Client, Sink):
 
     async def worker_note(self, wid: str, text: str, urgency: str):
         w = manager.get(wid)
-        t = await self.get_thread(w.thread_id) if w else None
+        t = await self.get_thread(w.thread_id) if w and thread_is_open(w.thread_id) else None
         if t:
             for part in chunks(f"📣 {text}"):
                 await t.send(part)
@@ -917,6 +940,8 @@ class AetherisBot(discord.Client, Sink):
             log.exception("recreating the %s thread failed", w.project)
             return None
         if w.thread_id:
+            if thread_is_open(w.thread_id):
+                open_thread(t.id)
             threads.forget_thread(w.thread_id)
         threads.set_thread(w.project, t.id)
         w.thread_id = t.id
@@ -934,7 +959,7 @@ class AetherisBot(discord.Client, Sink):
         w = manager.get(r["worker_id"])
         opts = json.loads(r["options"] or "[]")
         auto = await brain.try_autoanswer(w.line() if w else r["worker_id"], r["question"], opts)
-        t = await self.worker_thread(w)
+        t = await self.worker_thread(w) if w and thread_is_open(w.thread_id) else None
         if auto:
             api.answer_question(qid, auto, by="aetheris")
             if t:
@@ -1054,19 +1079,16 @@ class AetherisBot(discord.Client, Sink):
             open_qs = db.q("SELECT id FROM questions WHERE status='pending' AND id IN (%s)"
                            % ",".join("?" * len(set(m.values()))), *set(m.values())) if m else []
             if len(open_qs) > 1:
-                await msg.channel.send("-# Several questions are open: reply to the one you mean.", **QUIET)
-                return True
+                return False  # ambiguous: the main conversation sorts it out (workers list / answer)
             if not open_qs:
                 return False
             qid = open_qs[0]["id"]
         r = db.one("SELECT * FROM questions WHERE id=?", qid)
         if not r or r["status"] != "pending":
-            await msg.channel.send("-# That question was already answered.", **QUIET)
-            return True
+            return False  # already answered: the main conversation reads it as a normal message
         ans = resolve_choice(text, json.loads(r["options"] or "[]"))
         api.answer_question(qid, ans)
-        w = manager.get(r["worker_id"])
-        await msg.channel.send(f"-# answered{' ' + w.project if w else ''}: **{ans[:300]}**", **QUIET)
+        await self._ack(msg, "✅")  # the receipt is a reaction on the owner's own message, never a message
         return True
 
     async def remind_questions(self):
@@ -1103,6 +1125,8 @@ class AetherisBot(discord.Client, Sink):
             t = await pc.create_thread(name=threads.title(project)[:90],
                                        type=discord.ChannelType.public_thread, auto_archive_duration=10080)
         threads.set_thread(project, t.id)
+        if kind == "planner":
+            open_thread(t.id)  # the owner chats with planners in their thread
         w = manager.create(project, cwd, kind, t.id, brief[:500])
         role = "Planner" if kind == "planner" else "Builder"
         # the thread-start notice never pings the owner (no mention, suppressed notification)
@@ -1131,11 +1155,12 @@ class AetherisBot(discord.Client, Sink):
                     for part in chunks(text):
                         await t.send(part, silent=True, **QUIET)
                 else:
-                    return await self.dm_send(with_footer(text), view=view, silent=True, what="post")
+                    return await self.dm_send(with_footer(text), view=view, silent=True, what="post",
+                                              source="main:deliver")
             return []
         vch = self.get_channel(self.ch.get("voice", 0)) if route == "voice" else None
         body = text + (f"\n-# 📞 join {vch.mention}" if vch else "")  # one message, not a separate ping
-        sent = await self.dm_send(with_footer(body), view=view, what=route)
+        sent = await self.dm_send(with_footer(body), view=view, what=route, source="main:deliver")
         if route == "voice" and sent:
             asyncio.create_task(self.call(text))
         return sent
@@ -1150,7 +1175,8 @@ class AetherisBot(discord.Client, Sink):
         path = await voice.tts(text, "ogg")
         try:
             owner = await self.owner()
-            await owner.send(file=discord.File(path, filename=f"{NAME.lower()}.ogg"))
+            with outgoing.source("main:voice_note"):
+                await owner.send(file=discord.File(path, filename=f"{NAME.lower()}.ogg"))
         finally:
             os.unlink(path)
         return f"voice note sent ({voice.tts_provider()})"
@@ -1191,7 +1217,8 @@ class AetherisBot(discord.Client, Sink):
             return
         try:
             dm = await self.owner_dm()
-            await dm.send(f"-# 🎙️ (voice) {text}", silent=True, **QUIET)
+            with outgoing.source("main:voice"):  # the owner's own words, echoed for the record
+                await dm.send(f"-# 🎙️ (voice) {text}", silent=True, **QUIET)
             self.typing_hold(dm)
         except Exception:
             log.exception("voice transcript to the DM failed")
@@ -1210,7 +1237,7 @@ class AetherisBot(discord.Client, Sink):
             if self.vc and self.vc.is_connected() else None  # start speech before posting text
         try:
             # silent while they listen live; a normal (notifying) DM when they left before the answer
-            await self.dm_send(with_footer(reply), silent=task is not None, what="voice reply")
+            await self.dm_send(with_footer(reply), silent=task is not None, what="voice reply", source="main:voice")
         finally:
             if dm:
                 self.typing_release(dm)

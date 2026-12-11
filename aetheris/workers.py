@@ -1,7 +1,7 @@
 """Claude Code workers on the subscription (the `claude` CLI), one long-lived process per worker.
 
-Each worker speaks stream-json on stdin/stdout, so the owner's messages can be fed in at any time. Output is
-relayed to the worker's Discord thread through a `sink` (set by the bot). Sessions are resumable: if the
+Each worker speaks stream-json on stdin/stdout, so the owner's messages can be fed in at any time. Output goes to
+a `sink` (set by the bot), which shows it in the project thread only once the owner opened that thread. Sessions are resumable: if the
 process dies or Aetheris restarts, the next message starts it again with --resume.
 """
 import asyncio

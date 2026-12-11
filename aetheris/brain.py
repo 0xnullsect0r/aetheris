@@ -58,11 +58,13 @@ TOOLS = [
         "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active: done "
         "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it) | answer (worker_id = "
         "a pending question id like q1a2b3c, text = the answer: unblocks that worker's ask_human; list shows open "
-        "questions). cwd: project "
+        f"questions) | watch / unwatch (project: show / stop showing that worker's output in its thread; worker text "
+        f"is never relayed to {OWNER} otherwise, writing in a thread opens it). cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
-                                                             "stop", "projects", "audit", "mark", "answer"]},
+                                                             "stop", "projects", "audit", "mark", "answer",
+                                                             "watch", "unwatch"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
         "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
     {'name': 'run_shell',
@@ -249,6 +251,9 @@ def _g_workers(i):
         return "proactive_audit", {}
     if a == "answer":
         return "answer_question", {"qid": (i.get("worker_id") or "").strip(), "text": i.get("text") or ""}
+    if a in ("watch", "unwatch"):
+        return "watch_thread", {"project": i.get("project") or "", "on": a == "watch",
+                                "thread_id": i.get("thread_id")}
     if a == "mark":
         return "mark_project", {"project": i.get("project") or "", "state": (i.get("text") or "").strip().lower()}
     return ("list_projects" if a == "projects" else "list_workers"), {}
@@ -632,6 +637,9 @@ class Brain:
                 return out
             if not inp["text"].strip():
                 return "ERROR: speak needs text"
+            if key != "main":  # only the main conversation speaks to the owner
+                await self.bot.report_to_main(f"the {key} conversation wants {OWNER} told (by voice): {inp['text']}")
+                return "handed to the main conversation"
             return await self.bot.voice_note(inp["text"])
         if name == "list_memories":
             rows = av.active_memories(inp.get("kind") or None)
@@ -748,7 +756,19 @@ class Brain:
                 if t:
                     out += "; thread archived to " + await self.bot.archive_project_thread(t, "project done")
             return out
+        if name == "watch_thread":
+            from . import threads
+            tid = inp.get("thread_id") or threads.thread_for(inp["project"])
+            if not tid:
+                return f"ERROR: no thread for project {inp['project']!r}"
+            threads.open_thread(tid, inp["on"])
+            return f"thread {tid} " + ("opened: worker output is shown there" if inp["on"] else
+                                       "closed: worker output stays in the transcript")
         if name == "notify":
+            if key != "main":  # only the main conversation writes to the owner: hand it over as input
+                await self.bot.report_to_main(f"the {key} conversation wants {OWNER} told: {inp['text']}",
+                                              inp["urgency"])
+                return "handed to the main conversation (it tells the owner in its own words)"
             await self.bot.deliver(inp["text"], inp["urgency"])
             return "delivered (routed by availability)"
         return f"ERROR: unknown tool {name}"

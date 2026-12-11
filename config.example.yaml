@@ -34,6 +34,7 @@ discord:
   typing_every: 8                  # re-trigger typing this often while working (one trigger lasts ~10s)
   typing_cap_seconds: 10800        # safety cap on one typing keepalive
   dm_dedupe_seconds: 120           # safety net: a (near-)identical delivery to you this soon is dropped
+  relay_worker_text: false         # worker output in project threads only once you open the thread (write there)
   # Small-text divider closing every finished reply / notification in the DM ("" turns it off).
   # {name} = assistant name, {time} = a Discord timestamp shown in the reader's own time zone. Never spoken by TTS.
   reply_footer: "-# ──────  {name} · {time}"

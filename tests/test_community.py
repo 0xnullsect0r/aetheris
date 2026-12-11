@@ -14,7 +14,7 @@ import _setup  # noqa: E402,F401
 import discord  # noqa: E402
 from discord.http import Route  # noqa: E402
 
-from aetheris import community, db, guard, llm  # noqa: E402
+from aetheris import community, db, guard, llm, outgoing  # noqa: E402
 
 HOME_CH, WATCHED_CH, DM_CH = 11, 22, 33
 CH_GUILD = {HOME_CH: "1", WATCHED_CH: "2", DM_CH: None}
@@ -48,7 +48,13 @@ def test_guard_blocks_watched_guild_writes():
     async def go():
         post = lambda cid: Route("POST", "/channels/{channel_id}/messages", channel_id=cid)  # noqa: E731
         assert await c.http.request(post(HOME_CH)) == {"ok": True}
-        assert await c.http.request(post(DM_CH)) == {"ok": True}
+        with outgoing.source("main"):  # only the main conversation may write to the owner DM
+            assert await c.http.request(post(DM_CH)) == {"ok": True}
+        try:
+            await c.http.request(post(DM_CH))
+            raise AssertionError("non-main DM write not blocked")
+        except guard.SendBlocked:
+            pass
         for r in (post(WATCHED_CH),
                   Route("PUT", "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me",
                         channel_id=WATCHED_CH, message_id=5, emoji="x"),

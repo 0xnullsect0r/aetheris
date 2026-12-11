@@ -62,6 +62,23 @@ def set_thread(project: str, tid: int | None) -> None:
     db.kv_set("project_threads", m)
 
 
+def open_thread(tid: int | None, on: bool = True) -> None:
+    """Mark a project thread as opened by the owner (they wrote there, asked to watch it, or chat with its planner).
+    Worker output (text, tool lines, notes, questions) is posted only in opened threads, unless
+    discord.relay_worker_text is on; otherwise it stays in the worker's transcript."""
+    if not tid:
+        return
+    s = set(db.kv_get("open_threads", []) or [])
+    s = (s | {int(tid)}) if on else (s - {int(tid)})
+    db.kv_set("open_threads", sorted(s))
+
+
+def thread_is_open(tid: int | None) -> bool:
+    if not tid:
+        return False
+    return bool(config.get("discord.relay_worker_text")) or int(tid) in set(db.kv_get("open_threads", []) or [])
+
+
 def forget_thread(tid: int) -> None:
     m = db.kv_get("project_threads", {}) or {}
     db.kv_set("project_threads", {k: v for k, v in m.items() if int(v) != int(tid)})

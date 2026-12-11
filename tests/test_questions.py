@@ -135,7 +135,7 @@ def test_question_goes_to_main_context_not_dm():
     assert len(owner.sent) == 1 and dm.startswith("Quick one from me: q1")  # only the main context's words
     assert "Which database" not in dm and th.jump_url not in dm
     assert owner.sent[-1].view is not None
-    assert th.sent and "Postgres" in "\n".join(th.sent)  # the thread keeps the full question + options
+    assert th.sent == []  # the owner never opened the thread: worker text is not posted anywhere they read
     assert set((db.kv_get("question_msgs") or {}).values()) == {"q1"}
 
 
@@ -144,10 +144,12 @@ def test_missing_thread_is_recreated_never_dead_link():
     w, owner, pc = worker(thread_id=901), Owner(), Projects()
     add_question("q2", "Deploy now?", ["yes", "no"])
     b, p = setup_bot(w, {}, owner, projects=pc)
+    threads.open_thread(901)  # the owner had opened the (now deleted) thread
     with patched(*p):
         drive(b, b.post_question("q2"))
     dm = "\n".join(m.content for m in owner.sent)
     assert pc.created and w.thread_id == 5000 and threads.thread_for("demo") == 5000
+    assert threads.thread_is_open(5000)
     assert "channels/" not in dm and "#unknown" not in dm and len(owner.sent) == 1
 
 
@@ -196,10 +198,10 @@ def test_dm_reply_answers_question_and_number_picks_option():
         msg = types.SimpleNamespace(reference=types.SimpleNamespace(message_id=owner.sent[-1].id), channel=ch)
         assert asyncio.run(b.answer_from_dm(msg, "2"))
     assert status("q4")["status"] == "answered" and status("q4")["answer"] == "green"
-    # replying again: told it was already answered, not sent to the brain
+    # replying again: no system text in the DM, the main conversation reads it as a normal message
     with patched(*p):
-        assert asyncio.run(b.answer_from_dm(msg, "3"))
-    assert "already answered" in ch.sent[-1] and status("q4")["answer"] == "green"
+        assert not asyncio.run(b.answer_from_dm(msg, "3"))
+    assert ch.sent == [] and status("q4")["answer"] == "green"
 
 
 def test_bare_number_answers_only_open_question_and_ignores_chat():
@@ -215,8 +217,8 @@ def test_bare_number_answers_only_open_question_and_ignores_chat():
         assert status("q5")["status"] == "pending"
         add_question("q6", "Another", ["x", "y"])
         drive(b, b.post_question("q6"))
-        assert asyncio.run(b.answer_from_dm(plain, "1"))  # ambiguous: asks which one
-        assert "Several questions" in ch.sent[-1] and status("q5")["status"] == "pending"
+        assert not asyncio.run(b.answer_from_dm(plain, "1"))  # ambiguous: the main conversation asks which one
+        assert ch.sent == [] and status("q5")["status"] == "pending"
         db.ex("UPDATE questions SET status='answered' WHERE id='q6'")
         assert asyncio.run(b.answer_from_dm(plain, "2"))
     assert status("q5")["answer"] == "b"
