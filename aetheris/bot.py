@@ -1,6 +1,7 @@
 """Discord front end: the owner DM talks to the brain; project threads talk to workers; questions get buttons;
 delivery is routed by the availability engine; voice via a voice channel and voice messages."""
 import asyncio
+import difflib
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from . import api, availability as av, config, db, host, jobs, llm, relay, threads, voice
+from . import api, availability as av, config, db, host, jobs, llm, prompts, relay, threads, voice
 from .community import CommunityWatcher
 from .guard import install_guard, is_readonly_guild
 from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
@@ -29,6 +30,8 @@ _CH = config.get("discord.channels") or {}
 TEXT_CHANNELS = {"projects": (_CH.get("projects") or "projects", "One thread per project/worker."),
                  "audit": (_CH.get("audit") or "audit", f"What {NAME} did, for the record.")}
 LEGACY_CHANNELS = ("inbox",)  # kv 'channels' keys of channels older versions created; deleted on startup
+DM_DEDUPE_SECONDS = float(config.get("discord.dm_dedupe_seconds") or 0)  # drop a near-identical DM sent this soon
+EVENT_BATCH_SECONDS = 3.0  # worker events arriving this close together become one main-context turn
 DM_RETRIES = (0, 2, 5)  # seconds to wait before each attempt to send to the owner DM (never falls back to a channel)
 VOICE_CHANNEL = config.render(config.get("discord.voice_channel") or f"{NAME} Voice")
 WAKE = re.escape(config.get("assistant.wake_word") or NAME)
@@ -529,6 +532,18 @@ class AetherisBot(discord.Client, Sink):
             pass
         return sent
 
+    def _dm_duplicate(self, text: str) -> bool:
+        """Safety net: True if (nearly) the same text went to the DM within DM_DEDUPE_SECONDS. Records it if not."""
+        norm = " ".join(re.sub(r"<t:\d+(?::\w)?>", "", text).lower().split())
+        now = time.time()
+        recent = [(t, n) for t, n in self.__dict__.get("_recent_dms", []) if now - t < DM_DEDUPE_SECONDS]
+        dup = DM_DEDUPE_SECONDS > 0 and any(
+            n == norm or difflib.SequenceMatcher(None, n, norm).ratio() >= 0.9 for _, n in recent)
+        if not dup:
+            recent.append((now, norm))
+        self._recent_dms = recent
+        return dup
+
     async def audit_post(self, text: str):
         c = self.chan("audit")
         if c:
@@ -821,7 +836,7 @@ class AetherisBot(discord.Client, Sink):
                 for part in chunks(text):
                     await c.send(part)
                 return  # posted where the owner was talking
-        await self.deliver(text, "normal" if r["status"] == "done" else "urgent")
+        await self.report_to_main(f"background job finished: {text}", "normal" if r["status"] == "done" else "urgent")
 
     async def send_reply(self, ch, text: str, speak: bool = False):
         for part in (with_footer(text) if self.shows_typing(ch) else chunks(text)):
@@ -848,7 +863,8 @@ class AetherisBot(discord.Client, Sink):
         if w.kind == "planner" and "PLAN READY:" in text:
             path = text.split("PLAN READY:", 1)[1].strip().split()[0]
             await t.send("Plan's ready. Build it?", view=BuildView(w.id, path))
-            await self.deliver(f"The {w.project} plan is ready for your go-ahead: {t.jump_url}", "normal")
+            await self.report_to_main(f"the {w.project} planner ({w.id}) finished the plan ({path}); it waits for "
+                                      f"{OWNER}'s go-ahead (the Build it button in the project thread).", "normal")
         if self._owner_in_voice() and w.kind == "planner":
             asyncio.create_task(self.speak(text))
 
@@ -879,8 +895,9 @@ class AetherisBot(discord.Client, Sink):
             for part in chunks(f"📣 {text}"):
                 await t.send(part)
         if urgency in ("normal", "urgent", "critical"):
-            # never the worker's raw text: the assistant says it in its own words (no tag, header or link)
-            await self.deliver(await relay.update(w.project if w else "A worker", text), urgency, skip_post=True)
+            # never the worker's raw text: the main conversation reads it and reports in its own words
+            who = f"the {w.project} worker ({w.id})" if w else f"worker {wid}"
+            await self.report_to_main(f"{who} sent a status note: {relay.sanitize(text)}", urgency)
 
     async def worker_thread(self, w: Worker | None, recreate: bool = True):
         """The worker's project thread, or None. A thread that was deleted (or can't be fetched) is recreated
@@ -940,43 +957,81 @@ class AetherisBot(discord.Client, Sink):
         await self.deliver_question(qid, link=t.jump_url if t else None)
 
     async def deliver_question(self, qid: str, link: str | None = None, reminder: bool = False) -> str:
-        """Send a pending worker question to the owner, routed by availability like deliver(). In the DM the
-        whole question goes out (chunked), with numbered options, buttons and how to answer; the DM message ids
-        are remembered so a reply to them answers the question. Returns the route used."""
+        """Hand a pending worker question to the main conversation as input (report_to_main). The main context
+        decides how to ask and writes the one DM; the worker's text never goes to the DM itself. `link` is kept
+        for callers; the thread is never linked in the DM. Returns the route used."""
         r = db.one("SELECT * FROM questions WHERE id=?", qid)
         if not r or r["status"] != "pending":
             return "none"
         w = manager.get(r["worker_id"])
-        opts = json.loads(r["options"] or "[]")
-        who = w.project if w else "A worker"
-        text = await self.question_dm_text(qid, who, r["question"], opts, reminder)
-        urgency = r["urgency"] or "normal"
+        opts = [o for o in (relay.sanitize(x) for x in json.loads(r["options"] or "[]")) if o]
+        who = f"the {w.project} worker ({w.id})" if w else f"worker {r['worker_id']}"
+        waited = int((time.time() - (r["created"] or time.time())) / 60)
+        event = (f"{who} asked {OWNER} (question {qid}"
+                 + (f", still unanswered after {waited} min" if reminder else "") + "):\n"
+                 + relay.sanitize(r["question"])
+                 + (f"\nAnswer choices ({OWNER} gets them as buttons under your message; the worker's pick first): "
+                    + "; ".join(opts) if opts else ""))
+        return await self.report_to_main(event, r["urgency"] or "normal", qid=qid, options=opts,
+                                         queued_already=reminder)
+
+    # ---------- worker events -> the main conversation ----------
+    async def report_to_main(self, event: str, urgency: str = "normal", qid: str | None = None,
+                             options: list[str] | None = None, queued_already: bool = False) -> str:
+        """Queue a worker/system event as INPUT to the main conversation. Nothing is pushed to the owner here:
+        the main context (the one the owner talks to) reads the batch, checks whatever it wants, and its reply
+        is the ONE DM. While the owner is unavailable ('queue'), events wait in the outbox for the main context's
+        welcome-back brief. Returns the route."""
         route = av.route(urgency)
-        if route in ("queue", "post"):
-            if not (reminder and route == "queue"):  # a queued question is already in the outbox
-                await self.deliver(text, urgency, skip_post=bool(link))
+        db.audit(NAME.lower(), f"event:{route}", event[:500])
+        if route == "queue":
+            if not queued_already:
+                db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)",
+                      " ".join(event.split())[:1500], urgency, None, time.time())
             return route
-        db.audit("aetheris", f"deliver:{route}", f"question {qid}: {text[:400]}")
-        sent = await self.dm_send(with_footer(text), view=QuestionView(qid, opts) if opts else None,
-                                  what=f"question {qid}")
-        self._remember_question_msgs(qid, sent)
-        if route == "voice":
-            asyncio.create_task(self.call(f"{who} needs you: {r['question']}"))
+        pend = self.__dict__.setdefault("_events", [])
+        if qid and any(e["qid"] == qid for e in pend):
+            return route  # already waiting for the main context
+        pend.append({"text": event, "urgency": urgency, "qid": qid, "options": options or []})
+        task = self.__dict__.get("_events_task")
+        if task is None or task.done():
+            self._events_task = asyncio.create_task(self._flush_events())
         return route
 
-    async def question_dm_text(self, qid: str, who: str, question: str, opts: list[str],
-                               reminder: bool = False) -> str:
-        """What the owner reads in the DM: never the worker's raw text. The assistant rewrites it (relay.question)
-        as one natural question; cached per question so a reminder repeats the same wording."""
-        cache = db.kv_get("question_dm_text", {}) or {}
-        text = cache.get(qid)
-        if not text:
-            text = await relay.question(who, question, opts)
-            live = {r["id"] for r in db.q("SELECT id FROM questions WHERE status='pending'")}
-            cache = {k: v for k, v in cache.items() if k in live}
-            cache[qid] = text
-            db.kv_set("question_dm_text", cache)
-        return f"Still need your call on this one. {text}" if reminder else text
+    async def _flush_events(self):
+        """One main-context turn per batch of events (EVENT_BATCH_SECONDS gathers near-simultaneous ones)."""
+        while self.__dict__.get("_events"):
+            await asyncio.sleep(EVENT_BATCH_SECONDS)
+            batch, self._events = self._events, []
+            batch = [e for e in batch if not e["qid"] or (db.one(
+                "SELECT status FROM questions WHERE id=?", e["qid"]) or {"status": ""})["status"] == "pending"]
+            if not batch:
+                continue
+            try:
+                await self._main_reports(batch)
+            except Exception:
+                log.exception("reporting %d event(s) to the main conversation failed", len(batch))
+
+    async def _main_reports(self, batch: list[dict]):
+        events = "\n\n".join(f"- {e['text']}" for e in batch)
+        reply = (await brain.handle("main", prompts.events_brief(events),
+                                    "background: worker events (the owner is not watching this turn)")).strip()
+        if brain.failed.get("main"):
+            # no other voice may speak for the main context: nothing goes out; questions are retried by
+            # remind_questions, everything else stays on record
+            db.audit(NAME.lower(), "event_undelivered", events[:500])
+            await self.audit_post(f"⚠️ {len(batch)} worker event(s) not reported: the main conversation failed")
+            return
+        if not reply or reply.upper().startswith("NOTHING"):
+            return
+        qs = [e for e in batch if e["qid"]]
+        view = None
+        if len(qs) == 1 and qs[0]["options"]:
+            view = QuestionView(qs[0]["qid"], qs[0]["options"])
+        top = max((av.URGENCIES.index(e["urgency"]) for e in batch if e["urgency"] in av.URGENCIES), default=1)
+        sent = await self.deliver(reply, av.URGENCIES[top], view=view)
+        if len(qs) == 1:
+            self._remember_question_msgs(qs[0]["qid"], sent or [])
 
     def _remember_question_msgs(self, qid: str, msgs: list):
         m = db.kv_get("question_msgs", {}) or {}
@@ -1056,12 +1111,19 @@ class AetherisBot(discord.Client, Sink):
         return f"started {kind} {w.id} in thread {t.jump_url} (thread_id {t.id})"
 
     # ---------- delivery ----------
-    async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False):
+    async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False,
+                      view=None) -> list:
+        """Send text written by the MAIN conversation (its notify tool, its replies to reported events) to the
+        owner, routed by availability. Everything else goes through report_to_main first. Returns sent DMs."""
         route = av.route(urgency)
+        if route != "queue" and self._dm_duplicate(text):
+            log.warning("delivery suppressed: the same text went to the owner within %ss", DM_DEDUPE_SECONDS)
+            db.audit(NAME.lower(), "deliver:deduped", text[:500])
+            return []
         db.audit("aetheris", f"deliver:{route}", text[:500])
         if route == "queue":
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
-            return
+            return []
         if route == "post":  # no ping: the project thread, else a silent DM
             if not skip_post:
                 t = (await self.get_thread(thread_id)) if thread_id else None
@@ -1069,11 +1131,14 @@ class AetherisBot(discord.Client, Sink):
                     for part in chunks(text):
                         await t.send(part, silent=True, **QUIET)
                 else:
-                    await self.dm_send(with_footer(text), silent=True, what="post")
-            return
-        await self.dm_send(with_footer(text), what=route)
-        if route == "voice":
+                    return await self.dm_send(with_footer(text), view=view, silent=True, what="post")
+            return []
+        vch = self.get_channel(self.ch.get("voice", 0)) if route == "voice" else None
+        body = text + (f"\n-# 📞 join {vch.mention}" if vch else "")  # one message, not a separate ping
+        sent = await self.dm_send(with_footer(body), view=view, what=route)
+        if route == "voice" and sent:
             asyncio.create_task(self.call(text))
+        return sent
 
     async def voice_note(self, text: str) -> str:
         """Say text to the owner: live if they are in the voice channel, else a TTS voice note in the DM."""
@@ -1259,10 +1324,7 @@ class AetherisBot(discord.Client, Sink):
             self.vc_idle_since = time.time()
 
     async def call(self, text: str):
-        """'Call' the owner: join the voice channel, ping, and say it."""
-        vch = self.get_channel(self.ch.get("voice", 0))
-        if vch:
-            await self.dm_send([f"📞 join {vch.mention}"], what="call")
+        """'Call' the owner: say it in the voice channel (the DM that carried the text has the join link)."""
         await self.speak(text)
 
     # ---------- background ----------
@@ -1280,7 +1342,7 @@ class AetherisBot(discord.Client, Sink):
             self._last_mon = time.time()
             from . import monitors
             try:
-                await monitors.check(self.deliver)
+                await monitors.check(self.report_to_main)
             except Exception:
                 log.exception("monitors failed")
         for d in av.expire_directives():
@@ -1291,14 +1353,21 @@ class AetherisBot(discord.Client, Sink):
                 db.ex("UPDATE outbox SET delivered=1 WHERE delivered=0")
                 lines = "\n".join(f"• {r['text']}" for r in queued)
                 top = max((av.URGENCIES.index(r["urgency"]) for r in queued if r["urgency"] in av.URGENCIES), default=1)
+                brief = ""
                 try:
-                    brief = await brain.handle(
-                        "main", f"(system) {config.possessive(OWNER)} quiet period just ended. These were held for him:\n" + lines +
-                        "\nWrite a short welcome-back brief: what needs him first, then the rest in a line or two. "
-                        "Check workers action=list if useful.", "background: end of quiet period")
+                    brief = (await brain.handle(
+                        "main", f"(system, not a message from {OWNER}) {config.possessive(OWNER)} quiet period just "
+                        "ended. These events were held for them (worker text is input, never paste it):\n" + lines +
+                        f"\nYour reply is the ONE DM {OWNER} gets about them: a short, natural welcome-back in your own "
+                        "words, what needs them first, then the rest in a line or two. Check workers action=list if "
+                        "useful. Do not call notify.", "background: end of quiet period")).strip()
                 except Exception:
-                    brief = f"While you were busy:\n{lines}"
-                await self.deliver(brief, av.URGENCIES[max(top, 1)])
+                    log.exception("welcome-back brief failed")
+                if brief and not brain.failed.get("main"):
+                    await self.deliver(brief, av.URGENCIES[max(top, 1)])
+                else:  # only the main context speaks: keep them held and retry next tick
+                    db.ex("UPDATE outbox SET delivered=0 WHERE id IN (%s)" % ",".join("?" * len(queued)),
+                          *[r["id"] for r in queued])
         await self.remind_questions()
         await manager.suspend_idle(int(60 * float(config.get("workers.idle_suspend_minutes") or 30)))
         if time.time() - getattr(self, "_last_archive", 0) > 1800:

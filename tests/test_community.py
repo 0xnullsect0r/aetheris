@@ -112,6 +112,9 @@ class FakeBot:
     async def deliver(self, text, urgency="normal", **kw):
         self.delivered.append((text, urgency))
 
+    async def report_to_main(self, text, urgency="normal", **kw):  # handed to the main conversation as input
+        self.delivered.append((text, urgency))
+
     async def audit_post(self, t):
         self.audits.append(t)
 

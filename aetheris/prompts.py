@@ -250,11 +250,28 @@ The deterministic audit found things that need your judgement. Handle every item
 - Open promise: deliver it if you can now (check workers/jobs), then memory action=resolve id=<number>; if it is
   obsolete, resolve it with a note. Memory todo: act on it, or forget it if it's finished.
 - Then look for the next obvious step anywhere and take it.
-Finally reply with the DM digest for {owner}: plain text, no emoji, 1-6 short lines, only what changed or needs
-them (completions, blockers, decisions, alerts). Routine worker resumes/restarts/stops are NOT news: leave
-them out. Don't repeat what they already got (recent deliveries below).
+Finally, your reply text is the ONE DM {owner} gets from this: write it the way you'd naturally check in after
+looking things over yourself, in your own words: a sentence or two, no digest, list, header or emoji, only what
+changed or needs them (completions, blockers, decisions). Do not also call notify. Routine worker
+resumes/restarts/stops are NOT news. Don't repeat what they already got (recent deliveries below).
 If nothing is worth their attention, reply exactly NOTHING."""
 
 
 def proactive_brief() -> str:
     return _r(PROACTIVE_BRIEF)
+
+
+EVENTS_BRIEF = """(system: worker events, not a message from {owner}. They are NOT watching this turn.)
+You just checked on the workers and found the following. Check anything you need with your tools (workers
+action=list shows open questions; action=answer answers one if your memory clearly settles it, then tell
+{owner} only if it matters). Your reply text is the ONE DM {owner} gets about all of this: write it in your own
+words, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bullet lists or
+templates, never paste the worker's text. Ask each open question once, plainly, with your recommendation woven in
+(the choices also appear as buttons). Do not call notify for these. If nothing needs {owner}, reply exactly NOTHING
+(never when a question is still open).
+
+{events}"""
+
+
+def events_brief(events: str) -> str:
+    return _r(EVENTS_BRIEF).replace("{events}", events)

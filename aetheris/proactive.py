@@ -483,9 +483,14 @@ async def tick(bot, use_llm: bool = True) -> Audit:
                 out = ""
             if out and not out.upper().startswith("NOTHING"):
                 digest = out
-    # routine auto-resumes/restarts alone never DM the owner: they go to #audit silently
+    # routine auto-resumes/restarts alone never DM the owner: they go to #audit silently. Alerts the main
+    # context did not phrase are handed to it as input (never sent as a standalone digest).
     if not digest and a.alerts:
-        digest = "\n".join(a.alerts + a.actions)
+        alert = "; ".join(a.alerts)
+        last = db.kv_get("proactive_last_alert", {}) or {}
+        if last.get("text") != alert or time.time() - last.get("ts", 0) > DIGEST_REPEAT_S:
+            db.kv_set("proactive_last_alert", {"text": alert, "ts": time.time()})
+            await bot.report_to_main("the proactive audit raised: " + alert, "normal")
     if not digest and a.actions:
         try:
             await bot.audit_post("Proactive loop:\n" + "\n".join(a.actions))

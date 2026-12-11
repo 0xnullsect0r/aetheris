@@ -275,6 +275,9 @@ class FakeBot:
     async def deliver(self, text, urgency="normal", **k):
         self.delivered.append(text)
 
+    async def report_to_main(self, text, urgency="normal", **k):
+        self.reported = getattr(self, "reported", []) + [text]
+
     async def audit_post(self, text):
         self.audits.append(text)
 
@@ -312,8 +315,8 @@ def test_tick_digest_only_when_something_changed():
         proactive.audit = alert
         run(proactive.tick(bot))
         run(proactive.tick(bot))
-        assert bot.delivered == ["web is UNREACHABLE"]  # identical digest not repeated
-        assert all("👀" not in d and "⏳" not in d for d in bot.delivered)
+        # never a standalone digest: the alert is handed to the main conversation once (not repeated)
+        assert bot.delivered == [] and bot.reported == ["the proactive audit raised: web is UNREACHABLE"]
 
         brain_mod.brain.inflight["main"] = time.time()  # owner mid-turn: judgement deferred
         calls.clear()

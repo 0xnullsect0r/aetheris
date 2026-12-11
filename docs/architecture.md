@@ -42,16 +42,22 @@ Planners may only write `PLAN.md`; their `PLAN READY:` line shows a **Build it**
 
 ## Delivery
 
-`bot.deliver(text, urgency)` asks `availability.route()`: `voice` (DM + join the voice channel and speak), `dm`,
+`bot.deliver(text, urgency)` (main-context text only) asks `availability.route()`: `voice` (DM + join the voice channel and speak), `dm`,
 `post` (silent DM or the project thread, no ping), or `queue` (held in `outbox`, sent as one brief when the quiet period ends).
 The owner DM is the only main chat surface (besides project threads, `#audit` and voice): there is no general
 text channel, and a `#inbox` left by older versions is deleted on startup. A failed DM is retried (`DM_RETRIES`),
 then logged and audited (`dm_failed` + a line in `#audit`); it never falls back to a mention in a channel.
 Voice transcripts and replies, call notices and restart recovery all use the DM.
-Worker questions (`ask_human`) and notes (`tell_owner`) never reach the DM raw: `relay.sanitize()` strips
-`[project]` tags, "Pending question for ..." headers, Discord links and Options:/Recommendation: labels, and
-`relay.question()` / `relay.update()` rewrite them with the small model as one concise DM in the assistant's voice
-(cached per question for reminders). The project thread keeps the worker's full question and options.
+Only the main conversation writes to the owner. Worker questions (`ask_human`), worker notes (`tell_owner`),
+plan-ready, finished background jobs, monitor and audit alerts and community reports are *events*:
+`bot.report_to_main()` queues them (after `relay.sanitize()` strips `[project]` tags, "Pending question for ..."
+headers, Discord links and Options:/Recommendation: labels), and one main-context turn per batch
+(`prompts.EVENTS_BRIEF`, events within `EVENT_BATCH_SECONDS` share a turn) decides what to say; its reply is the one
+DM, with the question's buttons when the batch holds a single question. No separate model call phrases anything for
+the owner; if the main turn fails nothing is sent (questions are retried by the reminder loop). While the owner is
+unavailable, events wait in the outbox for the main context's welcome-back message. `deliver()` drops a
+near-identical delivery within `discord.dm_dedupe_seconds` as a safety net. The main context can answer a question
+itself with `workers action=answer`. The project thread keeps the worker's full question and options.
 
 ## Proactive loop
 

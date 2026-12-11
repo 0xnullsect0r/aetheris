@@ -150,10 +150,10 @@ class CommunityWatcher:
             asyncio.create_task(self._backfill(g))
         elif not db.kv_get("community_invite_sent") and invite_url():
             db.kv_set("community_invite_sent", time.time())
-            await self.bot.deliver(
-                f"To let me watch {CNAME} (read-only, I never post there), add my bot with this link and "
-                f"pick that server, then click Authorize:\n{invite_url()}\n"
-                "Permissions: View Channels + Read Message History only.", "normal")
+            await self.bot.report_to_main(
+                f"to watch {CNAME} (read-only, never posting) the bot must be added to that server by the owner: "
+                f"give them this invite link verbatim (the one link to include): {invite_url()} . They pick that "
+                "server and click Authorize; permissions are View Channels + Read Message History only.", "normal")
 
     async def on_guild_join(self, guild):
         self.detect()
@@ -371,8 +371,8 @@ class CommunityWatcher:
             status, wid, how = "dispatched", m.group(1), f"builder {m.group(1)} started"
         db.ex("UPDATE community_reports SET status=?, worker_id=?, acted=? WHERE id=?", status, wid, time.time(), r["id"])
         db.audit("community", status, f"#{r['id']} -> {wid}")
-        await self.bot.deliver(f"{CNAME} bug report from {r['author']} in #{r['channel']}: {r['summary']}\n"
-                               f"{r['link']}\n-# {how}", "normal")
+        await self.bot.report_to_main(f"{CNAME} bug report from {r['author']} in #{r['channel']}: {r['summary']} "
+                                      f"({how}; message link {r['link']})", "normal")
         return True
 
     @staticmethod

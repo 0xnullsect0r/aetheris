@@ -56,11 +56,13 @@ TOOLS = [
         "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
         "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active: done "
-        "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it). cwd: project "
+        "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it) | answer (worker_id = "
+        "a pending question id like q1a2b3c, text = the answer: unblocks that worker's ask_human; list shows open "
+        "questions). cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
-                                                             "stop", "projects", "audit", "mark"]},
+                                                             "stop", "projects", "audit", "mark", "answer"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
         "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
     {'name': 'run_shell',
@@ -245,6 +247,8 @@ def _g_workers(i):
         return "stop_worker", {"worker_id": i.get("worker_id") or ""}
     if a == "audit":
         return "proactive_audit", {}
+    if a == "answer":
+        return "answer_question", {"qid": (i.get("worker_id") or "").strip(), "text": i.get("text") or ""}
     if a == "mark":
         return "mark_project", {"project": i.get("project") or "", "state": (i.get("text") or "").strip().lower()}
     return ("list_projects" if a == "projects" else "list_workers"), {}
@@ -637,7 +641,17 @@ class Brain:
         if name == "list_projects":
             return await list_projects()
         if name == "list_workers":
-            return "\n".join(w.line() for w in manager.workers.values()) or "(no workers)"
+            out = "\n".join(w.line() for w in manager.workers.values()) or "(no workers)"
+            qs = db.q("SELECT id, worker_id, question FROM questions WHERE status='pending' ORDER BY created")
+            if qs:
+                out += "\n\nopen questions (answer with action=answer):\n" + "\n".join(
+                    f"{q['id']} ({q['worker_id']}): {' '.join((q['question'] or '').split())[:300]}" for q in qs)
+            return out
+        if name == "answer_question":
+            from . import api
+            if not api.answer_question(inp["qid"], inp["text"], by=config.NAME.lower()):
+                return f"ERROR: no pending question {inp['qid']}"
+            return f"answered {inp['qid']}"
         if name == "stop_worker":
             w = manager.get(inp["worker_id"])
             if not w:

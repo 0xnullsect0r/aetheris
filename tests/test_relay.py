@@ -1,6 +1,6 @@
 """Offline tests: worker -> owner relays are never forwarded raw. sanitize() strips "[project]" tags, "Pending
-question for X" headers, Discord thread links and Options:/Recommendation: labels; rewrite goes through the
-assistant (llm.quick) and falls back to the sanitized text; worker_note DMs the rewritten text only."""
+question for X" headers, Discord thread links and Options:/Recommendation: labels from the text the MAIN
+conversation reads; no separate composer exists; worker notes are input, not DMs; a dedupe window is the net."""
 import asyncio
 import os
 import sys
@@ -8,7 +8,7 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
-from aetheris import bot as bot_mod, config, relay  # noqa: E402
+from aetheris import bot as bot_mod, relay  # noqa: E402
 from aetheris.workers import manager  # noqa: E402
 from test_typing import make_bot, patched  # noqa: E402
 
@@ -37,31 +37,18 @@ def test_sanitize_keeps_ordinary_text():
     assert relay.sanitize("<#123> Deploy done") == "Deploy done"
 
 
-def test_question_rewrite_uses_assistant_and_resanitizes():
-    seen = {}
-
-    async def fake_quick(prompt, system="", **kw):
-        seen["prompt"], seen["system"] = prompt, system
-        return "[shopsite] Want me to migrate the listings DB tonight? I'd do it now while traffic is lowest."
-    with patched((relay.llm, "quick", fake_quick)):
-        out = asyncio.run(relay.question("shopsite", RAW, ["Tonight", "Weekend"]))
-    assert out == "Want me to migrate the listings DB tonight? I'd do it now while traffic is lowest."
-    assert "discord.com" not in seen["prompt"] and "Pending question" not in seen["prompt"]
-    assert config.NAME in seen["system"]
+def test_flatten_drops_option_bullets():
+    assert relay.flatten("Ship it?\n- Yes\n- No\nI'd say yes.", drop=["Yes", "No"]) == "Ship it? I'd say yes."
 
 
-def test_rewrite_falls_back_to_sanitized_text():
-    async def boom(*a, **k):
-        raise RuntimeError("budget")
-    with patched((relay.llm, "quick", boom)):
-        out = asyncio.run(relay.question("shopsite", RAW, ["Tonight", "Weekend"]))
-        note = asyncio.run(relay.update("shopsite", "[shopsite] Deployed v3 — https://discord.com/channels/1/2/3"))
-    assert out == "Should I migrate the listings DB tonight? Tonight, traffic is lowest. (Tonight / Weekend)", out
-    assert note == "shopsite: Deployed v3"
+def test_relay_has_no_composer_of_its_own():
+    """Only the main conversation writes to the owner: the relay module must not call a model."""
+    src = open(relay.__file__).read()
+    assert "import llm" not in src and "from . import" not in src and not hasattr(relay, "question") and not hasattr(relay, "update")
 
 
-def test_worker_note_dm_is_rewritten_not_raw():
-    sent = []
+def test_worker_note_is_input_for_main_context_not_a_dm():
+    reported, delivered = [], []
 
     class Thread:
         id, jump_url = 900, "https://discord.com/channels/1/900"
@@ -72,14 +59,37 @@ def test_worker_note_dm_is_rewritten_not_raw():
     async def get_thread(tid):
         return Thread()
 
-    async def deliver(text, urgency, thread_id=None, skip_post=False):
-        sent.append(text)
+    async def report(text, urgency="normal", **kw):
+        reported.append(text)
 
-    async def fake_quick(prompt, system="", **kw):
-        return "The listings migration finished cleanly."
+    async def deliver(*a, **k):
+        delivered.append(a)
     w = types.SimpleNamespace(id="w1", project="shopsite", thread_id=900)
     b = make_bot()
-    b.get_thread, b.deliver = get_thread, deliver
-    with patched((manager, "get", lambda wid: w), (relay.llm, "quick", fake_quick)):
-        asyncio.run(b.worker_note("w1", "[shopsite] Migration done", "normal"))
-    assert sent == ["The listings migration finished cleanly."]
+    b.get_thread, b.report_to_main, b.deliver = get_thread, report, deliver
+    with patched((manager, "get", lambda wid: w)):
+        asyncio.run(b.worker_note("w1", "[shopsite] Migration done — https://discord.com/channels/1/2/3", "normal"))
+    assert delivered == [] and len(reported) == 1
+    assert "Migration done" in reported[0] and "[shopsite]" not in reported[0] and "discord.com" not in reported[0]
+
+
+def test_dedupe_window_drops_near_identical_delivery():
+    sent = []
+
+    class Owner:
+        dm_channel = None
+
+        async def send(self, text=None, **kw):
+            sent.append(text)
+            return types.SimpleNamespace(id=len(sent))
+    b = make_bot()
+    b.get_channel = lambda cid: None
+
+    async def owner():
+        return Owner()
+    b.owner = owner
+    with patched((bot_mod.av, "route", lambda u, a=None: "dm"), (bot_mod, "DM_DEDUPE_SECONDS", 120)):
+        asyncio.run(b.deliver("Need the Apple code that just went to your phone ending 51.", "urgent"))
+        asyncio.run(b.deliver("Need the Apple code that just went to your phone ending 51!", "urgent"))
+        asyncio.run(b.deliver("Something else entirely.", "normal"))
+    assert len(sent) == 2 and sent[1].startswith("Something else")

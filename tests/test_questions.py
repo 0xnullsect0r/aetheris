@@ -1,6 +1,6 @@
-"""Offline tests: worker questions reach the owner's DM rewritten in the assistant's voice (never raw: no tag,
-header, thread link or options template; the rewrite falls back to the sanitized text), with buttons on the last
-part; DM replies answer them; unanswered questions are re-delivered with the same wording."""
+"""Offline tests: worker questions are input for the MAIN conversation, which writes the one DM (never the worker's
+text, never a second composer); simultaneous questions make one DM; buttons ride on that DM; DM replies answer
+them; unanswered questions are handed to the main context again."""
 import asyncio
 import json
 import os
@@ -10,7 +10,7 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
-from aetheris import bot as bot_mod, config, db, relay, threads  # noqa: E402
+from aetheris import bot as bot_mod, config, db, threads  # noqa: E402
 from aetheris.brain import brain  # noqa: E402
 from aetheris.workers import manager  # noqa: E402
 from test_typing import make_bot, patched  # noqa: E402
@@ -75,8 +75,14 @@ def status(qid):
     return db.one("SELECT status, answer, pings FROM questions WHERE id=?", qid)
 
 
-def setup_bot(w, threads_by_id, owner, projects=None):
+MAIN_PROMPTS: list[str] = []
+
+
+def setup_bot(w, threads_by_id, owner, projects=None, reply="Quick one from me: {q}"):
+    """A bot whose main conversation is faked: it records every prompt it is given and replies in its own words
+    (`reply`, {q} = the question ids it saw)."""
     b = make_bot()
+    MAIN_PROMPTS.clear()
 
     async def get_thread(tid):
         return threads_by_id.get(tid)
@@ -87,32 +93,49 @@ def setup_bot(w, threads_by_id, owner, projects=None):
     async def no_auto(*a):
         return None
 
-    async def no_llm(*a, **k):
-        raise RuntimeError("offline")  # the rewrite falls back to the sanitized worker text
+    async def main_handle(key, text, where, **kw):
+        assert key == "main"
+        MAIN_PROMPTS.append(text)
+        brain.failed[key] = False
+        import re
+        return reply.format(q=", ".join(sorted(set(re.findall(r"question (q\w+)", text)))))
     b.get_thread, b.owner = get_thread, get_owner
     b.chan = lambda name: projects if name == "projects" else None
+    b.get_channel = lambda cid: None
     b.typing_poke = lambda ch: None
     return b, [(manager, "get", lambda wid: w if w and wid == w.id else None),
-               (bot_mod.av, "route", lambda u: "dm"), (brain, "try_autoanswer", no_auto),
-               (relay.llm, "quick", no_llm)]
+               (bot_mod.av, "route", lambda u, a=None: "dm"), (brain, "try_autoanswer", no_auto),
+               (brain, "handle", main_handle), (bot_mod, "EVENT_BATCH_SECONDS", 0.01),
+               (bot_mod, "DM_DEDUPE_SECONDS", 0)]
 
 
-def test_full_long_question_with_options_no_template_no_link():
+def drive(b, coro):
+    """Run coro, then let the queued worker events reach the (fake) main conversation and the DM."""
+    async def go():
+        out = await coro
+        t = b.__dict__.get("_events_task")
+        if t:
+            await t
+        return out
+    return asyncio.run(go())
+
+
+def test_question_goes_to_main_context_not_dm():
     db.ex("DELETE FROM questions")
-    q = "Which database should the service use? " + ("Context line about tradeoffs. " * 150)
-    assert len(q) > 2000
+    q = "❓ **[demo] Pending question for Pat:** Which database should the service use? " + ("Context. " * 300)
     w, owner, th = worker(), Owner(), Thread(900)
     add_question("q1", q, ["Postgres", "SQLite", "MySQL"])
     b, p = setup_bot(w, {900: th}, owner)
     with patched(*p):
-        asyncio.run(b.post_question("q1"))
+        drive(b, b.post_question("q1"))
+    assert len(MAIN_PROMPTS) == 1 and "Which database should the service use?" in MAIN_PROMPTS[0]
+    assert "Pending question" not in MAIN_PROMPTS[0] and "[demo]" not in MAIN_PROMPTS[0]
+    assert "Postgres" in MAIN_PROMPTS[0]
     dm = "\n".join(m.content for m in owner.sent)
-    assert len(owner.sent) >= 2 and all(len(m.content) <= 2000 for m in owner.sent)
-    assert q.strip() in "".join(m.content for m in owner.sent)  # fallback: the full question, not cut
-    assert "**1.**" not in dm and "Options" not in dm and "asks:**" not in dm  # no template
-    assert th.jump_url not in dm and "http" not in dm  # no thread link in the DM
+    assert len(owner.sent) == 1 and dm.startswith("Quick one from me: q1")  # only the main context's words
+    assert "Which database" not in dm and th.jump_url not in dm
+    assert owner.sent[-1].view is not None
     assert th.sent and "Postgres" in "\n".join(th.sent)  # the thread keeps the full question + options
-    assert owner.sent[-1].view is not None and all(m.view is None for m in owner.sent[:-1])
     assert set((db.kv_get("question_msgs") or {}).values()) == {"q1"}
 
 
@@ -122,21 +145,44 @@ def test_missing_thread_is_recreated_never_dead_link():
     add_question("q2", "Deploy now?", ["yes", "no"])
     b, p = setup_bot(w, {}, owner, projects=pc)
     with patched(*p):
-        asyncio.run(b.post_question("q2"))
+        drive(b, b.post_question("q2"))
     dm = "\n".join(m.content for m in owner.sent)
     assert pc.created and w.thread_id == 5000 and threads.thread_for("demo") == 5000
-    assert "Deploy now?" in dm and "channels/" not in dm and "#unknown" not in dm
+    assert "channels/" not in dm and "#unknown" not in dm and len(owner.sent) == 1
 
 
-def test_missing_thread_without_projects_channel_skips_link():
+def test_two_questions_at_once_make_one_dm():
+    """Regression (22:09:58-59): two workers asked about the same thing 1s apart and each was phrased and sent
+    separately. Now both are one main-context turn and exactly one DM."""
     db.ex("DELETE FROM questions")
-    w, owner = worker(thread_id=902), Owner()
-    add_question("q3", "Deploy now?")
-    b, p = setup_bot(w, {}, owner, projects=None)
+    w, owner, th = worker(), Owner(), Thread(900)
+    add_question("qa", "Apple sent a code to the phone ending 51, what is it?")
+    add_question("qb", "Need the Apple 2FA code that was just texted.")
+    b, p = setup_bot(w, {900: th}, owner)
+
+    async def both():
+        await b.post_question("qa")
+        await b.post_question("qb")
     with patched(*p):
-        asyncio.run(b.post_question("q3"))
-    dm = "\n".join(m.content for m in owner.sent)
-    assert "Deploy now?" in dm and "http" not in dm and "Thread:" not in dm
+        drive(b, both())
+    assert len(MAIN_PROMPTS) == 1 and "qa" in MAIN_PROMPTS[0] and "qb" in MAIN_PROMPTS[0]
+    assert len(owner.sent) == 1 and owner.sent[0].content.startswith("Quick one from me: qa, qb")
+
+
+def test_main_context_failure_sends_nothing():
+    db.ex("DELETE FROM questions")
+    w, owner, th = worker(), Owner(), Thread(900)
+    add_question("qf", "Deploy now?")
+    b, p = setup_bot(w, {900: th}, owner)
+
+    async def broken(key, text, where, **kw):
+        brain.failed[key] = True
+        return "My API budget is spent."
+    b.audit_post = lambda t: asyncio.sleep(0)
+    with patched(*p, (brain, "handle", broken)):
+        drive(b, b.post_question("qf"))
+    assert owner.sent == []  # nobody else may speak for the main context
+    assert status("qf")["status"] == "pending"
 
 
 def test_dm_reply_answers_question_and_number_picks_option():
@@ -146,7 +192,7 @@ def test_dm_reply_answers_question_and_number_picks_option():
     b, p = setup_bot(w, {900: th}, owner)
     ch = Chan()
     with patched(*p):
-        asyncio.run(b.post_question("q4"))
+        drive(b, b.post_question("q4"))
         msg = types.SimpleNamespace(reference=types.SimpleNamespace(message_id=owner.sent[-1].id), channel=ch)
         assert asyncio.run(b.answer_from_dm(msg, "2"))
     assert status("q4")["status"] == "answered" and status("q4")["answer"] == "green"
@@ -163,12 +209,12 @@ def test_bare_number_answers_only_open_question_and_ignores_chat():
     b, p = setup_bot(w, {900: th}, owner)
     ch = Chan()
     with patched(*p):
-        asyncio.run(b.post_question("q5"))
+        drive(b, b.post_question("q5"))
         plain = types.SimpleNamespace(reference=None, channel=ch)
         assert not asyncio.run(b.answer_from_dm(plain, "how is the server doing?"))
         assert status("q5")["status"] == "pending"
         add_question("q6", "Another", ["x", "y"])
-        asyncio.run(b.post_question("q6"))
+        drive(b, b.post_question("q6"))
         assert asyncio.run(b.answer_from_dm(plain, "1"))  # ambiguous: asks which one
         assert "Several questions" in ch.sent[-1] and status("q5")["status"] == "pending"
         db.ex("UPDATE questions SET status='answered' WHERE id='q6'")
@@ -191,11 +237,11 @@ def test_redeliver_after_30_minutes_then_stop_at_cap():
     add_question("q9", "Capped", pings=1 + config.get("behaviour.question_redeliver_max"), last_ping=now - 7200)
     b, p = setup_bot(w, {900: th}, owner)
     with patched(*p):
-        asyncio.run(b.remind_questions())
-    dm = "\n".join(m.content for m in owner.sent)
-    assert "Old one" in dm and "Still there?" not in dm and "Capped" not in dm
-    assert "Still need your call" in dm and th.jump_url not in dm
+        drive(b, b.remind_questions())
+    seen = "\n".join(MAIN_PROMPTS)
+    assert "Old one" in seen and "Still there?" not in seen and "Capped" not in seen
+    assert "still unanswered" in seen and len(owner.sent) == 1 and th.jump_url not in owner.sent[0].content
     assert status("q8")["pings"] == 2
     with patched(*p):
-        asyncio.run(b.remind_questions())  # not again right away
+        drive(b, b.remind_questions())  # not again right away
     assert len(owner.sent) == 1

@@ -49,6 +49,7 @@ DEFAULTS: dict = {
         "quiet_dm": True,              # DM: typing indicator only, no status lines or reactions
         "typing_every": 8,             # DM: re-trigger the typing indicator this often (seconds, < 10)
         "typing_cap_seconds": 10800,   # safety cap on one typing keepalive
+        "dm_dedupe_seconds": 120,      # safety net: a (near-)identical delivery to the owner this soon is dropped
         # Small-text divider closing each finished reply / notification in the DM ("" = off).
         # {name} = assistant name, {time} = Discord timestamp rendered in the reader's time zone.
         "reply_footer": "-# ──────  {name} · {time}",
@@ -81,7 +82,6 @@ DEFAULTS: dict = {
         "autoanswer_from_memory": True,
         "question_redeliver_minutes": 30,
         "question_redeliver_max": 3,
-        "rewrite_worker_relays": True,  # worker questions/notes reach the owner rewritten in the assistant's voice
     },
     "proactive": {
         "enabled": True,
