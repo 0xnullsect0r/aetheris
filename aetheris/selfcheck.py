@@ -166,7 +166,8 @@ def run(since: float | None = None, act: bool = True, semantic: bool = True) -> 
 
 
 def report(res: dict, limit: int = 15) -> str:
-    lines = [f"self-correction audit: {len(res['cases'])} admission(s); by pattern: "
+    hedges = res["counts"].get("honest_hedge", 0)
+    lines = [f"self-correction audit: {len(res['cases']) - hedges} admission(s) + {hedges} honest hedge(s); by pattern: "
              + ", ".join(f"{k} {v}" for k, v in sorted(res["counts"].items(), key=lambda x: -x[1]))]
     if res["escalated"]:
         lines.append("escalated: " + "; ".join(res["escalated"]))

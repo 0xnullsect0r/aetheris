@@ -66,7 +66,7 @@ def test_run_counts_patterns_and_escalates_a_recurring_one():
         time.sleep(0.01)
         r2 = selfcheck.run(semantic=False)                                       # recurrence after the fix
         assert r2["escalated"] and selfcheck.level("unchecked_claim") == 2, r2
-        assert "self-correction audit: 1 admission" in selfcheck.report(r2)
+        assert "self-correction audit: 1 admission(s) + 0 honest" in selfcheck.report(r2)
     finally:
         recall.DB = orig
 
