@@ -35,8 +35,8 @@ def make_bot(ts):
     async def project_threads():
         return ts
 
-    async def archive(t, note=""):
-        archived.append(t.id)
+    async def archive(t, note="", delete=True):
+        archived.append((t.id, delete) if delete is False else t.id)
         return "/x"
     b.project_threads, b.archive_project_thread = project_threads, archive
     return b, archived
@@ -72,7 +72,32 @@ def test_cleanup_skips_unfinished_projects():
         asyncio.run(b.auto_archive())
     finally:
         threads.due = orig
-    assert archived == [12]
+    assert archived == [(12, False)]        # closed, never deleted automatically
+
+
+def test_paused_project_thread_is_never_auto_archived():
+    """Two paused projects: pausing stopped every worker and marked the project 'waiting'; a minute later
+    auto-archive deleted both threads. Paused (waiting) and active projects are now left alone."""
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_state", {"paused-proj": {"state": "waiting"}, "busy-proj": {"state": "active"}})
+    paused, busy = Thread(31), Thread(32)
+    add_worker("paused-proj", 31, status="stopped")
+    add_worker("busy-proj", 32, status="stopped")
+    b, archived = make_bot([paused, busy])
+    b._thread_live = lambda tid: (["stopped"], False, False)
+    orig = threads.due
+    threads.due = lambda *a: True
+    try:
+        asyncio.run(b.auto_archive())
+    finally:
+        threads.due = orig
+    assert archived == []
+
+
+def test_auto_archive_closes_instead_of_deleting():
+    import inspect
+    src = inspect.getsource(bot_mod.AetherisBot.auto_archive)
+    assert 'delete=False' in src and "thread.delete" not in src
 
 
 

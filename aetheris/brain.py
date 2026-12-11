@@ -174,7 +174,8 @@ TOOLS = [
         "keyword search over ALL history: DMs/voice, compaction transcripts, archived threads, every "
         "worker/builder/planner/agent session on the worker host, worker results, audit log, memories, community reports, repo "
         "HANDOFF/CLAUDE/LEDGER docs, git changelogs; query=natural language; optional filters source (conversation|"
-        "transcript|thread-archive|agent|worker|audit|memory|community|repo-doc|changelog, comma-separated), since/"
+        "transcript|thread-archive|agent|worker|audit|memory|community|discord|repo-doc|changelog, comma-separated; discord = "
+        "other people's Discord messages), since/"
         "until (YYYY-MM-DD), agent (worker id or name), thread (project), limit (default 8); returns ranked "
         "snippets with doc, date, source and offset) | search (exact words ANDed per line over archived threads + "
         "~/transcripts; empty query = indexes) | read (file: a file name or a doc id from an ask hit; long files "
@@ -845,7 +846,16 @@ class Brain:
             from . import threads
             if inp.get("file"):
                 return threads.read(inp["file"], inp.get("offset") or 0)
-            return threads.search(inp.get("query") or "")
+            q = inp.get("query") or ""
+            out = threads.search(q)
+            if q.strip():   # exact-word grep of the files, plus the ranked long-term index (all other sources)
+                from . import recall
+                try:
+                    rec = await asyncio.to_thread(recall.search, q, 5)
+                except Exception as e:
+                    rec = f"(recall index unavailable: {e})"
+                out += "\n\n--- long-term index (archive action=ask for more) ---\n" + rec
+            return out
         if name == "archive_thread":
             t = await self.bot.get_thread(int(inp["thread_id"]))
             if not t:
@@ -875,7 +885,7 @@ class Brain:
                 tid = threads.thread_for(pkey)
                 t = await self.bot.get_thread(tid) if tid else None
                 if t:
-                    out += "; thread archived to " + await self.bot.archive_project_thread(t, "project done")
+                    out += "; thread archived to " + await self.bot.archive_project_thread(t, "project done", delete=False)
             return out
         if name == "watch_thread":
             from . import threads

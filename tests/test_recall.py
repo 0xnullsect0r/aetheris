@@ -249,3 +249,31 @@ if __name__ == "__main__":
         if k.startswith("test_"):
             v()
             print("ok", k)
+
+
+def test_growing_doc_rewrites_only_new_chunks_and_wal_is_truncated():
+    """Incremental runs re-inserted EVERY chunk of a changed doc (agent sessions and the daily audit only grow),
+    which bloated the WAL (47-62 MB, never truncated) and the CPU time. Unchanged leading chunks are kept now."""
+    c = recall.connect()
+    segs = [(time.time(), "assistant", f"step {i}: the heron lattice calibration {'x' * 900} done") for i in range(12)]
+    n1 = recall.upsert(c, recall._doc("cc:grow/s1", "agent", "grow", segs, "sig1"))
+    c.commit()
+    ids1 = [r[0] for r in c.execute("SELECT id FROM chunks WHERE doc_id='cc:grow/s1' ORDER BY ord")]
+    segs2 = segs + [(time.time(), "assistant", "step 12: appended zebra finale")]
+    n2 = recall.upsert(c, recall._doc("cc:grow/s1", "agent", "grow", segs2, "sig2"))
+    c.commit()
+    ids2 = [r[0] for r in c.execute("SELECT id FROM chunks WHERE doc_id='cc:grow/s1' ORDER BY ord")]
+    assert n1 == len(ids1) and n2 < n1 / 2, (n1, n2)                  # only the tail was rewritten
+    assert ids2[:len(ids1) - 1] == ids1[:-1]                           # leading chunk rows untouched
+    assert [r[0] for r in c.execute("SELECT ord FROM chunks WHERE doc_id='cc:grow/s1' ORDER BY ord")] == \
+        list(range(len(ids2)))
+    fts = c.execute("SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'zebra'").fetchone()[0]
+    assert fts == 1 and c.execute("SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'heron'").fetchone()[0] \
+        == c.execute("SELECT count(*) FROM chunks WHERE doc_id='cc:grow/s1' AND text LIKE '%heron%'").fetchone()[0]
+    # a changed title rewrites everything (titles are part of every FTS row)
+    n3 = recall.upsert(c, recall._doc("cc:grow/s1", "agent", "renamed", segs2, "sig3"))
+    assert n3 == len(ids2)
+    c.commit()
+    recall.index(remote=False)
+    wal = recall.DB.with_name(recall.DB.name + "-wal")
+    assert not wal.exists() or wal.stat().st_size == 0, wal.stat().st_size

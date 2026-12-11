@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS community_reports (
   text TEXT, summary TEXT, severity TEXT, status TEXT, dup_of INTEGER, worker_id TEXT, folder TEXT,
   created REAL, acted REAL
 );  -- status: queued | dispatched | attached | duplicate
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, ts REAL, guild TEXT, channel_id INTEGER, channel TEXT, author_id INTEGER, author TEXT,
+  bot INTEGER DEFAULT 0, content TEXT, attachments TEXT
+);  -- every Discord message the bot sees that is not the owner's and not its own (recall source 'discord')
+CREATE INDEX IF NOT EXISTS ix_messages_ts ON messages(ts);
 CREATE TABLE IF NOT EXISTS promises (
   id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, project TEXT, due_ts REAL, created REAL,
   source TEXT, status TEXT DEFAULT 'open', last_review REAL, nags INTEGER DEFAULT 0, done_ts REAL, note TEXT,

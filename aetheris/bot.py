@@ -608,7 +608,24 @@ class AetherisBot(discord.Client, Sink):
             k.poke()
 
     # ---------- inbound ----------
+    def log_message(self, msg: discord.Message) -> None:
+        """Store every message that is not the owner's and not our own (the owner's are in the conversation
+        history; ours in the audit log), so recall can answer 'what did X say'. Never raises."""
+        try:
+            if (self.user and msg.author.id == self.user.id) or msg.author.id == config.DISCORD_OWNER_ID:
+                return
+            ch = msg.channel
+            db.ex("INSERT OR IGNORE INTO messages(id,ts,guild,channel_id,channel,author_id,author,bot,content,attachments) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)", msg.id, msg.created_at.timestamp(),
+                  getattr(msg.guild, "name", None), getattr(ch, "id", None),
+                  getattr(ch, "name", None) or ("DM" if msg.guild is None else None), msg.author.id,
+                  str(getattr(msg.author, "display_name", None) or msg.author), int(bool(msg.author.bot)),
+                  msg.content or "", ", ".join(a.filename for a in getattr(msg, "attachments", []) or []) or None)
+        except Exception:
+            log.debug("message log failed", exc_info=True)
+
     async def on_message(self, msg: discord.Message):
+        self.log_message(msg)
         if is_readonly_guild(msg.guild):
             # the watched community (or any other foreign guild): silently observe, never respond.
             if self.community.is_watched(msg.guild):
@@ -1624,20 +1641,38 @@ class AetherisBot(discord.Client, Sink):
             *[r["id"] for r in rows]))
         return [r["status"] for r in rows], live, pend
 
-    async def archive_project_thread(self, t, note: str = "") -> str:
-        path = await threads.archive_thread(t, note=note)
-        for w in list(manager.workers.values()):
-            if w.thread_id == t.id:
-                manager.workers.pop(w.id, None)
-        await self.audit_post(f"🗄️ Archived thread **{t.name}** ({t.id}) to `{path}` and deleted it. {note}".strip())
+    async def archive_project_thread(self, t, note: str = "", delete: bool = True) -> str:
+        """Save the thread's transcript. delete=True (explicit archive action only) deletes the Discord thread;
+        delete=False (automatic) only closes it in Discord, so it stays readable and reopens on the next message."""
+        path = await threads.archive_thread(t, note=note, delete=delete)
+        if delete:
+            for w in list(manager.workers.values()):
+                if w.thread_id == t.id:
+                    manager.workers.pop(w.id, None)
+        else:
+            try:
+                await t.edit(archived=True)
+            except Exception as e:
+                log.warning("closing thread %s failed: %s", t.id, e)
+        await self.audit_post(f"🗄️ Archived thread **{t.name}** ({t.id}) to `{path}`"
+                              + (" and deleted it." if delete else "; the thread is closed, not deleted.")
+                              + (f" {note}" if note else ""))
         return path
 
     async def auto_archive(self):
-        """Archive + delete project threads that have gone quiet (nothing running, no pending question). Never the
-        thread of an unfinished project: one with an open (not stopped) worker that is not marked done."""
+        """Close quiet project threads, NON-destructively: the transcript is saved and the Discord thread is archived
+        (still listed, reopens on the next message), never deleted; deletion only on an explicit archive action.
+        Never touches a project that is paused or active (project state 'waiting'/'active'), or one with an open
+        (not stopped) worker not marked done. Root cause of two lost project threads: pausing stopped all
+        their workers, which made them look finished, and auto-archive deleted them a minute later."""
         ps = db.kv_get("project_state", {}) or {}
         for t in await self.project_threads():
+            if getattr(t, "archived", False):
+                continue
             rows = db.q("SELECT project, status FROM workers WHERE thread_id=?", t.id)
+            projects = {threads.canonical(r["project"]) for r in rows} | {threads.canonical(t.name)}
+            if any((ps.get(p) or {}).get("state") in ("waiting", "active") for p in projects):
+                continue   # paused or explicitly active: keep it exactly as it is
             open_ = [r for r in rows if r["status"] not in ("stopped", "gone")]
             if any((ps.get(threads.canonical(r["project"])) or {}).get("state") != "done" for r in open_):
                 continue
@@ -1645,7 +1680,7 @@ class AetherisBot(discord.Client, Sink):
             last = discord.utils.snowflake_time(t.last_message_id).timestamp() if t.last_message_id \
                 else t.created_at.timestamp()
             if threads.due(last, states, live, pend):
-                await self.archive_project_thread(t, "auto: project quiet")
+                await self.archive_project_thread(t, "auto: project quiet", delete=False)
 
     # ---------- slash commands ----------
     def _register_commands(self):

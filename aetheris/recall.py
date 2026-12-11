@@ -388,6 +388,16 @@ def db_docs(db_path: Path, prefix: str = "") -> list[dict]:
             out.append(_doc(f"{prefix}memory:{r['id']}", "memory", f"memory #{r['id']} ({r['kind']})",
                             [(ts, label, r["text"])], hashlib.sha1(json.dumps(dict(r), default=str).encode()).hexdigest()[:16],
                             agent="aetheris", ts=ts))
+    if "messages" in tables:  # other people's Discord messages: one doc per channel per day
+        days = {}
+        for r in c.execute("SELECT ts, guild, channel, author, bot, content, attachments FROM messages ORDER BY id"):
+            d = datetime.fromtimestamp(r["ts"], config.TZ).strftime("%Y-%m-%d")
+            where = f"{r['guild'] or 'DM'} #{r['channel'] or '?'}"
+            body = (r["content"] or "") + (f"\n[attachments: {r['attachments']}]" if r["attachments"] else "")
+            days.setdefault((d, where), []).append((r["ts"], f"{r['author']}{' (bot)' if r['bot'] else ''}", body))
+        for (d, where), segs in days.items():
+            out.append(_doc(f"{prefix}discord:{where}:{d}", "discord", f"Discord {where} {d}", segs,
+                            f"{len(segs)}:{segs[-1][0]}", agent="discord", thread=where, ts=segs[-1][0]))
     rt = "community_reports"
     if rt in tables:
         for r in c.execute(f"SELECT * FROM {rt}"):
@@ -707,19 +717,35 @@ def upsert(c: sqlite3.Connection, d: dict) -> int:
     text, spans = build_doc(segs)
     chunks = chunk_spans(spans)
     title = scrub(d.get("title") or d["id"])
-    old = [r[0] for r in c.execute("SELECT id FROM chunks WHERE doc_id=?", (d["id"],))]
-    if old:
-        c.executemany("DELETE FROM chunks_fts WHERE rowid=?", [(i,) for i in old])
-        c.execute("DELETE FROM chunks WHERE doc_id=?", (d["id"],))
+    hashes = [hashlib.sha1(body.strip().encode()).hexdigest() for _, _, body in chunks]
+    old = c.execute("SELECT id, ord, hash, start FROM chunks WHERE doc_id=? ORDER BY ord", (d["id"],)).fetchall()
+    old_title = c.execute("SELECT title FROM docs WHERE id=?", (d["id"],)).fetchone()
+    # growing docs (agent sessions, the day's audit) mostly append: keep the unchanged leading chunks and rewrite
+    # only from the first changed one (was: every chunk of the doc deleted and re-inserted on each change, which
+    # is what bloated the WAL and the CPU time of incremental runs)
+    keep = 0
+    if old_title and old_title[0] == title:
+        while keep < len(old) and keep < len(chunks) and old[keep][2] == hashes[keep] \
+                and old[keep][1] == keep and old[keep][3] == chunks[keep][0]:
+            keep += 1
+    drop = [r[0] for r in old[keep:]]
+    if drop:
+        c.executemany("DELETE FROM chunks_fts WHERE rowid=?", [(i,) for i in drop])
+        c.executemany("DELETE FROM chunks WHERE id=?", [(i,) for i in drop])
     c.execute("INSERT OR REPLACE INTO docs(id,source,title,agent,thread,ts,sig,text,updated) VALUES(?,?,?,?,?,?,?,?,?)",
               (d["id"], d["source"], title, d.get("agent") or "", d.get("thread") or "", d.get("ts"), d["sig"], text,
                time.time()))
+    if keep:
+        c.execute("UPDATE chunks SET source=?, agent=?, thread=? WHERE doc_id=? AND ord<?",
+                  (d["source"], d.get("agent") or "", d.get("thread") or "", d["id"], keep))
     for n, (off, ts, body) in enumerate(chunks):
-        h = hashlib.sha1(body.strip().encode()).hexdigest()
+        if n < keep:
+            continue
+        h = hashes[n]
         cur = c.execute("INSERT INTO chunks(doc_id,ord,start,ts,source,agent,thread,hash,text) VALUES(?,?,?,?,?,?,?,?,?)",
                         (d["id"], n, off, ts or d.get("ts"), d["source"], d.get("agent") or "", d.get("thread") or "", h, body))
         c.execute("INSERT INTO chunks_fts(rowid,title,text) VALUES(?,?,?)", (cur.lastrowid, title, body))
-    return len(chunks)
+    return len(chunks) - keep
 
 
 def delete_doc(c, doc_id: str) -> None:
@@ -804,7 +830,7 @@ def index(rebuild: bool = False, remote: bool = True, embed: bool = True, log=pr
         except Exception as e:
             stats["errors"].append(f"{doc_id}: {e!r}")
     c.commit()
-    local_prefixes = ("conv:", "audit:", "worker:", "memory:", "community:", "transcript:", "thread:")
+    local_prefixes = ("conv:", "audit:", "worker:", "memory:", "community:", "transcript:", "thread:", "discord:")
     # remote: the worker host (Claude Code sessions of every agent, repo docs, changelogs, report files, old db)
     remote_ok = False
     cmd = _remote_cmd() if remote else None
@@ -850,6 +876,10 @@ def index(rebuild: bool = False, remote: bool = True, embed: bool = True, log=pr
     _bump(c)
     c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('last_index',?)", (json.dumps({"at": time.time(), **stats}),))
     c.commit()
+    try:  # fold the WAL back into the db and shrink it (it grew unbounded: 47-62 MB between runs)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
     stats["seconds"] = round(time.time() - t0, 1)
     stats.update(corpus_stats(c))
     c.close()
