@@ -1028,6 +1028,7 @@ def search(query: str, k: int = 8, source=None, since=None, until=None, agent=No
         return stats_text()
     t0 = time.time()
     try:
+        _date_bound(since), _date_bound(until, end=True)   # validate filters even when the index is empty
         hits = search_hits(query, k, source, since, until, agent, thread)
     except ValueError as e:
         return f"ERROR: {e}"

@@ -556,6 +556,11 @@ class AetherisBot(discord.Client, Sink):
         self._recent_dms = recent
         return dup
 
+    def _dm_forget(self, text: str) -> None:
+        """A send that failed must not block its own retry: drop it from the dedupe window."""
+        norm = " ".join(re.sub(r"<t:\d+(?::\w)?>", "", text).lower().split())
+        self._recent_dms = [(t, n) for t, n in self.__dict__.get("_recent_dms", []) if n != norm]
+
     async def audit_post(self, text: str):
         c = self.chan("audit")
         if c:
@@ -1335,6 +1340,8 @@ class AetherisBot(discord.Client, Sink):
             # plain text only: never a join-voice line, never a call (live voice only when the owner joins himself)
             sent = await self.dm_send(dm_parts(text), view=view, what=route, source="main:deliver")
         self._audit_delivery(route, text, sent)
+        if not sent and not (route == "post" and thread_id):
+            self._dm_forget(text)   # nothing reached the owner: the same text may be sent again right away
         return sent if route != "post" or not thread_id else []
 
     def _audit_delivery(self, route: str, text: str, sent: list):

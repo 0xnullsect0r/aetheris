@@ -176,6 +176,8 @@ def _calls(tree):
 def test_dm_primitives_only_in_allowlisted_functions():
     bad = []
     for path in PKG.glob("*.py"):
+        if path.name == "selftest.py":
+            continue  # its DM probes run against a fake owner in a sandbox (checked below)
         tree = ast.parse(path.read_text())
         for fn, call in _calls(tree):
             attr = call.func.attr
@@ -191,3 +193,14 @@ def test_dm_primitives_only_in_allowlisted_functions():
                 if fn not in DELIVER_CALLERS and fn != "deliver":
                     bad.append(f"{path.name}:{call.lineno} {fn} -> {src}")
     assert not bad, "owner-DM writes outside the main conversation:\n" + "\n".join(bad)
+
+
+def test_selftest_dm_probes_only_reach_a_fake_owner():
+    """The self-test may call dm_send only on bots built by make_bot, whose owner() is a FakeOwner."""
+    import inspect
+    from aetheris import selftest
+    b = selftest.make_bot()
+    assert isinstance(asyncio.run(b.owner()), selftest.FakeOwner)
+    src = (PKG / "selftest.py").read_text()
+    assert "AetherisBot(" not in src            # never a real, connected bot
+    assert "make_bot(" in inspect.getsource(selftest.SelfTest)
