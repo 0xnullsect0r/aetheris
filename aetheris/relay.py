@@ -14,7 +14,7 @@ log = logging.getLogger("aetheris.relay")
 
 _LINK = re.compile(r"<?https?://(?:[\w-]+\.)*discord(?:app)?\.com/channels/[\w/]+>?", re.IGNORECASE)
 _CHAN_MENTION = re.compile(r"<#\d+>")
-_TAG = re.compile(r"^\s*(?:\*\*)?\[[^\]\n]{1,60}\](?:\*\*)?\s*:?\s*")  # "[inisonline] ..." / "**[x]** ..."
+_TAG = re.compile(r"^\s*(?:\*\*)?\[[^\]\n]{1,60}\](?:\*\*)?\s*:?\s*")  # "[project] ..." / "**[x]** ..."
 _EMOJI_LEAD = re.compile(r"^\s*(?:[❓⏰📣❗⚠️🔔📌]️?\s*)+")
 _HEAD = (r"\s*(?:#+\s*)?(?:\*\*|__)?\s*(?:pending\s+|open\s+|new\s+)?(?:question|decision|update|note|heads[- ]up)"
          r"(?:\s+(?:for|to|from)\s+[\w .'-]{1,40}?)?\s*(?:\*\*|__)?\s*")
