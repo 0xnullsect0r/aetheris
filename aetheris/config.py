@@ -43,13 +43,13 @@ DEFAULTS: dict = {
     "environment": {"description": "", "standing_rules": []},
     "discord": {
         "category": "Aetheris",
-        "channels": {"inbox": "inbox", "projects": "projects", "audit": "audit"},
+        "channels": {"projects": "projects", "audit": "audit"},  # the owner DM is the main chat surface
         "voice_channel": "Aetheris Voice",
         "bridged_channels": [],        # channel ids owned by another bridge: only wake-word messages reach the brain
-        "quiet_dm": True,              # DM/#inbox: typing indicator only, no status lines or reactions
-        "typing_every": 8,             # DM/#inbox: re-trigger the typing indicator this often (seconds, < 10)
+        "quiet_dm": True,              # DM: typing indicator only, no status lines or reactions
+        "typing_every": 8,             # DM: re-trigger the typing indicator this often (seconds, < 10)
         "typing_cap_seconds": 10800,   # safety cap on one typing keepalive
-        # Small-text divider closing each finished reply / notification in the DM and #inbox ("" = off).
+        # Small-text divider closing each finished reply / notification in the DM ("" = off).
         # {name} = assistant name, {time} = Discord timestamp rendered in the reader's time zone.
         "reply_footer": "-# ──────  {name} · {time}",
     },

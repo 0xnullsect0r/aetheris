@@ -4,7 +4,7 @@ Source's librarian (Web LXC /opt/sites/source) does: chunks in SQLite, FTS5 (por
 snowflake-arctic-embed-m-v1.5 (ONNX, CPU, CLS pooling, query prefix), fused with reciprocal-rank fusion (k=60),
 at most 2 hits per document, each hit cited with its source and location. This is the same design, here:
 
-  corpus   DMs/#inbox/voice/thread histories (aetheris.db), compaction transcripts (~/transcripts), archived
+  corpus   DMs/voice/thread histories (aetheris.db), compaction transcripts (~/transcripts), archived
            threads (~/archive/threads), audit log, workers (task + final result), memories, community reports,
            and, pulled from the worker host over ssh: every Claude Code session (all workers/builders/planners and
            any other agent), HANDOFF/CLAUDE/AGENTS/LEDGER/PLAN/README of every repo under workers.project_roots,
@@ -360,7 +360,7 @@ def db_docs(db_path: Path, prefix: str = "") -> list[dict]:
                 continue
             kind = "dm" if key == "main" else key.split(":")[0]
             thread = tmap.get(key.split(":", 1)[-1], "") if ":" in key else ""
-            title = {"main": f"{config.OWNER} <-> {config.NAME} main conversation (DM, #inbox, voice)"}.get(
+            title = {"main": f"{config.OWNER} <-> {config.NAME} main conversation (DM, voice)"}.get(
                 key, f"conversation {key}")
             out.append(_doc(f"{prefix}conv:{key}", "conversation", title, segs_from_messages(msgs, r["updated"]),
                             f"{r['updated']}:{len(r['messages'])}", agent="aetheris", thread=thread or kind,

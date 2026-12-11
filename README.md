@@ -8,7 +8,7 @@ Everything specific to one installation lives in two files: `config.yaml` (who y
 
 ## What it does
 
-- **Conversation everywhere.** DMs and `#inbox` go to the brain. Each project gets one thread in `#projects`, where you talk straight to that project's worker; start a message with the wake word ("Aetheris, ...") to reach the brain instead. Voice messages are transcribed and answered. In the voice channel, Aetheris listens and talks back. Speech is local and free by default (Kokoro TTS, faster-whisper STT); ElevenLabs TTS and Deepgram or OpenAI STT are one setting away, with optional Wispr Flow-style dictation cleanup.
+- **Conversation everywhere.** The DM is the main chat with the brain. Each project gets one thread in `#projects`, where you talk straight to that project's worker; start a message with the wake word ("Aetheris, ...") to reach the brain instead. Voice messages are transcribed and answered. In the voice channel, Aetheris listens and talks back. Speech is local and free by default (Kokoro TTS, faster-whisper STT); ElevenLabs TTS and Deepgram or OpenAI STT are one setting away, with optional Wispr Flow-style dictation cleanup.
 - **Memory with lifetimes.** Standing facts, preferences and grants ("you can use the NAS login") last until revoked. Notes expire after a default lifetime. Availability directives are timed ("don't call me for an hour") or recurring ("DM only during work, weekdays 8-3", as an RRULE).
 - **Availability engine.** Every outgoing message is routed as voice, DM, queue or silent. The most specific directive wins, and urgent or critical messages can break through. Messages queued during quiet hours arrive afterwards as a short "welcome back" brief.
 - **Planner → builder workers.** "Help me plan X" opens a planner thread that writes `PLAN.md` with you. A **Build it** button then hands the plan to a builder, which builds, tests and commits on its own, asks you only what it must (`ask_human`, with buttons), and posts milestones (`tell_owner`). Only one agent works in a repository at a time, and the code enforces it.
@@ -33,7 +33,7 @@ cp .env.example ~/.config/aetheris/aetheris.env && chmod 600 ~/.config/aetheris/
 .venv/bin/aetheris                                        # or install the systemd unit below
 ```
 
-On first start it creates an **Aetheris** category in your server with `#inbox`, `#projects`, `#audit` and a voice channel. DM the bot or post in `#inbox`.
+On first start it creates an **Aetheris** category in your server with `#projects`, `#audit` and a voice channel. DM the bot to talk to it.
 
 Run it as a service:
 

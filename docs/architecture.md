@@ -2,7 +2,7 @@
 
 ```
             ┌──────────────────────────── brain host (always on) ─────────────────────────────┐
- Discord ⇄  │ bot.py      gateway: DMs, #inbox, #projects threads, #audit, voice, slash commands    │
+ Discord ⇄  │ bot.py      gateway: owner DM, #projects threads, #audit, voice, slash commands      │
             │ brain.py    Claude API tool loop (models.brain), capped by llm.py (budget.*)          │
             │ prompts.py  system/planner/builder prompts rendered from config                       │
             │ availability.py  memories + directives → voice | dm | queue | silent                  │
@@ -22,7 +22,7 @@
 
 ## The brain
 
-`brain.Brain.handle(key, text, where)` runs one turn for a conversation key (`main` for DM/#inbox/voice,
+`brain.Brain.handle(key, text, where)` runs one turn for a conversation key (`main` for the DM and voice,
 `thread:<id>` for a thread). Each turn prepends a `<context>` block: the current time in the owner's zone,
 availability, budget, active memories, workers, background jobs and open promises. Tools are grouped (one tool per
 area with an `action` field) to stay under the API's strict-tool limits; `brain.py` asserts the limits at import.
@@ -43,7 +43,11 @@ Planners may only write `PLAN.md`; their `PLAN READY:` line shows a **Build it**
 ## Delivery
 
 `bot.deliver(text, urgency)` asks `availability.route()`: `voice` (DM + join the voice channel and speak), `dm`,
-`post` (#inbox), or `queue` (held in `outbox`, sent as one brief when the quiet period ends).
+`post` (silent DM or the project thread, no ping), or `queue` (held in `outbox`, sent as one brief when the quiet period ends).
+The owner DM is the only main chat surface (besides project threads, `#audit` and voice): there is no general
+text channel, and a `#inbox` left by older versions is deleted on startup. A failed DM is retried (`DM_RETRIES`),
+then logged and audited (`dm_failed` + a line in `#audit`); it never falls back to a mention in a channel.
+Voice transcripts and replies, call notices and restart recovery all use the DM.
 
 ## Proactive loop
 

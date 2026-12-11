@@ -1,4 +1,4 @@
-"""Discord front end: DMs/#inbox talk to the brain; project threads talk to workers; questions get buttons;
+"""Discord front end: the owner DM talks to the brain; project threads talk to workers; questions get buttons;
 delivery is routed by the availability engine; voice via a voice channel and voice messages."""
 import asyncio
 import json
@@ -25,9 +25,11 @@ OWNER, NAME = config.OWNER, config.NAME
 CATEGORY = config.get("discord.category") or NAME
 _CH = config.get("discord.channels") or {}
 # internal key -> (channel name from config, topic)
-TEXT_CHANNELS = {"inbox": (_CH.get("inbox") or "inbox", f"Talk to {NAME} here (or DM)."),
-                 "projects": (_CH.get("projects") or "projects", "One thread per project/worker."),
+# The owner DM is the only main chat surface: there is no general text channel (a legacy #inbox is deleted).
+TEXT_CHANNELS = {"projects": (_CH.get("projects") or "projects", "One thread per project/worker."),
                  "audit": (_CH.get("audit") or "audit", f"What {NAME} did, for the record.")}
+LEGACY_CHANNELS = ("inbox",)  # kv 'channels' keys of channels older versions created; deleted on startup
+DM_RETRIES = (0, 2, 5)  # seconds to wait before each attempt to send to the owner DM (never falls back to a channel)
 VOICE_CHANNEL = config.render(config.get("discord.voice_channel") or f"{NAME} Voice")
 WAKE = re.escape(config.get("assistant.wake_word") or NAME)
 ADDRESSED = re.compile(rf"^\s*{WAKE}\b", re.IGNORECASE)
@@ -41,12 +43,12 @@ def addressed(text: str) -> bool:
 # with "[bridge]"). The brain answers there only when a message starts with the wake word.
 INTERIM_AFTER = 20      # project threads only: seconds of silence before Aetheris says it is still working
 INTERIM_REPEAT = 90     # then at most this often while the silence lasts
-# discord.quiet_dm: in the DM and #inbox the ONLY working indicator is Discord's typing indicator. No ack text,
+# discord.quiet_dm: in the DM the ONLY working indicator is Discord's typing indicator. No ack text,
 # no emoji, no 'still working' / 'compacting' status lines, no reactions. Threads keep their indicators.
 RECOVER_MAX_AGE = 3 * 3600  # on startup, answer the owner's dropped/unanswered messages up to this old
 WORKER_TYPING_CAP = 120  # typing in a worker thread until it answers (tool lines show progress after)
 TYPING_CAP = 45         # the typing indicator never stays on longer than this per stretch
-TYPING_EVERY = float(config.get("discord.typing_every") or 8)  # DM/#inbox: re-trigger typing this often (Discord
+TYPING_EVERY = float(config.get("discord.typing_every") or 8)  # DM: re-trigger typing this often (Discord
 #                                   shows one trigger ~10s, and a message the bot sends clears it at once)
 DM_TYPING_CAP = float(config.get("discord.typing_cap_seconds") or 10800)  # safety cap on one keepalive's lifetime
 TYPING_TIMEOUT = 6      # one typing trigger never blocks the keepalive longer than this (hung HTTP / 429 sleep)
@@ -182,7 +184,7 @@ class BuildView(discord.ui.View):
 
 def shows_indicators(ch) -> bool:
     """👀/✅/❌ reactions, typing and 'working on it' appear only in project/worker threads (where nothing else
-    shows a relayed message arrived). With discord.quiet_dm the DM, #inbox and other channels get none of them."""
+    shows a relayed message arrived). With discord.quiet_dm the DM and other channels get none of them."""
     return isinstance(ch, discord.Thread) or not config.get("discord.quiet_dm")
 
 
@@ -291,7 +293,7 @@ class TypingKeeper:
 
 
 def reply_footer(ts: float | None = None) -> str:
-    """The divider that closes a finished reply / notification in the DM and #inbox (discord.reply_footer;
+    """The divider that closes a finished reply / notification in the DM (discord.reply_footer;
     empty = off). {name} -> assistant name, {time} -> a Discord timestamp shown in the reader's own time zone."""
     tpl = config.get("discord.reply_footer")
     if not tpl:
@@ -325,7 +327,7 @@ class AetherisBot(discord.Client, Sink):
         self._speak_lock = asyncio.Lock()
         self._seen_msgs: dict[int, None] = {}
         self._wacks: dict[str, dict] = {}  # worker id -> owner's messages awaiting its answer + typing task
-        self._typers: dict[int, TypingKeeper] = {}  # channel id -> shared typing keepalive (DM/#inbox)
+        self._typers: dict[int, TypingKeeper] = {}  # channel id -> shared typing keepalive (DM)
         self._inflight: dict[int, float] = {}  # owner's message ids being handled now (deploy waits for none)
         self._recovered: set[int] = set()  # message ids re-run after a restart
         self._recovery_done = False
@@ -402,7 +404,8 @@ class AetherisBot(discord.Client, Sink):
         cat = discord.utils.get(g.categories, name=CATEGORY)
         if not cat:
             # the assistant (or its category) was renamed in config: rename the category we created before
-            prev = g.get_channel(int(known.get("inbox") or 0))
+            prev = next((c for c in (g.get_channel(int(known.get(k) or 0)) for k in ("projects", "audit", "inbox"))
+                         if c is not None), None)
             if prev is not None and getattr(prev, "category", None) is not None:
                 cat = prev.category
                 await cat.edit(name=CATEGORY, reason="category renamed in config")
@@ -424,6 +427,7 @@ class AetherisBot(discord.Client, Sink):
             else:
                 v = await g.create_voice_channel(VOICE_CHANNEL, category=cat)
         self.ch["voice"] = v.id
+        await self._drop_legacy_channels(g, known)
         db.kv_set("channels", self.ch)
         try:
             await self.apply_branding(g)
@@ -467,11 +471,63 @@ class AetherisBot(discord.Client, Sink):
             db.audit(NAME.lower(), "branding", ", ".join(done))
         return done
 
+    async def _drop_legacy_channels(self, g, known: dict):
+        """Delete channels older versions created (the #inbox: the DM is the only main chat surface now)."""
+        for key in LEGACY_CHANNELS:
+            cid = int(known.get(key) or 0)
+            if not cid:
+                continue
+            c = g.get_channel(cid)
+            if c is not None and not isinstance(c, discord.Thread):
+                try:
+                    await c.delete(reason=f"{NAME}: #{key} removed, the DM is the main chat surface")
+                    log.info("deleted legacy channel #%s (%s)", getattr(c, "name", key), cid)
+                    db.audit(NAME.lower(), "channel_removed", f"#{getattr(c, 'name', key)} {cid}")
+                except Exception:
+                    log.exception("deleting legacy channel #%s failed", key)
+                    continue
+            self.ch.pop(key, None)
+
     def chan(self, name: str):
         return self.get_channel(self.ch.get(name, 0))
 
     async def owner(self) -> discord.User:
         return self.get_user(config.DISCORD_OWNER_ID) or await self.fetch_user(config.DISCORD_OWNER_ID)
+
+    async def owner_dm(self):
+        owner = await self.owner()
+        return owner.dm_channel or await owner.create_dm()
+
+    async def dm_send(self, parts: list[str], *, view=None, silent: bool = False, what: str = "message") -> list:
+        """Send parts to the owner DM (view on the last part). Retries the unsent parts with a fresh DM channel
+        (DM_RETRIES); on final failure logs and audits it. Never falls back to a channel or a mention ping.
+        Returns the sent messages."""
+        sent: list = []
+        err = None
+        for wait in DM_RETRIES:
+            if wait:
+                await asyncio.sleep(wait)
+            try:
+                owner = await self.owner()  # User.send opens the DM channel when needed
+                while len(sent) < len(parts):
+                    i = len(sent)
+                    kw = {"silent": True, **QUIET} if silent else {}
+                    if view is not None and i == len(parts) - 1:
+                        kw["view"] = view
+                    sent.append(await owner.send(parts[i], **kw))
+                if getattr(owner, "dm_channel", None):
+                    self.typing_poke(owner.dm_channel)  # a turn may be working in the DM right now
+                return sent
+            except Exception as e:
+                err = e
+                log.warning("DM %s failed (%d/%d sent): %s", what, len(sent), len(parts), e)
+        log.error("DM %s undeliverable after %d attempts: %s", what, len(DM_RETRIES), err)
+        db.audit(NAME.lower(), "dm_failed", f"{what}: {err!r} :: {' '.join(parts)[:400]}")
+        try:
+            await self.audit_post(f"⚠️ DM {what} failed after {len(DM_RETRIES)} attempts: {str(err)[:200]}")
+        except Exception:
+            pass
+        return sent
 
     async def audit_post(self, text: str):
         c = self.chan("audit")
@@ -494,12 +550,11 @@ class AetherisBot(discord.Client, Sink):
         return t
 
     def shows_typing(self, ch) -> bool:
-        """The DM and #inbox show only the typing indicator (no reactions, no 'working on it'), from receipt
-        until the reply is fully sent. Threads have their own typing in run_turn / _worker_pending."""
-        inbox = getattr(self, "ch", {}).get("inbox")
-        return isinstance(ch, discord.DMChannel) or (inbox is not None and getattr(ch, "id", None) == inbox)
+        """The DM shows only the typing indicator (no reactions, no 'working on it'), from receipt until the
+        reply is fully sent. Threads have their own typing in run_turn / _worker_pending."""
+        return isinstance(ch, discord.DMChannel)
 
-    # ---------- typing keepalive (DM/#inbox) ----------
+    # ---------- typing keepalive (DM) ----------
     def typing_hold(self, ch) -> TypingKeeper:
         typers = self.__dict__.setdefault("_typers", {})
         k = typers.get(ch.id)
@@ -540,7 +595,7 @@ class AetherisBot(discord.Client, Sink):
             return  # the bridge that owns this channel handles it
         show = shows_indicators(msg.channel)
         self._track(msg)
-        # DM/#inbox: typing from receipt until the reply is fully sent. Independent of the reaction path
+        # DM: typing from receipt until the reply is fully sent. Independent of the reaction path
         # (which never runs there), and stopped only here, after the handler has sent everything.
         # Shared per channel (concurrent messages don't stop each other's), poked after every progress line.
         typer = self.typing_hold(msg.channel) if not show and self.shows_typing(msg.channel) else None
@@ -581,7 +636,7 @@ class AetherisBot(discord.Client, Sink):
 
     async def recover_unanswered(self):
         """After a restart: re-run the owner's messages whose handling was cut off (recorded in kv), and answer the
-        DM / #inbox if its newest message is the owner's (they wrote and got no reply)."""
+        DM if its newest message is the owner's (they wrote and got no reply)."""
         cands: dict[int, int] = {}
         pend = db.kv_get("inflight_msgs", {}) or {}
         db.kv_set("inflight_msgs", {})
@@ -593,8 +648,6 @@ class AetherisBot(discord.Client, Sink):
             chans.append((await self.owner()).dm_channel or await (await self.owner()).create_dm())
         except Exception:
             log.exception("recovery: cannot open the owner DM")
-        if self.chan("inbox"):
-            chans.append(self.chan("inbox"))
         for ch in chans:
             try:
                 last = [m async for m in ch.history(limit=1)]
@@ -662,13 +715,12 @@ class AetherisBot(discord.Client, Sink):
                 self._worker_pending(w, msg)
                 return False
             key, where = f"thread:{ch.id}", f"Discord thread #{ch.name}" + (f" (worker {w.id})" if w else "")
-        elif (isinstance(ch, discord.DMChannel) or ch.id == self.ch.get("inbox")) and \
-                await self.answer_from_dm(msg, text):
+        elif isinstance(ch, discord.DMChannel) and await self.answer_from_dm(msg, text):
             return True
         elif isinstance(ch, discord.DMChannel):
             key, where = "main", "Discord DM"
         else:
-            key, where = ("main", "#inbox") if ch.id == self.ch.get("inbox") else (f"chan:{ch.id}", f"#{ch.name}")
+            key, where = f"chan:{ch.id}", f"#{ch.name}"
         if spoke:
             where += f" ({OWNER} sent a voice message; your reply will be spoken)"
         if msg.id in self._recovered:
@@ -709,7 +761,7 @@ class AetherisBot(discord.Client, Sink):
     async def run_turn(self, ch, key: str, text: str, where: str, indicators: bool = False,
                        quiet: bool = False) -> str:
         """One brain turn with the owner watching. The model's own text (what it is doing before a long tool call)
-        goes out as soon as it is written. quiet=True (DM/#inbox): nothing else is posted, no 'still working',
+        goes out as soon as it is written. quiet=True (DM): nothing else is posted, no 'still working',
         no compaction notice; the caller keeps the typing indicator alive until the reply is sent.
         Elsewhere: 'still working: <what>' after INTERIM_AFTER s of silence (then every INTERIM_REPEAT s),
         and indicators=True (project threads) also shows a capped typing indicator."""
@@ -905,22 +957,8 @@ class AetherisBot(discord.Client, Sink):
                 await self.deliver(text, urgency, skip_post=bool(link))
             return route
         db.audit("aetheris", f"deliver:{route}", f"question {qid}: {text[:400]}")
-        parts = with_footer(text)
-        sent = []
-        try:
-            owner = await self.owner()
-            for i, part in enumerate(parts):
-                last = i == len(parts) - 1
-                sent.append(await owner.send(part, view=QuestionView(qid, opts) if last and opts else None))
-            if getattr(owner, "dm_channel", None):
-                self.typing_poke(owner.dm_channel)
-        except Exception:
-            log.exception("question DM failed")
-            inbox = self.chan("inbox")
-            if inbox:
-                for i, part in enumerate(with_footer(f"<@{config.DISCORD_OWNER_ID}> {text}")):
-                    sent.append(await inbox.send(part))
-                self.typing_poke(inbox)
+        sent = await self.dm_send(with_footer(text), view=QuestionView(qid, opts) if opts else None,
+                                  what=f"question {qid}")
         self._remember_question_msgs(qid, sent)
         if route == "voice":
             asyncio.create_task(self.call(f"{who} needs you: {r['question']}"))
@@ -936,7 +974,7 @@ class AetherisBot(discord.Client, Sink):
         db.kv_set("question_msgs", m)
 
     async def answer_from_dm(self, msg, text: str) -> bool:
-        """DM/#inbox: a reply to a question message answers it (an option number picks that option); a bare
+        """DM: a reply to a question message answers it (an option number picks that option); a bare
         option number answers the only open question. True when the message was consumed as an answer."""
         m = db.kv_get("question_msgs", {}) or {}
         ref = getattr(getattr(msg, "reference", None), "message_id", None)
@@ -1010,27 +1048,16 @@ class AetherisBot(discord.Client, Sink):
         if route == "queue":
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
             return
-        if route == "post":
+        if route == "post":  # no ping: the project thread, else a silent DM
             if not skip_post:
-                tgt = (await self.get_thread(thread_id)) if thread_id else self.chan("inbox")
-                if tgt:
-                    for part in (chunks(text) if thread_id else with_footer(text)):
-                        await tgt.send(part, silent=True, **QUIET)
-                    self.typing_poke(tgt)
+                t = (await self.get_thread(thread_id)) if thread_id else None
+                if t:
+                    for part in chunks(text):
+                        await t.send(part, silent=True, **QUIET)
+                else:
+                    await self.dm_send(with_footer(text), silent=True, what="post")
             return
-        owner = await self.owner()
-        try:
-            for part in with_footer(text):
-                await owner.send(part)
-            if getattr(owner, "dm_channel", None):
-                self.typing_poke(owner.dm_channel)  # a turn may be working in the DM right now
-        except Exception:
-            log.exception("DM failed")
-            inbox = self.chan("inbox")
-            if inbox:
-                for part in with_footer(f"<@{config.DISCORD_OWNER_ID}> {text}"):
-                    await inbox.send(part)
-                self.typing_poke(inbox)
+        await self.dm_send(with_footer(text), what=route)
         if route == "voice":
             asyncio.create_task(self.call(text))
 
@@ -1083,28 +1110,31 @@ class AetherisBot(discord.Client, Sink):
         t_stt = time.time()
         if len(text.split()) < 2 and text.lower().strip(" .!?") not in ("yes", "no", NAME.lower(), "stop"):
             return
-        inbox = self.chan("inbox")
-        if inbox:
-            await inbox.send(f"-# 🎙️ (voice) {text}")
-            self.typing_hold(inbox)
+        try:
+            dm = await self.owner_dm()
+            await dm.send(f"-# 🎙️ (voice) {text}", silent=True, **QUIET)
+            self.typing_hold(dm)
+        except Exception:
+            log.exception("voice transcript to the DM failed")
+            dm = None
         try:
             reply = await brain.handle("main", text, f"{VOICE_CHANNEL} channel ({OWNER} is speaking live; your reply "
                                        "is spoken aloud, keep it short)")
         except BaseException:
-            if inbox:
-                self.typing_release(inbox)
+            if dm:
+                self.typing_release(dm)
             raise
         t_reply = time.time()
         log.info("voice turn: stt %.2fs, llm %.2fs, %d chars (%r)", t_stt - t0, t_reply - t_stt, len(reply), text[:60])
-        # the owner may have left while we were thinking: don't rejoin just to speak, the text still goes to #inbox
+        # the owner may have left while we were thinking: don't rejoin just to speak, the text still goes to the DM
         task = asyncio.create_task(self.speak(reply, posted=t_reply)) \
             if self.vc and self.vc.is_connected() else None  # start speech before posting text
-        if inbox:
-            try:
-                for part in with_footer(reply):
-                    await inbox.send(part)
-            finally:
-                self.typing_release(inbox)
+        try:
+            # silent while they listen live; a normal (notifying) DM when they left before the answer
+            await self.dm_send(with_footer(reply), silent=task is not None, what="voice reply")
+        finally:
+            if dm:
+                self.typing_release(dm)
         if task:
             await task
 
@@ -1216,10 +1246,9 @@ class AetherisBot(discord.Client, Sink):
 
     async def call(self, text: str):
         """'Call' the owner: join the voice channel, ping, and say it."""
-        inbox = self.chan("inbox")
         vch = self.get_channel(self.ch.get("voice", 0))
-        if inbox and vch:
-            await inbox.send(f"📞 <@{config.DISCORD_OWNER_ID}> join {vch.mention} — {text[:300]}")
+        if vch:
+            await self.dm_send([f"📞 join {vch.mention}"], what="call")
         await self.speak(text)
 
     # ---------- background ----------

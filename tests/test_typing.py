@@ -1,4 +1,4 @@
-"""Offline tests: the DM/#inbox typing keepalive (continuous until the reply is sent, robust to failures,
+"""Offline tests: the DM typing keepalive (continuous until the reply is sent, robust to failures,
 shared by concurrent messages, survives compaction waits) and the reply divider (footer, chunking, TTS)."""
 import asyncio
 import os
@@ -44,7 +44,7 @@ def make_bot():
     b._seen_msgs, b._wacks, b._inflight, b._recovered = {}, {}, {}, set()
     b._connection = types.SimpleNamespace(user=types.SimpleNamespace(id=1))
     b.community = types.SimpleNamespace(is_watched=lambda g: False, observe=lambda m: None)
-    b.ch = {"inbox": 77}
+    b.ch = {}
     b._owner_in_voice = lambda: False
     return b
 
@@ -290,8 +290,8 @@ def test_with_footer_chunking_respects_limit():
     assert bot_mod.with_footer("") == [f]
 
 
-def test_footer_only_in_dm_and_inbox_replies():
-    dmch, inbox = Chan(5), Chan(77)
+def test_footer_only_in_dm_replies():
+    dmch = Chan(5)
 
     class Thread(bot_mod.discord.Thread):
         def __init__(self):

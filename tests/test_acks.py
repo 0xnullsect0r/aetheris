@@ -19,7 +19,7 @@ class FakeThread(bot_mod.discord.Thread):
     id, topic, typing = 55, None, None
 
 
-class Chan:  # DM / #inbox / any non-thread channel
+class Chan:  # any non-thread guild channel (the DM is the only main chat surface)
     id, topic, typing = 66, None, None
 
 
@@ -68,11 +68,11 @@ def test_ack_failure():
     assert m.log == ["+👀", "-👀", "+❌"]
 
 
-def test_no_indicators_in_dm_or_inbox():
+def test_no_indicators_outside_threads():
     async def handler(m):
         return True
     b = make_bot(handler)
-    for i, guild in ((10, None), (11, 1)):  # DM (no guild), #inbox / other channel
+    for i, guild in ((10, None), (11, 1)):  # DM (no guild), another guild channel
         m = Msg(i, guild_id=guild, thread=False)
         asyncio.run(b.on_message(m))
         assert m.log == [], m.log
@@ -87,8 +87,8 @@ def test_no_reaction_on_failure_outside_threads():
     assert m.log == []
 
 
-def test_dm_inbox_typing_until_reply_sent():
-    """Regression (w25c2): the DM/#inbox lost its typing indicator when reactions were limited to threads.
+def test_dm_typing_until_reply_sent():
+    """Regression (w25c2): the DM lost its typing indicator when reactions were limited to threads.
     Typing must run from receipt, keep refreshing across a long turn, stay on until the reply is sent, and
     no reactions may appear there."""
     events = []
@@ -101,19 +101,24 @@ def test_dm_inbox_typing_until_reply_sent():
             events.append("typing")
             return asyncio.sleep(0)
 
+    class TypingDM(TypingChan):
+        pass
+
     async def handler(m):
         await asyncio.sleep(0.35)  # a long tool call
         events.append("reply sent")
         return True
     orig = bot_mod.TYPING_EVERY
+    orig_dm = bot_mod.discord.DMChannel
     bot_mod.TYPING_EVERY = 0.1
+    bot_mod.discord.DMChannel = TypingDM
     try:
         b = make_bot(handler)
-        b.ch = {"inbox": 77}
-        for cid, typed in ((77, True), (66, False)):  # #inbox types; another non-thread channel does not
+        b.ch = {"inbox": 77}  # a stale legacy #inbox id is not special any more
+        for cid, cls, typed in ((5, TypingDM, True), (77, TypingChan, False), (66, TypingChan, False)):
             events.clear()
             m = Msg(20 + cid, thread=False)
-            m.channel = TypingChan(cid)
+            m.channel = cls(cid)
 
             async def go():
                 await b.on_message(m)
@@ -137,14 +142,14 @@ def test_dm_inbox_typing_until_reply_sent():
         finally:
             bot_mod.discord.DMChannel = orig_dm
     finally:
-        bot_mod.TYPING_EVERY = orig
+        bot_mod.TYPING_EVERY, bot_mod.discord.DMChannel = orig, orig_dm
 
 
 STATUS_EMOJI = ("👀", "✅", "❌", "⏳", "🧠")
 
 
-def test_dm_inbox_quiet_no_status_text():
-    """discord.quiet_dm: in the DM/#inbox the ONLY working indicator is typing. No ack text, no 'still working',
+def test_dm_quiet_no_status_text():
+    """discord.quiet_dm: in the DM the ONLY working indicator is typing. No ack text, no 'still working',
     no compaction notice, no emoji, no reactions; only the model's own reply text goes out."""
     sent, typed, notice_cb = [], [], []
 
@@ -204,7 +209,7 @@ def test_thread_still_working():
 
 
 def test_dm_full_path_no_reaction_no_status():
-    """End to end through on_message -> _handle_owner_message -> run_turn for a DM and #inbox: Discord sees
+    """End to end through on_message -> _handle_owner_message -> run_turn for the DM: Discord sees
     typing and the reply only; never add_reaction, never a status line or status emoji."""
     sent, typed = [], []
 
@@ -228,12 +233,9 @@ def test_dm_full_path_no_reaction_no_status():
     try:
         b = make_bot(None)
         del b._handle_owner_message  # use the real handler
-        b.ch = {"inbox": 77}
+        b.ch = {}
         b._owner_in_voice = lambda: False
-        for mid, ch, guild in ((30, FakeDM(5), None), (31, Chan(), 1)):
-            if not isinstance(ch, FakeDM):
-                ch = FakeDM(77)  # #inbox: a guild text channel with the inbox id
-                ch.__class__ = type("Inbox", (), dict(FakeDM.__dict__))
+        for mid, ch, guild in ((30, FakeDM(5), None),):
             sent.clear(), typed.clear()
             m = Msg(mid, guild_id=guild, thread=False)
             m.channel = ch
@@ -247,7 +249,7 @@ def test_dm_full_path_no_reaction_no_status():
 
 
 def test_dm_path_strings_have_no_status_emoji():
-    """Every fixed string that can be posted into the DM/#inbox is plain text."""
+    """Every fixed string that can be posted into the DM is plain text."""
     for s in (brain_mod.COMPACT_NOTICE, brain_mod.COMPACT_DONE):
         assert not any(e in s for e in STATUS_EMOJI), s
 

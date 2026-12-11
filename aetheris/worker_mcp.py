@@ -117,7 +117,7 @@ def archive_search(query: str = "", file: str = "", offset: int = 0) -> str:
 @server.tool()
 def memory_search(query: str, source: str = "", since: str = "", until: str = "", agent: str = "",
                   thread: str = "", limit: int = 8) -> str:
-    """The orchestrator's long-term memory: hybrid semantic + keyword search over its whole history (DMs/#inbox/
+    """The orchestrator's long-term memory: hybrid semantic + keyword search over its whole history (DMs/
     voice, compaction transcripts, archived threads, every worker/builder/planner/agent Claude Code session,
     worker results, audit log, memories, community reports, repo HANDOFF/CLAUDE/LEDGER docs, git changelogs).
 

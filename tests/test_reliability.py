@@ -201,11 +201,11 @@ class HistChan:
         raise LookupError(mid)
 
 
-def make_bot(dm, inbox, extra=None):
+def make_bot(dm, extra=None):
     b = bot_mod.AetherisBot.__new__(bot_mod.AetherisBot)
     b._seen_msgs, b._inflight, b._recovered = {}, {}, set()
-    b.ch = {"inbox": inbox.id}
-    chans = {dm.id: dm, inbox.id: inbox, **(extra or {})}
+    b.ch = {}
+    chans = {dm.id: dm, **(extra or {})}
     b.get_channel = lambda cid: chans.get(cid)
     b.chan = lambda name: chans.get(b.ch.get(name))
 
@@ -222,11 +222,12 @@ def make_bot(dm, inbox, extra=None):
 
 def test_recovers_unanswered_and_cut_off_messages():
     dm = HistChan(100, [M(1)])                    # the owner wrote last in the DM: unanswered
-    inbox = HistChan(200, [M(2, author=1)])       # Aetheris answered last in #inbox: nothing to do
+    stale = HistChan(200, [M(2)])                 # a guild channel (e.g. a legacy #inbox): never scanned
     thread = HistChan(300, [M(3)])
     db.kv_set("inflight_msgs", {"3": {"ch": 300, "ts": time.time() - 60},           # cut off by restart
                                 "4": {"ch": 300, "ts": time.time() - 99999}})       # too old
-    b, handled = make_bot(dm, inbox, {300: thread})
+    b, handled = make_bot(dm, {200: stale, 300: thread})
+    b.ch = {"inbox": 200}
 
     async def go():
         await b.recover_unanswered()
@@ -237,15 +238,15 @@ def test_recovers_unanswered_and_cut_off_messages():
 
 
 def test_old_dm_not_recovered():
-    dm, inbox = HistChan(100, [M(1, age=99999)]), HistChan(200, [])
+    dm = HistChan(100, [M(1, age=99999)])
     db.kv_set("inflight_msgs", {})
-    b, handled = make_bot(dm, inbox)
+    b, handled = make_bot(dm)
     asyncio.run(b.recover_unanswered())
     assert handled == []
 
 
 def test_track_and_busy():
-    b, _ = make_bot(HistChan(1, []), HistChan(2, []))
+    b, _ = make_bot(HistChan(1, []))
     msg = types.SimpleNamespace(id=55, channel=types.SimpleNamespace(id=1))
     b._track(msg)
     assert db.kv_get("inflight_msgs")["55"]["ch"] == 1 and b.busy()["messages"] == 1

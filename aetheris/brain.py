@@ -112,7 +112,7 @@ TOOLS = [
                       'required': ['job_id', 'action']}},
     {"name": "archive", "description": (
         "Aetheris's long-term memory and archives. action: ask (BEST FIRST STEP to recall anything: hybrid semantic+"
-        "keyword search over ALL history: DMs/#inbox/voice, compaction transcripts, archived threads, every "
+        "keyword search over ALL history: DMs/voice, compaction transcripts, archived threads, every "
         "worker/builder/planner/agent session on the worker host, worker results, audit log, memories, community reports, repo "
         "HANDOFF/CLAUDE/LEDGER docs, git changelogs; query=natural language; optional filters source (conversation|"
         "transcript|thread-archive|agent|worker|audit|memory|community|repo-doc|changelog, comma-separated), since/"
@@ -332,7 +332,7 @@ def describe_tool(name: str, inp: dict) -> str:
 
 def auto_ack_line(uses, enabled: bool) -> str:
     """'-# On it: ssh web: uptime' for the first slow tool in a tool-only response, or '' (behaviour.auto_ack_tools,
-    behaviour.slow_tools). Quiet channels (DM/#inbox with discord.quiet_dm) pass enabled=False."""
+    behaviour.slow_tools). Quiet channels (the DM with discord.quiet_dm) pass enabled=False."""
     if not (enabled and config.get("behaviour.auto_ack_tools")):
         return ""
     slow = set(config.get("behaviour.slow_tools") or [])

@@ -27,13 +27,13 @@ environment:
 
 discord:
   category: Aetheris                 # created on first start, with the channels below
-  channels: {inbox: inbox, projects: projects, audit: audit}
+  channels: {projects: projects, audit: audit}  # no general channel: the owner DM is the main chat surface
   voice_channel: "{name} Voice"
   bridged_channels: []             # channel ids owned by another bridge bot: only wake-word messages reach the brain
-  quiet_dm: true                   # DM/#inbox show only the typing indicator (no status lines or reactions)
+  quiet_dm: true                   # the DM shows only the typing indicator (no status lines or reactions)
   typing_every: 8                  # re-trigger typing this often while working (one trigger lasts ~10s)
   typing_cap_seconds: 10800        # safety cap on one typing keepalive
-  # Small-text divider closing every finished reply / notification in the DM and #inbox ("" turns it off).
+  # Small-text divider closing every finished reply / notification in the DM ("" turns it off).
   # {name} = assistant name, {time} = a Discord timestamp shown in the reader's own time zone. Never spoken by TTS.
   reply_footer: "-# ──────  {name} · {time}"
 

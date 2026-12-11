@@ -160,7 +160,7 @@ def current(at: datetime | None = None) -> Availability:
 
 
 def route(urgency: str, av: Availability | None = None) -> str:
-    """Return how to deliver: 'voice' (ping + join VC), 'dm' (DM with mention), 'post' (thread/inbox, no ping), 'queue'."""
+    """Return how to deliver: 'voice' (ping + join VC), 'dm' (DM with mention), 'post' (thread or silent DM, no ping), 'queue'."""
     av = av or current()
     u = URGENCIES.index(urgency) if urgency in URGENCIES else 1
     bt = {"none": 99, "urgent": 2, "critical": 3}.get(av.break_through, 99)
