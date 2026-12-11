@@ -83,9 +83,27 @@ class Worker:
     def set_status(self, s: str):
         db.ex("UPDATE workers SET status=? WHERE id=?", s, self.id)
 
-    def line(self) -> str:
+    def proc_alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+    def live_state(self, sessions: set | None = None) -> str:
+        """What is really happening, not what the DB says. sessions = claude session ids running on the worker
+        host (None = host not checked). -> running (a turn in flight here) | orphaned (its session still runs on
+        the host but is cut off from us by a restart: output lost) | idle (process up, between turns) |
+        suspended (no process, resumable) | stopped (deliberately) | unknown (host not checked, no process)."""
+        if self.busy:
+            return "running"
+        if self.proc_alive():
+            return "idle"
+        if sessions and self.session_id in sessions:
+            return "orphaned"
+        if self.status in ("stopped", "gone"):
+            return "stopped"
+        return "suspended" if sessions is not None else "unknown"
+
+    def line(self, sessions: set | None = None) -> str:
         r = db.one("SELECT * FROM workers WHERE id=?", self.id)
-        live = "running" if self.busy else ("idle" if self.proc and self.proc.returncode is None else "stopped")
+        live = self.live_state(sessions)
         last = " ".join((r["last_result"] or "").split())[:160]
         return (f"{self.id} [{self.kind}] {self.project} ({config.tilde(self.cwd)}) — {live}, "
                 f"{r['turns']} turns, thread_id {self.thread_id} — task: {self.task[:80]}"
@@ -343,6 +361,45 @@ class Manager:
 
     def get(self, wid: str) -> Worker | None:
         return self.workers.get(wid)
+
+    def get_or_load(self, wid: str) -> Worker | None:
+        """A worker dropped from memory (e.g. its thread was archived) but still open in the DB is reloaded, so
+        no unfinished project silently falls out of the proactive loop."""
+        w = self.workers.get(wid)
+        if w is None:
+            r = db.one("SELECT * FROM workers WHERE id=?", wid)
+            if r and r["status"] not in ("stopped", "gone"):
+                w = self.workers[wid] = Worker(r)
+        return w
+
+    async def retire(self, w: Worker, why: str):
+        """Superseded (a newer builder took over the same repo): close it and kill any orphaned session of it on
+        the worker host, so two agents never work one repo. Not a deliberate owner stop (no mass-stop gag)."""
+        if w.proc_alive():
+            try:
+                w.proc.stdin.close()
+                await asyncio.wait_for(w.proc.wait(), 5)
+            except Exception:
+                w.proc.terminate()
+        w.busy = False
+        try:
+            if config.WORKER_HOST:
+                from . import host
+                await host.sh(reap_cmd(w.session_id), 30)
+            else:
+                await asyncio.to_thread(_reap_local, w.session_id)
+        except Exception:
+            log.warning("reaping %s failed", w.id, exc_info=True)
+        w.set_status("stopped")
+        db.audit("aetheris", "worker_retired", f"{w.id} ({w.project}): {why}")
+
+    async def verify_started(self, w: Worker, secs: float) -> tuple[bool, str]:
+        """After a send/resume: is the process really alive `secs` later? -> (ok, detail)."""
+        await asyncio.sleep(secs)
+        if w.busy or w.proc_alive():
+            return True, f"process alive (pid {getattr(w.proc, 'pid', '?')})"
+        rc = getattr(w.proc, "returncode", None)
+        return False, f"process exited (rc={rc}) right after the start"
 
     def busy_in(self, cwd: str) -> list[Worker]:
         return [w for w in self.workers.values() if w.cwd == cwd and w.busy]

@@ -96,3 +96,19 @@ def test_legacy_inbox_channel_deleted_and_kv_cleaned():
     g = types.SimpleNamespace(get_channel=lambda cid: legacy if cid == 77 else None)
     asyncio.run(b._drop_legacy_channels(g, {"inbox": 77}))
     assert legacy.deleted and "inbox" not in b.ch
+
+
+def test_delivery_logged_as_sent_only_with_a_discord_message_id():
+    db.ex("DELETE FROM audit")
+    owner = Owner()
+    b = make_bot(owner, {"audit": GuildChan(88)})
+    sent = run(b.deliver("the build is green", "normal"), "dm")
+    row = db.one("SELECT detail FROM audit WHERE action='deliver:dm'")
+    assert sent and row and f"ids={sent[0].id}" in row["detail"]
+    b2 = make_bot(Owner(fail=99), {"audit": GuildChan(88)})
+    assert run(b2.deliver("never arrives", "normal"), "dm") == []
+    assert not db.one("SELECT 1 FROM audit WHERE action='deliver:dm' AND detail LIKE '%never arrives%'")
+    assert db.one("SELECT 1 FROM audit WHERE action='deliver_failed' AND detail LIKE '%never arrives%'")
+    run(b.deliver("later please", "normal"), "queue")
+    q = db.one("SELECT detail FROM audit WHERE action='deliver:queue'")
+    assert q and "not sent" in q["detail"]

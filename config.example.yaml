@@ -100,11 +100,19 @@ proactive:                         # the audit loop: runs every tick without bei
   command_timeout_seconds: 25      # host probes: TCP connect first, then a trivial command this long (retried once)
   down_ticks: 3                    # "down" only after the TCP connect fails this many ticks in a row
   slow_alert_minutes: 30           # TCP fine but commands time out = overloaded; alert only after this long
+  nudge_idle_minutes: 20           # unfinished, non-waiting project idle this long -> its worker is restarted
+  orphan_grace_minutes: 45         # a session orphaned by a restart may finish alone this long, then is resumed
+  verify_seconds: 8                # after any (re)start, confirm the worker process is really alive
+  stale_alert_minutes: 20          # watchdog: no tick for this long -> alert + loop restarted
+  judgement_wait_seconds: 120      # wait for a busy main conversation this long before deferring the review
+  retry_seconds: 90                # a deferred review is retried this soon
+  add_owner_to_threads: true       # add the owner to live project threads (Discord hides threads you're not in)
 
 promises:                          # "I'll report back" is tracked until delivered
   capture: true                    # code: such sentences in replies are recorded automatically
   stale_minutes: 30                # an open promise with no due time is reviewed after this long
   nag_every_minutes: 60
+  escalate_after_nags: 2           # then the review demands: resolve with evidence, act, or ask the owner
 
 memory:
   note_default_ttl_hours: 72       # notes without an expiry lapse after this (facts, prefs and grants never do)

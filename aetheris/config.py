@@ -97,8 +97,15 @@ DEFAULTS: dict = {
         "command_timeout_seconds": 25,  # host probe: a trivial command may take this long (retried once)
         "down_ticks": 3,               # consecutive failed TCP connects before a host counts as down
         "slow_alert_minutes": 30,      # reachable but commands time out: alert only after this long
+        "nudge_idle_minutes": 20,      # an unfinished, non-waiting project idle this long gets its worker restarted
+        "orphan_grace_minutes": 45,    # a session orphaned by a restart may finish alone this long, then is resumed
+        "verify_seconds": 8,           # after a (re)start, check the worker process is really alive this much later
+        "stale_alert_minutes": 20,     # watchdog: the loop not ticking this long raises an alert and restarts it
+        "judgement_wait_seconds": 120,  # wait this long for a busy main conversation before deferring the review
+        "retry_seconds": 90,           # a deferred review is retried this soon, not a whole tick later
+        "add_owner_to_threads": True,  # make sure the owner is a member of every live project thread (else hidden)
     },
-    "promises": {"capture": True, "stale_minutes": 30, "nag_every_minutes": 60},
+    "promises": {"capture": True, "stale_minutes": 30, "nag_every_minutes": 60, "escalate_after_nags": 2},
     "memory": {"note_default_ttl_hours": 72, "max_in_context": 60},
     "threads": {
         "idle_hours": 12,

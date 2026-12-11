@@ -20,7 +20,7 @@ ssh:
     web: {user: root, address: 192.0.2.10, description: web server}
     db: {user: root, address: 192.0.2.11, port: 2222}
     laptop: {user: alex, address: 192.0.2.12}
-proactive: {probe_hosts: [laptop, web, db], quiet_hosts: [laptop]}
+proactive: {probe_hosts: [laptop, web, db], quiet_hosts: [laptop], verify_seconds: 0, judgement_wait_seconds: 0}
 threads:
   families:
     - {pattern: '^(the-)?(old-?name|new-?name)\\b', key: new-name, title: New Name}

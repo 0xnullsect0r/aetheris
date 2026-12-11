@@ -33,6 +33,7 @@ TEXT_CHANNELS = {"projects": (_CH.get("projects") or "projects", "One thread per
 LEGACY_CHANNELS = ("inbox",)  # kv 'channels' keys of channels older versions created; deleted on startup
 DM_DEDUPE_SECONDS = float(config.get("discord.dm_dedupe_seconds") or 0)  # drop a near-identical DM sent this soon
 EVENT_BATCH_SECONDS = 3.0  # worker events arriving this close together become one main-context turn
+OWNER_THREAD_CHECK_S = 1800  # how often the owner's membership of a live project thread is re-checked
 DM_RETRIES = (0, 2, 5)  # seconds to wait before each attempt to send to the owner DM (never falls back to a channel)
 VOICE_CHANNEL = config.render(config.get("discord.voice_channel") or f"{NAME} Voice")
 WAKE = re.escape(config.get("assistant.wake_word") or NAME)
@@ -924,6 +925,7 @@ class AetherisBot(discord.Client, Sink):
                 open_thread(t.id)
             threads.forget_thread(w.thread_id)
         threads.set_thread(w.project, t.id)
+        await self.ensure_owner_in_thread(t)
         w.thread_id = t.id
         db.ex("UPDATE workers SET thread_id=? WHERE id=?", t.id, w.id)
         db.audit(NAME.lower(), "thread_recreated", f"{w.project}: {t.id} for {w.id}")
@@ -1105,14 +1107,52 @@ class AetherisBot(discord.Client, Sink):
             t = await pc.create_thread(name=threads.title(project)[:90],
                                        type=discord.ChannelType.public_thread, auto_archive_duration=10080)
         threads.set_thread(project, t.id)
+        await self.ensure_owner_in_thread(t)
         if kind == "planner":
             open_thread(t.id)  # the owner chats with planners in their thread
+        # one agent per repo: an older idle builder in this repo is superseded by the new one (never two at once)
+        retired = []
+        if kind == "builder" and config.get("behaviour.one_agent_per_repo", True):
+            for o in list(manager.workers.values()):
+                if o.kind == "builder" and o.cwd == cwd and o.status not in ("stopped", "gone"):
+                    await manager.retire(o, "superseded by a new builder in the same repo")
+                    retired.append(o.id)
         w = manager.create(project, cwd, kind, t.id, brief[:500])
         role = "Planner" if kind == "planner" else "Builder"
         # the thread-start notice never pings the owner (no mention, suppressed notification)
         await t.send(thread_start_text(role, w.id, project, config.tilde(cwd)), silent=True, **QUIET)
         await w.send(brief)
-        return f"started {kind} {w.id} in thread {t.jump_url} (thread_id {t.id})"
+        from . import proactive
+        ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
+        db.audit("aetheris", "worker_start_verified" if ok else "worker_start_dead", f"{w.id}: {detail}")
+        out = (f"started {kind} {w.id} in thread {t.jump_url} (thread_id {t.id}); verified: {detail}" if ok else
+               f"ERROR: {kind} {w.id} was launched but is NOT running: {detail}")
+        return out + (f"; retired superseded {', '.join(retired)}" if retired else "")
+
+    async def ensure_owner_in_thread(self, t) -> bool:
+        """Discord only lists threads you are a member of: keep the owner a member of every live project thread.
+        Membership is re-checked live (at most every OWNER_THREAD_CHECK_S per thread). True = was added now."""
+        if not config.get("proactive.add_owner_to_threads", True) or not config.DISCORD_OWNER_ID or t is None:
+            return False
+        checked = self.__dict__.setdefault("_owner_thread_checked", {})
+        if time.time() - checked.get(t.id, 0) < OWNER_THREAD_CHECK_S:
+            return False
+        checked[t.id] = time.time()
+        try:
+            await t.fetch_member(config.DISCORD_OWNER_ID)
+            return False  # already a member
+        except discord.NotFound:
+            pass
+        except Exception as e:
+            log.debug("thread member check %s failed: %s", t.id, e)
+        try:
+            await t.add_user(discord.Object(id=config.DISCORD_OWNER_ID))
+        except Exception as e:
+            log.warning("adding the owner to thread %s failed: %s", t.id, e)
+            checked.pop(t.id, None)
+            return False
+        db.audit("aetheris", "thread_owner_added", f"{t.id} {getattr(t, 'name', '')}")
+        return True
 
     # ---------- delivery ----------
     async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False,
@@ -1124,22 +1164,37 @@ class AetherisBot(discord.Client, Sink):
             log.warning("delivery suppressed: the same text went to the owner within %ss", DM_DEDUPE_SECONDS)
             db.audit(NAME.lower(), "deliver:deduped", text[:500])
             return []
-        db.audit("aetheris", f"deliver:{route}", text[:500])
         if route == "queue":
+            db.audit("aetheris", "deliver:queue", "held for later (not sent): " + text[:480])
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
             return []
+        sent: list = []
         if route == "post":  # no ping: the project thread, else a silent DM
-            if not skip_post:
-                t = (await self.get_thread(thread_id)) if thread_id else None
-                if t:
-                    for part in chunks(text):
-                        await t.send(part, silent=True, **QUIET)
-                else:
-                    return await self.dm_send(dm_parts(text), view=view, silent=True, what="post",
-                                              source="main:deliver")
-            return []
-        # plain text only: never a join-voice line, never a call (live voice only when the owner joins himself)
-        return await self.dm_send(dm_parts(text), view=view, what=route, source="main:deliver")
+            if skip_post:
+                return []
+            t = (await self.get_thread(thread_id)) if thread_id else None
+            if t:
+                for part in chunks(text):
+                    try:
+                        sent.append(await t.send(part, silent=True, **QUIET))
+                    except Exception as e:
+                        log.warning("thread post failed: %s", e)
+                        break
+            else:
+                sent = await self.dm_send(dm_parts(text), view=view, silent=True, what="post", source="main:deliver")
+        else:
+            # plain text only: never a join-voice line, never a call (live voice only when the owner joins himself)
+            sent = await self.dm_send(dm_parts(text), view=view, what=route, source="main:deliver")
+        self._audit_delivery(route, text, sent)
+        return sent if route != "post" or not thread_id else []
+
+    def _audit_delivery(self, route: str, text: str, sent: list):
+        """Only a Discord message id proves a send: 'deliver:<route>' carries the ids; no id = 'deliver_failed'."""
+        ids = [str(getattr(m, "id", "")) for m in sent or [] if getattr(m, "id", None)]
+        if ids:
+            db.audit("aetheris", f"deliver:{route}", f"ids={','.join(ids)} :: {text[:450]}")
+        else:
+            db.audit("aetheris", "deliver_failed", f"{route}: no Discord message id :: {text[:450]}")
 
     async def voice_note(self, text: str) -> str:
         """Say text to the owner: live if they are in the voice channel, else a TTS voice note in the DM."""
@@ -1336,6 +1391,12 @@ class AetherisBot(discord.Client, Sink):
             await asyncio.sleep(60)
 
     async def _tick(self):
+        if getattr(self, "_proactive", None) is not None:
+            from . import proactive
+            try:
+                await proactive.watchdog(self)
+            except Exception:
+                log.exception("proactive watchdog failed")
         if config.get("monitors.enabled") and \
                 time.time() - getattr(self, "_last_mon", 0) > 60 * float(config.get("monitors.interval_minutes") or 15):
             self._last_mon = time.time()
@@ -1416,8 +1477,14 @@ class AetherisBot(discord.Client, Sink):
         return path
 
     async def auto_archive(self):
-        """Archive + delete project threads that have gone quiet (nothing running, no pending question)."""
+        """Archive + delete project threads that have gone quiet (nothing running, no pending question). Never the
+        thread of an unfinished project: one with an open (not stopped) worker that is not marked done."""
+        ps = db.kv_get("project_state", {}) or {}
         for t in await self.project_threads():
+            rows = db.q("SELECT project, status FROM workers WHERE thread_id=?", t.id)
+            open_ = [r for r in rows if r["status"] not in ("stopped", "gone")]
+            if any((ps.get(threads.canonical(r["project"])) or {}).get("state") != "done" for r in open_):
+                continue
             states, live, pend = self._thread_live(t.id)
             last = discord.utils.snowflake_time(t.last_message_id).timestamp() if t.last_message_id \
                 else t.created_at.timestamp()

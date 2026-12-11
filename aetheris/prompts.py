@@ -242,19 +242,25 @@ WORKER_MCP_INSTRUCTIONS = (
 
 
 PROACTIVE_BRIEF = """(system: proactive loop tick, not a message from {owner}. They are NOT watching this turn.)
-The deterministic audit found things that need your judgement. Handle every item now, using your tools:
-- Idle project: decide. Not done -> continue it (workers action=send to its worker with a concrete next step;
-  start_builder if that worker can't continue). Done -> workers action=mark project=<key> text=done (this
-  archives its thread). Genuinely needs {owner_possessive} input/approval -> workers action=mark text=waiting and say
-  what you need. Every unfinished project has a running worker unless it is waiting on {owner}.
-- Open promise: deliver it if you can now (check workers/jobs), then memory action=resolve id=<number>; if it is
-  obsolete, resolve it with a note. Memory todo: act on it, or forget it if it's finished.
-- Then look for the next obvious step anywhere and take it.
-Finally, your reply text is the ONE DM {owner} gets from this: write it the way you'd naturally check in after
-looking things over yourself, in your own words: a sentence or two, no digest, list, header or emoji, only what
-changed or needs them (completions, blockers, decisions). Do not also call notify. Routine worker
-resumes/restarts/stops are NOT news. Don't repeat what they already got (recent deliveries below).
-If nothing is worth their attention, reply exactly NOTHING."""
+The deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted
+or orphaned, and verified each restart is really running (see "Done automatically"; a failed restart is an Alert).
+Handle every remaining item now, using your tools:
+- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark
+  project=<key> text=done (archives its thread) and tell {owner}. Not done -> send its worker the next step.
+- Project waiting on {owner} without a question: ask {owner} yourself in your reply (plainly, recommendation
+  included) and mark it waiting; or unblock it yourself if you can.
+- Open promise: check it for real (workers action=list shows LIVE state; the linked project's result is inline).
+  Delivered -> memory action=resolve id=<n> text=<the evidence you checked>. Actionable -> do it now. Blocked on
+  {owner} -> ask them in your reply. Obsolete -> resolve kind=dropped with why. ESCALATED ones must be settled
+  this turn. A promise to tell {owner} when something happens (e.g. "when the builder is at the prompt"): look
+  now, and if it has happened, your reply is that message.
+- Memory todo: act on it, or forget it if it's finished.
+Never say a worker is running, restarted or that something was sent unless a tool result just confirmed it
+("verified: process alive", a Discord message id). Your reply text is the ONE DM {owner} gets from this: write it
+the way you'd naturally check in after looking things over yourself, in your own words: a sentence or two, no
+digest, list, header, footer, emoji or voice/join prompt, only what changed or needs them (completions, blockers,
+decisions, questions). Do not also call notify. Routine restarts are NOT news. Don't repeat what they already got
+(recent deliveries below). If nothing is worth their attention, reply exactly NOTHING."""
 
 
 def proactive_brief() -> str:

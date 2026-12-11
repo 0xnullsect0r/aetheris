@@ -1,16 +1,22 @@
 """Proactive loop: the assistant acts without being asked (config: proactive.*, promises.*).
 
 Every TICK_S (and shortly after startup) a cheap, deterministic audit runs first:
-  - projects: workers grouped by project (threads.canonical). A project whose newest worker was interrupted
-    (restart mid-turn, crash) and is not running is resumed with a resume prompt, no LLM needed.
-    Idle projects with a new, unreviewed result are queued for the brain to judge (continue / done / waiting).
+  - projects: workers grouped by project (threads.canonical), judged by their LIVE state on the worker host
+    (Worker.live_state), never the DB status. The newest open worker is resumed when interrupted, exited, orphaned
+    by a restart past orphan_grace_minutes, or idle past nudge_idle_minutes with the task unfinished; every
+    restart is verified alive. Older open workers in the same repo are retired (one agent per repo). Results that
+    claim DONE or wait on the owner go to the brain (main conversation) to verify / ask the owner.
   - mass stops: several workers that were working last tick and stopped without finishing a turn -> root cause
     (restart, worker host unreachable or overloaded, deliberate stop) is logged and they are resumed.
   - hosts: the worker host and proactive.probe_hosts, probed in two stages (TCP connect, then a command with a
     long timeout and one retry) and classified up / slow (overloaded; alert only after slow_alert_minutes) /
     down (TCP fails down_ticks ticks in a row). quiet_hosts never alert.
   - Proton Pass: session probed and self-repaired (re-login, or a fresh session if the old one is corrupt).
-  - promises: things the assistant said it would do later (promises table) and todo-style memory notes.
+  - promises: things the assistant said it would do later (promises table), with their linked project's live
+    state; reviewed at once when that project changes, escalated after escalate_after_nags; nags only count once
+    the brain actually saw them. Todo-style memory notes too.
+Every tick is audited ('proactive_tick' / 'proactive_tick_failed'); watchdog() alerts and restarts the loop when
+no tick completed for stale_alert_minutes. A digest counts as sent only with a Discord message id.
 Only when something needs judgement does the brain run (one turn on the main conversation), and its reply is
 the DM digest. Nothing changed and nothing needs the owner -> no message at all.
 """
@@ -38,6 +44,9 @@ NOTE_BACKOFF = 6 * 3600               # todo-style memory notes are re-checked a
 PROBE_HOSTS = [str(h) for h in (P("probe_hosts") or [])]  # ssh aliases; the worker host is probed via host.sh
 QUIET_HOSTS = {str(h) for h in (P("quiet_hosts") or [])}  # not always on: reported, never alerted
 DIGEST_REPEAT_S = int(3600 * float(P("digest_repeat_hours") or 6))
+STALE_ALERT_S = int(60 * float(P("stale_alert_minutes") or 20))
+JUDGE_WAIT_S = int(P("judgement_wait_seconds") if P("judgement_wait_seconds") is not None else 120)
+RETRY_S = int(P("retry_seconds") or 90)
 LOAD_FACTOR = float(P("load_alert_factor") or 2.0)
 WS = config.WORKSTATION
 STARTED = time.time()
@@ -234,6 +243,20 @@ def _host_line(h: str, st: dict, now: float) -> str:
 
 
 # ---------------------------------------------------------------- the audit
+NUDGE_IDLE_S = int(60 * float(P("nudge_idle_minutes") or 20))
+ORPHAN_GRACE_S = int(60 * float(P("orphan_grace_minutes") or 45))
+VERIFY_S = float(P("verify_seconds") if P("verify_seconds") is not None else 8)
+ESCALATE_NAGS = int(config.get("promises.escalate_after_nags") or 2)
+NUDGE_PROMPT = (f"({config.NAME}) Proactive check: your project is unfinished and you have been idle. Continue the "
+                "task now with the next concrete step (if you were waiting on CI or a background job, check its status "
+                "now). If you are blocked on something only the owner can do, call ask_human with one plain question "
+                "and your recommendation. If the task is complete, reply with one line starting DONE: and a summary.")
+DONE_RX = re.compile(r"^\W*(done|complete|completed|finished)\b", re.I)
+_OWNER_RX = re.escape(config.OWNER.lower()) if config.OWNER else "the owner"
+WAITING_RX = re.compile(r"\b(waiting (?:for|on) (?:you|the owner|" + _OWNER_RX + r"|your)|need(?:s)? (?:you|your|the owner)|"
+                        r"blocked on (?:you|the owner)|only you can|your (?:call|decision|approval|answer|code))\b", re.I)
+
+
 class Audit:
     def __init__(self):
         self.actions: list[str] = []   # done deterministically (resumed, logged)
@@ -241,11 +264,20 @@ class Audit:
         self.review: list[str] = []    # needs the brain's judgement
         self.info: list[str] = []      # status, for the report only
         self.reviewed_keys: list[str] = []
+        self.nag_ids: list[int] = []   # promises in self.review: nag counters bump only once the brain judged them
+        self.promise_sigs: dict = {}
+        self.started: list = []        # workers (re)started this audit, verified alive at the end
+        self.deferred = False
+        self.open_projects: list[str] = []
 
     def report(self) -> str:
         sec = [("Done automatically", self.actions), ("Alerts", self.alerts), ("Needs judgement", self.review),
                ("Status", self.info)]
         return "\n".join(f"{h}:\n" + "\n".join(f"- {x}" for x in xs) for h, xs in sec if xs) or "All clear."
+
+    def summary(self) -> str:
+        return (f"{len(self.actions)} actions, {len(self.alerts)} alerts, {len(self.review)} reviews"
+                + (": " + " | ".join(self.actions + self.alerts)[:900] if self.actions or self.alerts else ""))
 
 
 def _working(w, sessions: set | None) -> bool:
@@ -273,22 +305,24 @@ def _note_resume(wid: str):
     db.kv_set("resume_log", log_)
 
 
-async def _resume(w, why: str, a: Audit, manager) -> bool:
+async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None) -> bool:
     ok, _ = _may_resume(w.id)
     if not ok:
         told = db.kv_get("resume_gaveup", {}) or {}
         if told.get(w.id) is None:
             told[w.id] = time.time()
             db.kv_set("resume_gaveup", told)
-            a.alerts.append(f"{w.project}: worker {w.id} keeps stopping ({why}); auto-resumed {RESUME_MAX}x in "
+            a.alerts.append(f"{w.project}: worker {w.id} keeps stopping ({why}); auto-restarted {RESUME_MAX}x in "
                             f"{RESUME_WINDOW // 3600}h, leaving it for a look")
         return False
-    if manager.busy_in(w.cwd):
+    if [x for x in manager.busy_in(w.cwd) if x is not w]:
+        a.info.append(f"{threads.title(w.project)}: {w.id} not restarted, another worker is busy in {config.tilde(w.cwd)}")
         return False
     try:
-        await w.send(RESUME_PROMPT.format(why=why))
+        await w.send(prompt or RESUME_PROMPT.format(why=why))
     except Exception as e:
-        a.alerts.append(f"{w.project}: resuming {w.id} failed: {type(e).__name__}: {e}"[:300])
+        a.alerts.append(f"{w.project}: restarting {w.id} failed: {type(e).__name__}: {e}"[:300])
+        db.audit("aetheris", "auto_resume_failed", f"{w.id} ({w.project}): {type(e).__name__}: {e}"[:400])
         return False
     _note_resume(w.id)
     interrupted = db.kv_get("interrupted_workers", {}) or {}
@@ -296,11 +330,36 @@ async def _resume(w, why: str, a: Audit, manager) -> bool:
         db.kv_set("interrupted_workers", interrupted)
     db.audit("aetheris", "auto_resume", f"{w.id} ({w.project}): {why}")
     a.actions.append(f"resumed {w.id} ({threads.title(w.project)}): {why}")
+    a.started.append(w)
     return True
 
 
-async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host_fn=None, pass_health_fn=None) -> Audit:
-    """The deterministic audit. act=False: report only (no resumes, no state writes)."""
+async def _verify(a: Audit, manager):
+    """Never claim a restart worked without looking: each (re)started worker must still have a live process."""
+    if not a.started:
+        return
+    res = await asyncio.gather(*(manager.verify_started(w, VERIFY_S) for w in a.started), return_exceptions=True)
+    for w, r in zip(a.started, res):
+        ok, detail = r if isinstance(r, tuple) else (False, repr(r))
+        db.audit("aetheris", "auto_resume_verified" if ok else "auto_resume_dead", f"{w.id} ({w.project}): {detail}")
+        if not ok:
+            a.alerts.append(f"{threads.title(w.project)}: restarted {w.id} but it is not running ({detail})")
+
+
+def _project_of(text: str, keys) -> str | None:
+    low = (text or "").lower()
+    for k in sorted(keys, key=len, reverse=True):
+        if len(k) >= 3 and (k.lower() in low or threads.title(k).lower() in low):
+            return k
+    return None
+
+
+async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host_fn=None, pass_health_fn=None,
+                bookkeeping: bool | None = None) -> Audit:
+    """The deterministic audit. act=False: report only (no restarts, no state writes). bookkeeping=False (the
+    brain's own audit tool): restarts happen, but review/nag/snapshot state is left to the loop, so an ad-hoc
+    audit never makes the loop skip a review it still owes."""
+    bookkeeping = act if bookkeeping is None else (bookkeeping and act)
     a = Audit()
     now = time.time()
     pc = await (probe_worker_host_fn or probe_worker_host)()
@@ -315,16 +374,16 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     new = {}
     for h, pr in probes_.items():
         new[h], alert = classify(h, pr, prev.get(h, {}), now, quiet=h in QUIET_HOSTS)
-        if alert:
+        if alert and bookkeeping:
             a.alerts.append(alert)
     a.info.append("hosts: " + ", ".join(_host_line(h, st, now) for h, st in new.items()))
-    if act:
+    if bookkeeping:
         db.kv_set("proactive_hoststate", new)
     if pc.get("ok"):
         a.info.append(f"{WS} load {pc['load']:.1f} on {pc['cpus']} cpus; top: {pc['top']}")
         if pc["load"] > LOAD_FACTOR * pc["cpus"] and (now - (db.kv_get("proactive_load_alert", 0) or 0)) > 3600:
             a.alerts.append(f"{WS} is overloaded: load {pc['load']:.0f} on {pc['cpus']} cpus (top: {pc['top']})")
-            if act:
+            if bookkeeping:
                 db.kv_set("proactive_load_alert", now)
 
     # ---- mass stops: working last tick, not working now, and no turn finished in between
@@ -343,24 +402,24 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             causes.append(f"{WS} was unreachable")
         elif pc["load"] > LOAD_FACTOR * pc["cpus"]:
             causes.append(f"{WS} overloaded (load {pc['load']:.0f}/{pc['cpus']} cpus, top: {pc['top']})")
-        deliberate = (db.kv_get("last_deliberate_stop", 0) or 0) > snap.get("ts", 0)
-        if deliberate:
-            causes.append("a deliberate stop (/stop or workers stop)")
+        stopped = [wid for wid in dropped if (manager.get(wid) is None or manager.get(wid).status == "stopped")]
+        if stopped:
+            causes.append(f"deliberate stop of {', '.join(stopped)}")
         cause = "; ".join(causes) or "unknown (they exited together; see journalctl --user -u aetheris)"
         msg = f"mass stop: {len(dropped)} workers stopped at once ({', '.join(dropped)}). Root cause: {cause}"
         log.warning(msg)
         if act:
             db.audit("aetheris", "mass_stop", msg)
         a.alerts.append(msg)
-        if act and not deliberate:
+        if act:  # only the workers that were stopped on purpose stay stopped (one /stop never gags the rest)
             for wid in dropped:
                 w = manager.get(wid)
                 if w and w.status != "stopped" and not _alive(w, sessions):
                     await _resume(w, "mass stop: " + cause[:120], a, manager)
-    if act:
+    if bookkeeping:
         db.kv_set("proactive_snapshot", {"ts": now, "working": working_now})
 
-    # ---- projects
+    # ---- projects: verify the LIVE state of each open project's newest worker, never the DB status
     rows = db.q("SELECT * FROM workers ORDER BY created")
     by: dict[str, list] = {}
     for r in rows:
@@ -369,6 +428,8 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     rv = db.kv_get("proactive_reviewed", {}) or {}
     interrupted = db.kv_get("interrupted_workers", {}) or {}
     pending = {r["worker_id"] for r in db.q("SELECT worker_id FROM questions WHERE status='pending'")}
+    one_per_repo = config.get("behaviour.one_agent_per_repo", True)
+    live_by_project: dict[str, str] = {}
     for key, rs in by.items():
         latest = rs[-1]
         if latest["status"] in ("stopped", "gone"):
@@ -377,9 +438,36 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         sig = f"{latest['id']}:{latest['turns']}"
         if st.get("state") == "done" and st.get("sig") == sig:
             continue
-        ws = [manager.get(r["id"]) for r in rs if manager.get(r["id"])]
-        if any(_working(w, sessions) for w in ws):
-            a.info.append(f"{threads.title(key)}: running")
+        w = manager.get_or_load(latest["id"]) if hasattr(manager, "get_or_load") else manager.get(latest["id"])
+        if w is None:
+            continue
+        # older open workers of the same kind in the same repo are superseded: retire them (one agent per repo),
+        # unless still busy here or an orphan still inside its allowed window (it may be mid-deploy)
+        if act and one_per_repo and hasattr(manager, "retire"):
+            for r in rs[:-1]:
+                o = manager.get_or_load(r["id"])
+                if not o or r["status"] in ("stopped", "gone") or o.cwd != w.cwd or o.kind != w.kind or o.busy:
+                    continue
+                if o.live_state(sessions) == "orphaned" and now - interrupted.get(o.id, now) < ORPHAN_GRACE_S:
+                    continue
+                await manager.retire(o, f"superseded by {w.id}")
+                a.actions.append(f"retired {o.id} ({threads.title(key)}): superseded by {w.id} in the same repo")
+                interrupted.pop(o.id, None)
+        ws = [x for x in (manager.get(r["id"]) for r in rs) if x]
+        state = w.live_state(sessions)
+        live_by_project[key] = f"{w.id} {state}"
+        res = " ".join((latest["last_result"] or "").split())
+        if state == "running" or any(x.busy for x in ws):
+            a.info.append(f"{threads.title(key)}: running ({w.id}, verified: turn in flight)")
+            continue
+        if state == "orphaned":
+            age = now - interrupted.get(w.id, now)
+            if age < ORPHAN_GRACE_S or not act:
+                a.info.append(f"{threads.title(key)}: {w.id} orphaned by a restart, still running on {WS} "
+                              f"({int(age / 60)} min; resumed when it ends or after {ORPHAN_GRACE_S // 60} min)")
+                continue
+            await _resume(w, f"orphaned by a {config.NAME} restart for {int(age / 60)} min (output was lost)", a,
+                          manager)
             continue
         if any(r["id"] in pending for r in rs):
             a.info.append(f"{threads.title(key)}: waiting on the owner's answer to a worker question")
@@ -387,21 +475,33 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if st.get("state") == "waiting" and st.get("sig") == sig:
             a.info.append(f"{threads.title(key)}: waiting on the owner ({st.get('note') or 'marked'})")
             continue
-        w = manager.get(latest["id"])
-        if w is None:
-            continue
         if w.kind == "planner" and latest["status"] != "exited" and latest["id"] not in interrupted:
             a.info.append(f"{threads.title(key)}: planner idle, waiting on the owner in its thread")
             continue
         if sessions is None:
             a.info.append(f"{threads.title(key)}: not checked ({WS} {pc.get('state') or 'unreachable'}, can't resume)")
             continue
-        if (latest["id"] in interrupted or latest["status"] == "exited") and not _alive(w, sessions):
+        if latest["id"] in interrupted or latest["status"] == "exited":
             why = f"{config.NAME} restarted mid-turn" if latest["id"] in interrupted else "the worker process exited"
             if act:
                 await _resume(w, why, a, manager)
             else:
                 a.review.append(f"{threads.title(key)}: {w.id} interrupted ({why}); would be resumed")
+            continue
+        looks_done = bool(DONE_RX.search(res))
+        waits = bool(WAITING_RX.search(res[-600:]))
+        if not looks_done and not waits:
+            idle_s = now - (getattr(w, "last_activity", 0) or now)
+            if idle_s >= NUDGE_IDLE_S:
+                if act:
+                    await _resume(w, f"idle {int(idle_s / 60)} min with the task unfinished", a, manager,
+                                  prompt=NUDGE_PROMPT)
+                else:
+                    a.review.append(f"{threads.title(key)}: {w.id} idle {int(idle_s / 60)} min, unfinished; would "
+                                    "be restarted")
+                continue
+            a.info.append(f"{threads.title(key)}: {w.id} idle {int(idle_s / 60)} min (restarted if still idle at "
+                          f"{NUDGE_IDLE_S // 60} min)")
             continue
         r = rv.get(key, {})
         n = r.get("n", 0) if r.get("sig") == sig else 0
@@ -410,21 +510,30 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             a.info.append(f"{threads.title(key)}: idle (reviewed, next look in "
                           f"{int((r['ts'] + gap - now) / 60)} min)")
             continue
-        res = " ".join((latest["last_result"] or "").split())
         res = res if len(res) <= 900 else "…" + res[-900:]
         age = int((now - (latest["created"] or now)) / 3600)
+        what = ("says it is DONE: confirm (check the repo/live result), then mark it done and tell the owner, or "
+                "send it the next step") if looks_done else (
+                "says it is waiting on the owner but asked no question: ask the owner yourself in the DM (plainly, "
+                "your recommendation included) and mark it waiting, or unblock it yourself")
         a.review.append(f"project {threads.title(key)} (key {key}): newest worker {w.id} [{w.kind}] in "
-                        f"{config.tilde(w.cwd)}, idle, {latest['turns']} turns, started {age}h ago, thread_id "
-                        f"{latest['thread_id']}. Task: {(latest['task'] or '')[:200]}. Last result: {res or '(none)'}")
+                        f"{config.tilde(w.cwd)}, live state {state}, {latest['turns']} turns, started {age}h ago, "
+                        f"{what}. Task: {(latest['task'] or '')[:200]}. Last result: {res or '(none)'}")
         a.reviewed_keys.append(key)
-        if act:
+        if bookkeeping:
             rv[key] = {"sig": sig, "ts": now, "n": n + 1}
-    if act:
+    a.open_projects = list(live_by_project)
+    if bookkeeping:
         db.kv_set("proactive_reviewed", rv)
+    if act:  # forget interrupted entries of workers that are gone/retired (fresh read: _resume pops its own)
+        cur = db.kv_get("interrupted_workers", {}) or {}
+        keep = {k: v for k, v in cur.items() if manager.get(k) is not None and manager.get(k).status != "stopped"}
+        if keep != cur:
+            db.kv_set("interrupted_workers", keep)
 
     # ---- secrets vault: probe + self-repair every tick (alerts only on change / expiry warning)
     from . import pass_vault
-    if act and (pass_health_fn or pass_vault.enabled()):
+    if bookkeeping and (pass_health_fn or pass_vault.enabled()):
         try:
             if pass_health_fn is None:
                 pass_health_fn = pass_vault.health
@@ -433,25 +542,52 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         except Exception as e:
             log.warning("pass health check failed: %r", e)
 
-    # ---- promises + todo-style notes
+    # ---- promises: reviewed when due/stale (backoff), or at once when their project changed; escalated when
+    # nagged repeatedly. Each line carries the linked project's LIVE state, so the brain checks instead of guessing.
+    psig = db.kv_get("promise_sigs", {}) or {}
     for p in open_promises():
+        proj = threads.canonical(p["project"]) if p["project"] else _project_of(p["text"], by.keys())
+        ctx, cur = "", ""
+        if proj and proj in by:
+            lr = by[proj][-1]
+            cur = f"{lr['id']}:{lr['turns']}:{lr['status']}"
+            pst = (ps.get(proj) or {}).get("state")
+            ctx = (f" — linked project {proj}: worker {live_by_project.get(proj) or lr['id'] + ' ' + lr['status']}"
+                   + (f", marked {pst}" if pst else "") + ", last result: "
+                   + " ".join((lr["last_result"] or "(none)").split())[-300:])
+        changed = bool(cur) and psig.get(str(p["id"])) not in (None, cur)
         due = p["due_ts"] and now >= p["due_ts"]
         stale = not p["due_ts"] and now - (p["created"] or now) > PROMISE_STALE_S
-        if (due or stale) and now - (p["last_review"] or 0) > PROMISE_BACKOFF:
-            a.review.append("open promise " + promise_line(p))
-            if act:
-                db.ex("UPDATE promises SET last_review=?, nags=nags+1 WHERE id=?", now, p["id"])
+        if changed or ((due or stale) and now - (p["last_review"] or 0) > PROMISE_BACKOFF):
+            esc = (f"ESCALATED (nagged {p['nags']}x, still open): settle it THIS turn: resolve it with concrete "
+                   "evidence you checked, do it now, or ask the owner in the DM if only they can unblock it — "
+                   if (p["nags"] or 0) >= ESCALATE_NAGS else "")
+            a.review.append(esc + "open promise " + promise_line(p) + ctx
+                            + (" [its project changed since the last check]" if changed else ""))
+            a.nag_ids.append(p["id"])
         else:
             a.info.append("open promise " + promise_line(p))
+        if cur:
+            a.promise_sigs[str(p["id"])] = cur
+    if bookkeeping:
+        db.kv_set("promise_sigs", {**psig, **a.promise_sigs})
     seen = db.kv_get("proactive_notes", {}) or {}
     for m in av.active_memories():
         if m["kind"] in ("note", "fact") and TODO_RX.search(m["text"] or ""):
             if now - seen.get(str(m["id"]), 0) > NOTE_BACKOFF:
                 a.review.append(f"memory todo #{m['id']}: {m['text'][:300]}")
                 seen[str(m["id"])] = now
-    if act:
+    if bookkeeping:
         db.kv_set("proactive_notes", seen)
+    await _verify(a, manager)
     return a
+
+
+def note_nags(ids: list[int]):
+    """Count a nag only once the brain actually saw the promise (not when its review was deferred)."""
+    now = time.time()
+    for pid in ids:
+        db.ex("UPDATE promises SET last_review=?, nags=nags+1 WHERE id=?", now, pid)
 
 
 # ---------------------------------------------------------------- the brain step + digest
@@ -465,10 +601,23 @@ async def tick(bot, use_llm: bool = True) -> Audit:
     from .brain import brain
     from .workers import manager
     a = await audit(manager)
-    digest = ""
+    digest, judged, note = "", False, ""
+    if hasattr(bot, "ensure_owner_in_thread"):  # Discord hides threads the owner is not a member of
+        for key in a.open_projects:
+            tid = threads.thread_for(key)
+            try:
+                if tid and await bot.ensure_owner_in_thread(await bot.get_thread(tid)):
+                    a.actions.append(f"added the owner to the {threads.title(key)} thread (it was hidden from them)")
+            except Exception:
+                log.debug("thread membership check failed", exc_info=True)
     if a.review and use_llm:
+        waited = 0.0
+        while "main" in brain.inflight and waited < JUDGE_WAIT_S:
+            await asyncio.sleep(5)
+            waited += 5
         if "main" in brain.inflight:
-            log.info("proactive: the main conversation is mid-turn; judgement deferred to the next tick")
+            log.info("proactive: the main conversation is busy; judgement retried in %ss", RETRY_S)
+            a.deferred, note = True, f"judgement deferred (main busy), retry in {RETRY_S}s"
             rv = db.kv_get("proactive_reviewed", {}) or {}
             for k in a.reviewed_keys:
                 rv.pop(k, None)
@@ -478,11 +627,18 @@ async def tick(bot, use_llm: bool = True) -> Audit:
                       + _recent_deliveries())
             try:
                 out = (await brain.handle("main", prompt, "background: proactive loop (the owner is not watching)")).strip()
-            except Exception:
+                judged = not brain.failed.get("main")
+            except Exception as e:
                 log.exception("proactive brain step failed")
-                out = ""
+                out, note = "", f"brain step failed: {type(e).__name__}: {e}"[:300]
+            if not judged and not note:
+                note = "brain step failed (main conversation error)"
             if out and not out.upper().startswith("NOTHING"):
                 digest = out
+    if judged:
+        note_nags(a.nag_ids)
+    elif a.review and use_llm and not a.deferred:
+        a.deferred = True  # failed: retry soon rather than in a whole tick
     # routine auto-resumes/restarts alone never DM the owner: they go to #audit silently. Alerts the main
     # context did not phrase are handed to it as input (never sent as a standalone digest).
     if not digest and a.alerts:
@@ -491,6 +647,7 @@ async def tick(bot, use_llm: bool = True) -> Audit:
         if last.get("text") != alert or time.time() - last.get("ts", 0) > DIGEST_REPEAT_S:
             db.kv_set("proactive_last_alert", {"text": alert, "ts": time.time()})
             await bot.report_to_main("the proactive audit raised: " + alert, "normal")
+            note += "; alerts handed to the main conversation"
     if not digest and a.actions:
         try:
             await bot.audit_post("Proactive loop:\n" + "\n".join(a.actions))
@@ -499,15 +656,23 @@ async def tick(bot, use_llm: bool = True) -> Audit:
     if digest:
         last = db.kv_get("proactive_last_digest", {}) or {}
         if last.get("text") != digest or time.time() - last.get("ts", 0) > DIGEST_REPEAT_S:
-            db.kv_set("proactive_last_digest", {"text": digest, "ts": time.time()})
-            await bot.deliver(digest, "normal")
+            sent = await bot.deliver(digest, "normal") or []
+            ids = [str(getattr(m, "id", "")) for m in sent if getattr(m, "id", None)]
+            if ids:  # only a confirmed Discord message counts as sent (a failed send is retried next tick)
+                db.kv_set("proactive_last_digest", {"text": digest, "ts": time.time()})
+            note += f"; digest {'delivered, discord ids ' + ','.join(ids) if ids else 'NOT delivered (no message id)'}"
             try:
                 await bot.audit_post("Proactive loop:\n" + "\n".join(a.alerts + a.actions)
                                      if (a.alerts or a.actions) else "Proactive loop: digest sent")
             except Exception:
                 log.debug("audit post failed", exc_info=True)
-    log.info("proactive tick: %d actions, %d alerts, %d reviews%s", len(a.actions), len(a.alerts), len(a.review),
-             ", digest sent" if digest else "")
+        else:
+            note += "; digest unchanged, not repeated"
+    if judged:
+        note = ("judged by the main conversation" + note) if note else "judged by the main conversation"
+    summary = a.summary() + (f" — {note.lstrip('; ')}" if note else "")
+    db.audit("aetheris", "proactive_tick", summary[:1500])
+    log.info("proactive tick: %s", summary[:500])
     return a
 
 
@@ -519,14 +684,66 @@ async def run_once(bot, use_llm: bool = True) -> Audit | None:
         return None
     async with _lock:
         db.kv_set("proactive_last_tick", time.time())
-        return await tick(bot, use_llm)
+        a = await tick(bot, use_llm)
+        db.kv_set("proactive_last_tick_done", time.time())
+        return a
 
 
-async def loop(bot):
-    await asyncio.sleep(STARTUP_DELAY_S)
+async def loop(bot, first_delay: float | None = None):
+    await asyncio.sleep(STARTUP_DELAY_S if first_delay is None else first_delay)
     while True:
+        delay = TICK_S
         try:
-            await run_once(bot)
-        except Exception:
+            a = await run_once(bot)
+            if a is not None and a.deferred:
+                delay = RETRY_S
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
             log.exception("proactive tick failed")
-        await asyncio.sleep(TICK_S)
+            db.audit("aetheris", "proactive_tick_failed", f"{type(e).__name__}: {e}"[:500])
+            delay = RETRY_S
+        await asyncio.sleep(delay)
+
+
+def stale_for(now: float | None = None) -> float:
+    """Seconds since the loop last completed a tick (since startup when it never has)."""
+    now = now or time.time()
+    last = max(db.kv_get("proactive_last_tick_done", 0) or 0, STARTED + STARTUP_DELAY_S)
+    return max(0.0, now - last)
+
+
+async def watchdog(bot) -> str | None:
+    """Self-health: the loop must complete a tick every STALE_ALERT_S. If not: audit it, hand an alert to the main
+    conversation (once per episode) and restart the loop task. Returns the alert text or None."""
+    if not config.get("proactive.enabled"):
+        return None
+    age = stale_for()
+    if age < STALE_ALERT_S:
+        if db.kv_get("proactive_stale_alerted"):
+            db.kv_set("proactive_stale_alerted", 0)
+            db.audit("aetheris", "proactive_recovered", f"loop ticking again after {int(age)}s")
+        return None
+    task = getattr(bot, "_proactive", None)
+    state = "not running" if task is None or task.done() else ("stuck in a tick" if _lock.locked() else "sleeping")
+    msg = f"the proactive loop has not completed a tick for {int(age / 60)} min (task {state}); restarted it"
+    if task is not None and not task.done():
+        task.cancel()
+    bot._proactive = asyncio.create_task(_restart_loop(bot))
+    db.audit("aetheris", "proactive_stale", msg)
+    log.error(msg)
+    if not db.kv_get("proactive_stale_alerted"):
+        db.kv_set("proactive_stale_alerted", time.time())
+        try:
+            await bot.report_to_main("self-health: " + msg, "normal")
+        except Exception:
+            log.exception("watchdog alert failed")
+    db.kv_set("proactive_last_tick_done", time.time())  # give the restarted loop a full window
+    return msg
+
+
+def _restart_loop(bot):
+    global _lock
+    if _lock.locked():
+        _lock = asyncio.Lock()  # the stuck tick was cancelled with the old task
+    return loop(bot, 5)

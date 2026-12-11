@@ -651,7 +651,18 @@ class Brain:
         if name == "list_projects":
             return await list_projects()
         if name == "list_workers":
-            out = "\n".join(w.line() for w in manager.workers.values()) or "(no workers)"
+            # live state from the worker host (orphaned sessions, suspended processes), never the DB status alone
+            try:
+                pc = await proactive.probe_worker_host()
+            except Exception:
+                pc = {}
+            sessions = pc.get("sessions") if pc.get("ok") else None
+            ws = [w for w in manager.workers.values() if w.status not in ("stopped", "gone")]
+            out = "\n".join(w.line(sessions) for w in ws) or "(no open workers)"
+            out += ("\n(live state checked on the worker host just now: running = turn in flight, idle = process up "
+                    "between turns, suspended = no process, resumes on the next message, orphaned = still running "
+                    "but cut off by a restart, its output is lost; the proactive loop resumes it)" if sessions is not None
+                    else "\n(WARNING: the worker host could not be checked, live state unverified)")
             qs = db.q("SELECT id, worker_id, question FROM questions WHERE status='pending' ORDER BY created")
             if qs:
                 out += "\n\nopen questions (answer with action=answer):\n" + "\n".join(
@@ -673,7 +684,8 @@ class Brain:
             if not w:
                 return "ERROR: no such worker"
             await w.send(inp["text"])
-            return f"sent to {w.id}"
+            ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
+            return f"sent to {w.id}; verified: {detail}" if ok else f"ERROR: sent to {w.id} but it is NOT running: {detail}"
         if name == "start_planner":
             return await self.bot.open_worker("planner", inp["project"], inp["cwd"], inp["brief"], None)
         if name == "start_builder":
@@ -743,10 +755,13 @@ class Brain:
         if name == "promise_resolve":
             if inp.get("id") is None:
                 return "ERROR: id required"
+            if inp["status"] == "done" and len((inp.get("note") or "").strip()) < 12:
+                return ("ERROR: resolving as done needs evidence in text: what you checked and saw (worker result, "
+                        "commit, Discord message id...). If you have not verified it, do not resolve it")
             return "resolved" if proactive.promise_resolve(int(inp["id"]), inp.get("note") or "", inp["status"]) \
                 else "ERROR: no such open promise"
         if name == "proactive_audit":
-            a = await proactive.audit(manager)
+            a = await proactive.audit(manager, bookkeeping=False)  # restarts yes; the loop's review state untouched
             return a.report()
         if name == "mark_project":
             pkey = proactive.mark_project(inp["project"], inp["state"])
@@ -771,8 +786,14 @@ class Brain:
                 await self.bot.report_to_main(f"the {key} conversation wants {OWNER} told: {inp['text']}",
                                               inp["urgency"])
                 return "handed to the main conversation (it tells the owner in its own words)"
-            await self.bot.deliver(inp["text"], inp["urgency"])
-            return "delivered (routed by availability)"
+            sent = await self.bot.deliver(inp["text"], inp["urgency"])
+            ids = [str(m.id) for m in sent or [] if getattr(m, "id", None)]
+            if ids:
+                return f"delivered: Discord message id(s) {', '.join(ids)}"
+            route = av.route(inp["urgency"])
+            return ("held in the outbox (owner unavailable), NOT sent yet" if route == "queue" else
+                    "posted to the project thread" if route == "post" else
+                    "ERROR: NOT delivered (no Discord message id); do not tell anyone it was sent")
         return f"ERROR: unknown tool {name}"
 
     # ---------- worker questions ----------

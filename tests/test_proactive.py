@@ -78,13 +78,137 @@ def test_interrupted_worker_resumed_unless_session_still_alive():
 
 
 def test_idle_project_reviewed_once_then_backoff():
+    """A project whose worker says DONE is judged by the brain once, then backs off."""
     reset()
     m = Manager()
-    add(m, "widget", result="Built the nav screen.")
+    add(m, "widget", result="DONE: Built the nav screen.")
     a = run(proactive.audit(m, **probes()))
     assert len(a.review) == 1 and "Built the nav screen" in a.review[0] and "widget" in a.review[0]
+    assert "DONE" in a.review[0] and "confirm" in a.review[0].lower()
     a2 = run(proactive.audit(m, **probes()))
     assert a2.review == [] and any("reviewed" in x for x in a2.info)
+
+
+def test_idle_unfinished_project_is_restarted_and_verified():
+    reset()
+    m = Manager()
+    w = add(m, "widget", result="Built the nav screen; next the settings page.")
+    a = run(proactive.audit(m, **probes()))
+    assert w.sent == [] and any("idle" in x and "restarted if still idle" in x for x in a.info)
+    w.last_activity = time.time() - proactive.NUDGE_IDLE_S - 5
+    a = run(proactive.audit(m, **probes()))
+    assert len(w.sent) == 1 and "unfinished" in w.sent[0] and "ask_human" in w.sent[0]
+    assert any(x.startswith("resumed " + w.id) for x in a.actions)
+    # FW.send leaves no real process: verification must catch it (busy -> alive; not busy -> dead)
+    assert db.one("SELECT 1 FROM audit WHERE action='auto_resume_verified'")
+    w2 = add(m, "gizmo", result="Halfway through.")
+    w2.last_activity = time.time() - proactive.NUDGE_IDLE_S - 5
+
+    async def dead_send(text):
+        w2.sent.append(text)
+    w2.send = dead_send
+    a = run(proactive.audit(m, **probes()))
+    assert any("gizmo" in x.lower() and "not running" in x for x in a.alerts), a.alerts
+    assert db.one("SELECT 1 FROM audit WHERE action='auto_resume_dead'")
+
+
+def test_worker_waiting_on_owner_goes_to_main_not_nudged():
+    reset()
+    m = Manager()
+    w = add(m, "shop", result="Play Console upload is ready. Waiting for you to approve the listing text.")
+    w.last_activity = time.time() - 99999
+    a = run(proactive.audit(m, **probes()))
+    assert w.sent == [] and len(a.review) == 1 and "ask the owner yourself" in a.review[0]
+
+
+def test_orphan_waits_window_then_resumed_and_superseded_retired():
+    reset()
+    m = Manager()
+    old = add(m, "app")
+    new = add(m, "app")
+    retired = []
+
+    async def retire(w, why):
+        retired.append(w.id)
+        w.set_status("stopped")
+    m.retire = retire
+    db.kv_set("interrupted_workers", {new.id: time.time()})
+    a = run(proactive.audit(m, **probes(sessions=[new.session_id])))
+    assert retired == [old.id] and new.sent == []
+    assert any("orphaned by a restart" in x for x in a.info)
+    db.kv_set("interrupted_workers", {new.id: time.time() - proactive.ORPHAN_GRACE_S - 5})
+    a = run(proactive.audit(m, **probes(sessions=[new.session_id])))
+    assert len(new.sent) == 1 and any("orphaned" in x for x in a.actions)
+
+
+def test_archived_thread_worker_reloaded_not_skipped():
+    reset()
+    m = Manager()
+    w = add(m, "lost", result="half done")
+    m.workers.pop(w.id)  # what archive_project_thread does
+    db.ex("UPDATE workers SET created=? WHERE id=?", time.time() - 99999, w.id)
+    a = run(proactive.audit(m, **probes()))
+    assert m.get(w.id) is not None and any("lost" in x.lower() for x in a.actions + a.info)
+
+
+def test_one_deliberate_stop_does_not_gag_mass_stop_resume():
+    reset()
+    m = Manager()
+    ws = [add(m, f"q{i}", status="running", busy=True) for i in range(3)]
+    run(proactive.audit(m, **probes()))
+    for w in ws:
+        w.busy = False
+        w.set_status("idle")
+    ws[0].set_status("stopped")
+    db.kv_set("last_deliberate_stop", time.time())
+    a = run(proactive.audit(m, **probes()))
+    assert ws[0].sent == [] and len(ws[1].sent) == 1 and len(ws[2].sent) == 1
+
+
+def test_promise_linked_to_project_reviewed_on_change_and_escalated():
+    reset()
+    m = Manager()
+    w = add(m, "inisonline", result="Signing in to App Store Connect.")
+    w.last_activity = time.time()
+    pid = proactive.promise_add("message the owner when the inisonline builder is at the 2FA prompt")
+    a = run(proactive.audit(m, **probes()))
+    assert not any(f"P{pid}" in x for x in a.review)  # fresh
+    db.ex("UPDATE workers SET turns=2, last_result='At the Apple 2FA code prompt now.' WHERE id=?", w.id)
+    a = run(proactive.audit(m, **probes()))
+    line = next(x for x in a.review if f"P{pid}" in x)
+    assert "2FA code prompt" in line and "changed" in line
+    db.ex("UPDATE promises SET nags=3, created=? WHERE id=?", time.time() - 7200, pid)
+    db.kv_set("promise_sigs", {})
+    a = run(proactive.audit(m, **probes()))
+    assert any(x.startswith("ESCALATED") and f"P{pid}" in x for x in a.review)
+
+
+def test_tick_logs_outcome_and_watchdog_alerts():
+    reset()
+
+    class Bot:
+        def __init__(self):
+            self.events, self._proactive = [], None
+
+        async def report_to_main(self, e, u="normal"):
+            self.events.append(e)
+
+        async def audit_post(self, t):
+            pass
+
+    b = Bot()
+    db.kv_set("proactive_last_tick_done", time.time() - proactive.STALE_ALERT_S - 60)
+    proactive.STARTED = time.time() - 99999
+    msg = run(_wd(b))
+    assert msg and "has not completed a tick" in msg and b.events and "self-health" in b.events[0]
+    assert db.one("SELECT 1 FROM audit WHERE action='proactive_stale'")
+    assert run(_wd(b)) is None  # restarted loop gets a fresh window; no second alert
+    b._proactive.cancel()
+
+
+async def _wd(b):
+    r = await proactive.watchdog(b)
+    return r
 
 
 def test_skips_running_waiting_done_stopped_planner():
@@ -250,6 +374,9 @@ def test_promises_capture_review_resolve():
     db.ex("UPDATE promises SET created=?", time.time() - 3600)
     a = run(proactive.audit(Manager(), **probes()))
     assert any(x.startswith("open promise P") for x in a.review)
+    a = run(proactive.audit(Manager(), **probes()))
+    assert any(x.startswith("open promise P") for x in a.review)  # not judged yet (deferred): still owed
+    proactive.note_nags(a.nag_ids)  # the brain saw it
     a = run(proactive.audit(Manager(), **probes()))
     assert a.review == []  # backoff
     assert proactive.promise_resolve(ids[0], "sent") and not proactive.open_promises()
