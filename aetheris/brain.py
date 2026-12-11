@@ -35,9 +35,9 @@ TOOLS = [
         f"something you told {OWNER} you'd do later: text, expires=due ISO or null; the proactive loop nags you until "
         "it is resolved) | promises (list open ones) | resolve (id=promise number, text=what was delivered; "
         "kind='dropped' if obsolete) | voice (speech settings: text null = status; text 'key=value' sets one, "
-        "'key=' resets it to config: tts_provider kokoro|elevenlabs, stt_provider faster-whisper|deepgram|openai, "
+        "'key=' resets it to config: tts_provider kokoro|elevenlabs, stt_provider faster-whisper|deepgram|openai|elevenlabs, "
         "stt_cleanup true|false (Wispr Flow-style dictation polish), tts_voice, stt_model, elevenlabs.voice_id, "
-        "elevenlabs.model, deepgram.model, openai.model, language, fallback_local) | speak (text: say it to "
+        "elevenlabs.model, elevenlabs.stt_model, deepgram.model, openai.model, language, fallback_local) | speak (text: say it to "
         f"{OWNER} aloud: live if in the voice channel, else a voice note in the DM). Unused fields null."),
      "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["remember", "list", "forget", "directive",

@@ -109,8 +109,10 @@ DEFAULTS: dict = {
         "enabled": True,
         "tts_provider": "kokoro",      # kokoro (free, local) | elevenlabs (ELEVENLABS_API_KEY)
         "tts_voice": "bm_george",      # Kokoro voice
-        "elevenlabs": {"voice_id": "JBFqnCBsd6RMkjVDRZzb", "model": "eleven_flash_v2_5", "voice_settings": {}},
+        "elevenlabs": {"voice_id": "JBFqnCBsd6RMkjVDRZzb", "model": "eleven_flash_v2_5", "voice_settings": {},
+                       "stt_model": "scribe_v1"},
         "stt_provider": "faster-whisper",  # faster-whisper (free, local) | deepgram (DEEPGRAM_API_KEY) | openai (OPENAI_API_KEY)
+                                           # | elevenlabs (Scribe, ELEVENLABS_API_KEY)
         "stt_model": "small.en",       # faster-whisper model
         "deepgram": {"model": "nova-3"},
         "openai": {"model": "gpt-4o-mini-transcribe"},

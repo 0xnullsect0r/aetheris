@@ -127,7 +127,9 @@ voice:                             # voice notes in the DM + live talk in the vo
     voice_id: JBFqnCBsd6RMkjVDRZzb # any ElevenLabs voice id (default: "George")
     model: eleven_flash_v2_5       # low latency; eleven_multilingual_v2 for higher quality
     voice_settings: {}             # optional: stability, similarity_boost, style, speed
+    stt_model: scribe_v1           # ElevenLabs Scribe, used when stt_provider: elevenlabs
   # Speech-to-text: faster-whisper (free, local) | deepgram (DEEPGRAM_API_KEY) | openai (OPENAI_API_KEY)
+  #   | elevenlabs (Scribe; ELEVENLABS_API_KEY)
   stt_provider: faster-whisper
   stt_model: small.en              # faster-whisper model
   deepgram: {model: nova-3}

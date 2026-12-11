@@ -1,7 +1,8 @@
 """Speech in and out, with selectable providers.
 
 TTS: kokoro (default; free, local Kokoro-82M ONNX) | elevenlabs (API, ELEVENLABS_API_KEY).
-STT: faster-whisper (default; free, local) | deepgram (API, DEEPGRAM_API_KEY) | openai (API, OPENAI_API_KEY).
+STT: faster-whisper (default; free, local) | deepgram (API, DEEPGRAM_API_KEY) | openai (API, OPENAI_API_KEY) |
+     elevenlabs (API, Scribe, ELEVENLABS_API_KEY).
 Optional dictation cleanup (voice.stt_cleanup): a small-model pass that tidies a transcript the way dictation apps
 such as Wispr Flow do (filler words, self-corrections, punctuation) without changing its meaning.
 Settings come from config.yaml `voice.*`; the brain can override them at runtime (kv `voice_settings`, see
@@ -27,11 +28,12 @@ KOKORO_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/mode
 KOKORO_FILES = ("kokoro-v1.0.onnx", "voices-v1.0.bin")
 
 TTS_PROVIDERS = ("kokoro", "elevenlabs")
-STT_PROVIDERS = ("faster-whisper", "deepgram", "openai")
+STT_PROVIDERS = ("faster-whisper", "deepgram", "openai", "elevenlabs")
 KEY_ENV = {"elevenlabs": "ELEVENLABS_API_KEY", "deepgram": "DEEPGRAM_API_KEY", "openai": "OPENAI_API_KEY"}
 # runtime-settable keys -> allowed values (None = free text)
 SETTABLE = {"tts_provider": TTS_PROVIDERS, "stt_provider": STT_PROVIDERS, "stt_cleanup": ("true", "false"),
             "tts_voice": None, "stt_model": None, "elevenlabs.voice_id": None, "elevenlabs.model": None,
+            "elevenlabs.stt_model": None,
             "deepgram.model": None, "openai.model": None, "language": None, "fallback_local": ("true", "false")}
 OVERRIDES_KV = "voice_settings"
 
@@ -90,7 +92,7 @@ def status() -> str:
         return p + ("" if p not in KEY_ENV else (" (key set)" if _key(p) else f" (NO {KEY_ENV[p]})"))
     tts_detail = (setting("elevenlabs.voice_id") if tts_provider() == "elevenlabs" else setting("tts_voice"))
     stt_detail = {"faster-whisper": setting("stt_model"), "deepgram": setting("deepgram.model"),
-                  "openai": setting("openai.model")}[stt_provider()]
+                  "openai": setting("openai.model"), "elevenlabs": setting("elevenlabs.stt_model")}[stt_provider()]
     return (f"voice {'on' if config.VOICE_ENABLED else 'off'}; TTS {prov(tts_provider())} [{tts_detail}]; "
             f"STT {prov(stt_provider())} [{stt_detail}]; dictation cleanup "
             f"{'on' if setting('stt_cleanup') else 'off'}; local fallback {'on' if setting('fallback_local', True) else 'off'}"
@@ -98,9 +100,14 @@ def status() -> str:
 
 
 def _http(url: str, data: bytes, headers: dict, timeout: float = 60) -> bytes:
+    import urllib.error
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:  # keep the provider's reason (quota, bad key, blocked account) in the log
+        detail = e.read()[:300].decode("utf-8", "replace")
+        raise RuntimeError(f"HTTP {e.code} from {url.split('?')[0]}: {detail}") from e
 
 
 def ensure_models() -> None:
@@ -229,22 +236,42 @@ def _deepgram_stt(wav: bytes) -> str:
     return (alts[0].get("transcript") or "").strip()
 
 
-def _openai_stt(wav: bytes) -> str:
-    import json
+def _multipart(fields: dict, wav: bytes) -> tuple[bytes, str]:
+    """multipart/form-data body with text fields + the WAV as `file`; returns (body, content-type)."""
     import uuid
-    key = _key("openai")
-    if not key:
-        raise RuntimeError("OPENAI_API_KEY is not set")
     b = uuid.uuid4().hex
-    parts = []
-    for name, val in (("model", setting("openai.model")), ("language", setting("language", "en"))):
-        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'.encode())
+    parts = [f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+             for k, v in fields.items() if v not in (None, "")]
     parts.append(f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
                  'Content-Type: audio/wav\r\n\r\n'.encode() + wav + b"\r\n")
     parts.append(f"--{b}--\r\n".encode())
-    out = json.loads(_http("https://api.openai.com/v1/audio/transcriptions", b"".join(parts),
-                           {"Authorization": "Bearer " + key, "Content-Type": f"multipart/form-data; boundary={b}"}))
+    return b"".join(parts), f"multipart/form-data; boundary={b}"
+
+
+def _openai_stt(wav: bytes) -> str:
+    import json
+    key = _key("openai")
+    if not key:
+        raise RuntimeError("OPENAI_API_KEY is not set")
+    body, ctype = _multipart({"model": setting("openai.model"), "language": setting("language", "en")}, wav)
+    out = json.loads(_http("https://api.openai.com/v1/audio/transcriptions", body,
+                           {"Authorization": "Bearer " + key, "Content-Type": ctype}))
     return (out.get("text") or "").strip()
+
+
+def _elevenlabs_stt(wav: bytes) -> str:
+    import json
+    key = _key("elevenlabs")
+    if not key:
+        raise RuntimeError("ELEVENLABS_API_KEY is not set")
+    body, ctype = _multipart({"model_id": setting("elevenlabs.stt_model", "scribe_v1"),
+                              "language_code": setting("language", "en"), "tag_audio_events": "false"}, wav)
+    out = json.loads(_http("https://api.elevenlabs.io/v1/speech-to-text", body,
+                           {"xi-api-key": key, "Content-Type": ctype}))
+    return (out.get("text") or "").strip()
+
+
+STT_API = {"deepgram": _deepgram_stt, "openai": _openai_stt, "elevenlabs": _elevenlabs_stt}
 
 
 def transcribe(samples) -> str:
@@ -252,7 +279,7 @@ def transcribe(samples) -> str:
     p = stt_provider()
     if p != "faster-whisper":
         try:
-            return (_deepgram_stt if p == "deepgram" else _openai_stt)(_wav16k(samples))
+            return STT_API[p](_wav16k(samples))
         except Exception:
             if not setting("fallback_local", True):
                 raise

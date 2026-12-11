@@ -1,4 +1,4 @@
-"""Offline tests for the selectable voice providers (ElevenLabs TTS, Deepgram/OpenAI/local STT), runtime
+"""Offline tests for the selectable voice providers (ElevenLabs TTS, Deepgram/OpenAI/ElevenLabs/local STT), runtime
 overrides, Wispr Flow-style cleanup, the memory tool's voice/speak actions and the API token header."""
 import asyncio
 import json
@@ -98,6 +98,55 @@ def test_deepgram_and_openai_stt(monkeypatch):
     url, h, body = calls[-1]
     assert url.endswith("/audio/transcriptions") and h["Authorization"] == "Bearer oa"
     assert b'name="model"' in body and b"gpt-4o-mini-transcribe" in body and b"RIFF" in body
+    reset()
+
+
+def test_elevenlabs_stt(monkeypatch):
+    reset()
+    assert voice.stt_provider() == "faster-whisper"   # default unchanged
+    assert voice.setting("elevenlabs.stt_model") == "scribe_v1"
+    os.environ["ELEVENLABS_API_KEY"] = "el"
+    calls = []
+
+    def fake_http(url, data, headers, timeout=60):
+        calls.append((url, headers, data))
+        return json.dumps({"language_code": "en", "text": " roll it back "}).encode()
+    monkeypatch.setattr(voice, "_http", fake_http)
+    voice.set_setting("stt_provider", "ElevenLabs")
+    assert "STT elevenlabs (key set) [scribe_v1]" in voice.status()
+    assert voice.transcribe(np.zeros(1600, dtype=np.float32)) == "roll it back"
+    url, h, body = calls[-1]
+    assert url == "https://api.elevenlabs.io/v1/speech-to-text" and h["xi-api-key"] == "el"
+    assert h["Content-Type"].startswith("multipart/form-data; boundary=")
+    assert b'name="model_id"\r\n\r\nscribe_v1' in body and b'name="file"' in body and b"RIFF" in body
+    assert b'name="language_code"\r\n\r\nen' in body
+    assert brain_mod._g_memory({"action": "voice", "text": "stt_provider=elevenlabs"}) == \
+        ("voice_set", {"key": "stt_provider", "value": "elevenlabs"})
+    reset()
+
+
+def test_http_error_keeps_provider_detail(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    def boom(req, timeout=60):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {},
+                                     io.BytesIO(b'{"detail":{"status":"quota_exceeded"}}'))
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    try:
+        voice._http("https://api.example.test/v1/x?k=secret", b"", {})
+        raise AssertionError("should raise")
+    except RuntimeError as e:
+        assert "HTTP 401" in str(e) and "quota_exceeded" in str(e) and "secret" not in str(e)
+
+
+def test_elevenlabs_stt_falls_back_without_key(monkeypatch):
+    reset()
+    voice.set_setting("stt_provider", "elevenlabs")
+    assert "NO ELEVENLABS_API_KEY" in voice.status()
+    monkeypatch.setattr(voice, "_local_stt", lambda s: "local words")
+    assert voice.transcribe(np.zeros(10, dtype=np.float32)) == "local words"
     reset()
 
 
