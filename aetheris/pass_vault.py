@@ -26,7 +26,8 @@ def enabled() -> bool:
     return (config.get("secrets_vault.provider") or "none") == "proton-pass"
 BACKUP_KEEP = 3                          # session backups kept by the self-repair (pass-session.bak.<epoch>)
 EXPIRY_WARN_DAYS = 30
-RC_BROKEN, RC_REJECTED = 97, 98          # exit codes of the heal preamble
+RC_UNCONFIGURED, RC_BROKEN, RC_REJECTED = 96, 97, 98   # exit codes of the heal preamble
+TRANSPORT_RC = (124, 255)                # host.sh timeout / ssh failure: retried, never "not connected"
 
 # pass-cli output that means the PAT itself is bad (only the owner can fix that). Anything else that breaks
 # login (sqlcipher "hmac check failed", key-provider mismatch, corrupt session db) is repaired locally.
@@ -49,7 +50,8 @@ def heal_script() -> str:
     PROTON_PASS_KEY_PROVIDER=fs is always exported: a session created under another key provider can't be
     decrypted (sqlcipher hmac failure), a real failure mode seen in production."""
     rx = REJECT_RX.replace("'", "'\\''")
-    return f"""set -a; . {PASS_ENV}; set +a
+    return f"""if ! grep -q '^PROTON_PASS_AGENT_TOKEN=.' {PASS_ENV} 2>/dev/null; then echo "AETHERIS_PASS_STATUS=unconfigured"; exit {RC_UNCONFIGURED}; fi
+set -a; . {PASS_ENV}; set +a
 export PROTON_PASS_PERSONAL_ACCESS_TOKEN=$PROTON_PASS_AGENT_TOKEN PROTON_PASS_KEY_PROVIDER=fs PROTON_PASS_DISABLE_TELEMETRY=1
 unset ANTHROPIC_API_KEY
 _jp_d="${{XDG_DATA_HOME:-$HOME/.local/share}}"; _jp_s="$_jp_d/proton-pass-cli/.session"
@@ -101,7 +103,9 @@ def _note(info: dict) -> None:
 
 def failure(rc: int, info: dict) -> str | None:
     """User-facing error for a failed heal, or None if the session is usable."""
-    st = info["status"] or {RC_REJECTED: "rejected", RC_BROKEN: "broken"}.get(rc, "")
+    st = info["status"] or {RC_REJECTED: "rejected", RC_BROKEN: "broken", RC_UNCONFIGURED: "unconfigured"}.get(rc, "")
+    if st == "unconfigured":
+        return NOT_CONNECTED
     if st == "rejected":
         return (f"ERROR: Proton Pass agent token was rejected or has expired ({info['detail'] or 'login refused'}). "
                 f"Needs {_owner()}: renew it (bash deploy/pass-renew.sh) or re-run deploy/pass-setup.sh.")
@@ -111,14 +115,32 @@ def failure(rc: int, info: dict) -> str | None:
     return None
 
 
+async def _sh(script: str, timeout: int) -> tuple[int, str]:
+    """host.sh with one retry when the worker host itself wasn't reached (ssh error / timeout before the heal
+    preamble printed anything). A transport hiccup must never read as "Pass isn't connected"."""
+    rc, out = await host.sh(script, timeout)
+    if rc in TRANSPORT_RC and "AETHERIS_PASS_" not in (out or ""):
+        await asyncio.sleep(2)
+        rc, out = await host.sh(script, timeout)
+    return rc, out
+
+
+def unreachable(rc: int, out: str) -> str | None:
+    if rc in TRANSPORT_RC and "AETHERIS_PASS_" not in (out or ""):
+        return f"ERROR: couldn't reach the worker host to run pass-cli (exit {rc}): {' '.join((out or '').split())[-300:]}"
+    return None
+
+
 async def configured() -> bool:
-    rc, _ = await host.sh(f"grep -q '^PROTON_PASS_AGENT_TOKEN=.' {PASS_ENV}", 20)
-    return rc == 0
+    """True if the agent token is on the worker host. A host that can't be reached counts as configured
+    (callers then report the real transport error instead of "not connected")."""
+    rc, out = await _sh(f"grep -q '^PROTON_PASS_AGENT_TOKEN=.' {PASS_ENV}", 30)
+    return rc == 0 or unreachable(rc, out) is not None
 
 
 async def _pc(args: list[str], reason: str, timeout: int = 60) -> tuple[int, str]:
     """Run pass-cli on the worker host (where it is installed) with the agent token."""
-    return await host.sh(_prefix(reason) + "pass-cli " + " ".join(shlex.quote(a) for a in args), timeout)
+    return await _sh(_prefix(reason) + "pass-cli " + " ".join(shlex.quote(a) for a in args), timeout)
 
 
 def days_left(expires: str) -> int | None:
@@ -134,7 +156,10 @@ async def repair(reason: str = "health check") -> dict:
     status: ok | relogin | repaired | rejected | broken | unconfigured."""
     if not await configured():
         return {"status": "unconfigured", "detail": "", "backup": "", "expires": "", "days_left": None}
-    rc, out = await host.sh(_prefix(reason) + "true", 90)
+    rc, out = await _sh(_prefix(reason) + "true", 90)
+    if unreachable(rc, out):
+        return {"status": "unreachable", "detail": " ".join(out.split())[-200:], "backup": "", "expires": "",
+                "days_left": None}
     info, _ = parse(out)
     if not info["status"]:
         info["status"], info["detail"] = "broken", " ".join(out.split())[-200:]
@@ -150,6 +175,8 @@ async def health() -> list[str]:
     if not await configured():
         return []
     info = await repair("aetheris health check")
+    if info["status"] in ("unreachable", "unconfigured"):
+        return []                         # host offline is not a Pass problem; keep the last known state
     st = db.kv_get("pass_health", {}) or {}
     alerts = []
     bad = info["status"] in ("rejected", "broken")
@@ -194,9 +221,11 @@ NOT_CONNECTED = "ERROR: Proton Pass isn't connected yet (run `bash deploy/pass-s
 
 
 async def search(query: str, reason: str) -> str:
-    if not await configured():
-        return NOT_CONNECTED
-    rc, out = await host.sh(_prefix(reason) + "python3 -c " + shlex.quote(SEARCH) + " " + shlex.quote(query), 90)
+    # One round trip: the heal preamble itself reports a missing token (no separate, flaky "configured" probe).
+    rc, out = await _sh(_prefix(reason) + "python3 -c " + shlex.quote(SEARCH) + " " + shlex.quote(query), 90)
+    bad = unreachable(rc, out)
+    if bad:
+        return bad
     info, out = parse(out)
     _note(info)
     err = failure(rc, info)
@@ -219,10 +248,50 @@ def granted(ref: str) -> bool:
     return False
 
 
+FIELDS = r"""import json, subprocess, sys
+r = subprocess.run(["pass-cli", "item", "view", "--vault-name", sys.argv[1], "--item-title", sys.argv[2], "--output", "json"],
+                   capture_output=True, text=True)
+try:
+    c = json.loads(r.stdout)["item"]["content"]
+except Exception:
+    print("(could not read the item: " + " ".join((r.stderr or r.stdout).split())[-200:] + ")"); sys.exit(0)
+names = ["note"] if (c.get("note") or "").strip() else []
+for typ, body in (c.get("content") or {}).items():
+    if isinstance(body, dict):
+        names += [k for k, v in body.items() if isinstance(v, (str, int)) and str(v).strip()]
+        names += ["totp"] if body.get("totp_uri") else []
+for f in c.get("extra_fields") or []:
+    if isinstance(f, dict) and f.get("name"):
+        names.append(f["name"])
+print(", ".join(dict.fromkeys(names)) or "(no non-empty fields)")
+"""  # prints field NAMES only, never values
+
+FIELD_MISSING_RX = re.compile(r"Field '([^']*)' not found in item '([^']*)'")
+
+
+async def field_names(vault: str, item: str, reason: str) -> str:
+    rc, out = await _sh(_prefix(reason) + "python3 -c " + shlex.quote(FIELDS) + " " + shlex.quote(vault) + " "
+                        + shlex.quote(item), 60)
+    _, out = parse(out)
+    return " ".join(out.split())[:500] or f"(exit {rc})"
+
+
+async def _explain_missing(out: str, refs: dict[str, str], reason: str) -> str:
+    """pass-cli said a field doesn't exist: append the item's real field names so the next try can be right."""
+    m = FIELD_MISSING_RX.search(out or "")
+    if not m:
+        return ""
+    field, item = m.groups()
+    vault = next((r[7:].split("/")[0] for r in refs.values()
+                  if r.startswith("pass://") and r.rstrip("/").endswith(f"/{item}/{field}")), "")
+    if not vault:
+        return ""
+    names = await field_names(vault, item, reason + " (list field names)")
+    return f"\nField '{field}' doesn't exist in pass://{vault}/{item}. Available fields: {names}"
+
+
 async def run_with_secrets(command: str, refs: dict[str, str], reason: str, timeout: int = 120) -> str:
     """refs: {ENV_VAR: 'pass://Vault/Item/field'}. Secrets are masked in the output."""
-    if not await configured():
-        return NOT_CONNECTED
     blocked = [r for r in refs.values() if is_vital(r) and not granted(r)]
     if blocked:
         return (f"ERROR: needs {config.possessive(config.OWNER)} OK first, these look vital: " + ", ".join(blocked) +
@@ -237,7 +306,10 @@ async def run_with_secrets(command: str, refs: dict[str, str], reason: str, time
               + " ".join(shlex.quote(l) for l in lines)
               + " > \"$f\"; pass-cli run --env-file \"$f\" -- bash -lc " + shlex.quote(command)
               + "; rc=$?; rm -f \"$f\"; exit $rc")
-    rc, out = await host.sh(script, timeout)
+    rc, out = await _sh(script, timeout)
+    bad = unreachable(rc, out)
+    if bad:
+        return bad
     info, out = parse(out)
     _note(info)
     err = failure(rc, info)
@@ -245,4 +317,6 @@ async def run_with_secrets(command: str, refs: dict[str, str], reason: str, time
         return err
     if len(out) > 6000:
         out = out[:2500] + "\n…[truncated]…\n" + out[-3300:]
+    if rc != 0:
+        out += await _explain_missing(out, refs, reason)
     return f"exit {rc}\n{out}"
