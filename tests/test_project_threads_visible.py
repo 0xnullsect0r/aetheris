@@ -95,3 +95,35 @@ def test_receipt_reaction_before_any_db_write():
 
 def test_db_does_not_fsync_every_commit():
     assert db.one("PRAGMA synchronous")[0] == 1  # NORMAL
+
+
+def test_sweep_adds_owner_to_every_live_project_thread_without_pinging():
+    """The owner saw only one thread: membership was only ensured for 'open projects'. The sweep covers every
+    active thread under #projects and every thread a project/worker points at, via a member add (no mention)."""
+    db.ex("DELETE FROM workers")
+    in_projects, worker_elsewhere, unrelated, member = Thread(21), Thread(22), Thread(23), Thread(24, member=True)
+    for t, parent in ((in_projects, 1), (worker_elsewhere, 2), (unrelated, 2), (member, 1)):
+        t.parent_id = parent
+    add_worker("proj-b", 22)
+    sent = []
+
+    async def no_send(*a, **k):
+        sent.append(a)
+    for t in (in_projects, worker_elsewhere, unrelated, member):
+        t.send = no_send
+
+    async def active_threads():
+        return [in_projects, worker_elsewhere, unrelated, member]
+    guild = types.SimpleNamespace(active_threads=active_threads)
+    b, _ = make_bot([])
+    b.chan = lambda name: types.SimpleNamespace(id=1, guild=guild) if name == "projects" else None
+    added = asyncio.run(b.sweep_owner_threads())
+    assert sorted(added) == ["t21", "t22"], added
+    assert unrelated.added == 0 and member.added == 0 and sent == []   # no messages, so no mention/ping
+
+
+def test_thread_start_notice_never_mentions_the_owner():
+    import inspect
+    src = inspect.getsource(bot_mod.AetherisBot.open_worker)
+    assert "ensure_owner_in_thread(t)" in src and "silent=True, **QUIET" in src
+    assert bot_mod.QUIET["allowed_mentions"].users is False

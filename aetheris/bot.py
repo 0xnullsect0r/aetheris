@@ -388,6 +388,7 @@ class AetherisBot(discord.Client, Sink):
         if not self._recovery_done:
             self._recovery_done = True
             asyncio.create_task(self.recover_unanswered())
+            asyncio.create_task(self.sweep_owner_threads())
         if self._owner_in_voice():
             await self.join_voice()
         await self.audit_post(f"Online. {av.current().line()} · {llm.budget_line()}")
@@ -1222,6 +1223,31 @@ class AetherisBot(discord.Client, Sink):
         out = (f"started {kind} {w.id} in thread {t.jump_url} (thread_id {t.id}); verified: {detail}" if ok else
                f"ERROR: {kind} {w.id} was launched but is NOT running: {detail}")
         return out + (f"; retired superseded {', '.join(retired)}" if retired else "")
+
+    async def sweep_owner_threads(self) -> list[str]:
+        """Add the owner (silently: a member add, never a mention) to every live project/worker thread: all active
+        threads under #projects plus any active thread a project or worker record points at. Archived threads
+        are left archived (adding a member would wake them). -> names of threads the owner was added to now."""
+        pc = self.chan("projects")
+        guild = getattr(pc, "guild", None) or next(iter(getattr(self, "guilds", []) or []), None)
+        if guild is None:
+            return []
+        wanted = {int(v) for v in (db.kv_get("project_threads", {}) or {}).values() if v}
+        wanted |= {int(r["thread_id"]) for r in db.q("SELECT DISTINCT thread_id FROM workers WHERE thread_id IS NOT NULL")
+                   if r["thread_id"]}
+        added = []
+        try:
+            active = await guild.active_threads()
+        except Exception as e:
+            log.warning("listing active threads failed: %s", e)
+            return []
+        for t in active:
+            if (pc is not None and t.parent_id == pc.id) or t.id in wanted:
+                if await self.ensure_owner_in_thread(t):
+                    added.append(t.name)
+        if added:
+            db.audit("aetheris", "thread_owner_sweep", f"added to {len(added)}: {', '.join(added)[:400]}")
+        return added
 
     async def ensure_owner_in_thread(self, t) -> bool:
         """Discord only lists threads you are a member of: keep the owner a member of every live project thread.

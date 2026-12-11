@@ -602,14 +602,12 @@ async def tick(bot, use_llm: bool = True) -> Audit:
     from .workers import manager
     a = await audit(manager)
     digest, judged, note = "", False, ""
-    if hasattr(bot, "ensure_owner_in_thread"):  # Discord hides threads the owner is not a member of
-        for key in a.open_projects:
-            tid = threads.thread_for(key)
-            try:
-                if tid and await bot.ensure_owner_in_thread(await bot.get_thread(tid)):
-                    a.actions.append(f"added the owner to the {threads.title(key)} thread (it was hidden from them)")
-            except Exception:
-                log.debug("thread membership check failed", exc_info=True)
+    if hasattr(bot, "sweep_owner_threads"):  # Discord hides threads the owner is not a member of
+        try:
+            for name in await bot.sweep_owner_threads():
+                a.actions.append(f"added the owner to the {name} thread (it was hidden from them)")
+        except Exception:
+            log.debug("thread membership sweep failed", exc_info=True)
     if a.review and use_llm:
         waited = 0.0
         while "main" in brain.inflight and waited < JUDGE_WAIT_S:
