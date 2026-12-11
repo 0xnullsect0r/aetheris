@@ -56,6 +56,16 @@ def sanitize(text: str) -> str:
     return "\n".join(out).strip()
 
 
+def flatten(text: str, drop: list[str] | None = None) -> str:
+    """One paragraph: bullets unwrapped, lines that only repeat an answer choice dropped (they are buttons)."""
+    keep = []
+    for line in (text or "").splitlines():
+        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line).strip()
+        if line and line.lower().strip(" .") not in {d.lower().strip(" .") for d in drop or []}:
+            keep.append(line)
+    return " ".join(keep)
+
+
 def enabled() -> bool:
     return bool(config.get("behaviour.rewrite_worker_relays", True))
 
@@ -86,7 +96,8 @@ async def question(project: str, text: str, options: list[str] | None = None) ->
     """The owner-facing DM for a worker question: one clear question, any recommendation woven in."""
     clean = sanitize(text)
     opts = [sanitize(o) for o in (options or []) if sanitize(o)]
-    fallback = clean + (f" ({' / '.join(opts)})" if opts and not all(o in clean for o in opts) else "")
+    fallback = flatten(clean, drop=opts)
+    fallback += f" ({' / '.join(opts)})" if opts and not all(o in fallback for o in opts) else ""
     prompt = (f"The {project} worker needs a decision from {config.OWNER}. Its question:\n{clean}\n"
               + (f"\nThe answer choices (shown to {config.OWNER} as buttons; the first is the worker's pick): "
                  + "; ".join(opts) + "\n" if opts else "")
@@ -100,4 +111,4 @@ async def update(project: str, text: str) -> str:
     clean = sanitize(text)
     prompt = (f"The {project} worker sent this update for {config.OWNER}:\n{clean}\n\n"
               "Tell them in one or two short sentences what happened and anything they need to do.")
-    return await _rewrite(prompt, f"{project}: {clean}" if clean else project)
+    return await _rewrite(prompt, f"{project}: {flatten(clean)}" if clean else project)

@@ -56,7 +56,7 @@ def test_rewrite_falls_back_to_sanitized_text():
     with patched((relay.llm, "quick", boom)):
         out = asyncio.run(relay.question("shopsite", RAW, ["Tonight", "Weekend"]))
         note = asyncio.run(relay.update("shopsite", "[shopsite] Deployed v3 — https://discord.com/channels/1/2/3"))
-    assert out.startswith("Should I migrate") and "discord" not in out and "[" not in out
+    assert out == "Should I migrate the listings DB tonight? Tonight, traffic is lowest. (Tonight / Weekend)", out
     assert note == "shopsite: Deployed v3"
 
 
