@@ -239,14 +239,14 @@ class Worker:
         db.kv_set("last_deliberate_stop", time.time())  # the proactive loop never auto-resumes these
 
     async def suspend(self):
-        """Free the process while idle; the session resumes on the next message (status stays 'idle')."""
+        """Free the process while idle; the session resumes on the next message (status 'suspended')."""
         if self.proc and self.proc.returncode is None and not self.busy:
             try:
                 self.proc.stdin.close()
                 await asyncio.wait_for(self.proc.wait(), 10)
             except Exception:
                 self.proc.terminate()
-            self.set_status("idle")
+            self.set_status("suspended")
             log.info("worker %s suspended (idle)", self.id)
 
     async def interrupt(self):
@@ -309,7 +309,11 @@ class Worker:
             except Exception:
                 pass
         was_busy, self.busy = self.busy, False
-        if self.status not in ("stopped", "idle"):
+        # the DB status must say what is true now: no process. Between turns that is 'suspended' (resumes on the
+        # next message); mid-turn it is 'exited' (the proactive loop resumes it); a deliberate stop stays stopped.
+        if self.status in ("idle", "suspended"):
+            self.set_status("suspended")
+        elif self.status != "stopped":
             self.set_status("exited")
         log.info("worker %s exited rc=%s", self.id, rc)
         if rc in (0, -15, None):
@@ -367,7 +371,9 @@ class Manager:
         for r in db.q("SELECT * FROM workers WHERE status NOT IN ('stopped','gone')"):
             w = Worker(r)
             self.workers[w.id] = w
-            db.ex("UPDATE workers SET status='idle' WHERE id=?", w.id)
+            # no process survives our restart: 'suspended' (was 'idle', which claimed a live process)
+            if r["status"] != "new":
+                db.ex("UPDATE workers SET status='suspended' WHERE id=?", w.id)
 
     def create(self, project: str, cwd: str, kind: str, thread_id: int, task: str,
                extra_dirs: list[str] | None = None) -> Worker:
