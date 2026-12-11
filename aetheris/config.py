@@ -73,6 +73,8 @@ DEFAULTS: dict = {
     },
     "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
     "behaviour": {
+        "fact_check": True,            # hard rule in the prompt + code: unchecked status claims are sent back to verify
+        "fact_check_rule": "",         # optional replacement text for that rule (empty = the built-in one)
         "ack_first": True,             # the first line of a reply says what is about to happen
         "auto_ack_tools": True,        # code: a slow tool call with no text from the model gets an automatic line
         "slow_tools": ["ssh", "run_shell", "pass", "proxmox", "workers", "self_evolve", "web_search"],

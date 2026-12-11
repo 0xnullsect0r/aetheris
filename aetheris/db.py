@@ -57,9 +57,13 @@ _conn: sqlite3.Connection | None = None
 def conn() -> sqlite3.Connection:
     global _conn
     if _conn is None:
-        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, isolation_level=None)
+        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, isolation_level=None, timeout=10)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
+        # This connection lives on the asyncio thread: a commit that waits on fsync freezes Discord handling (no
+        # receipt reactions, no typing) whenever the disk is busy. WAL + NORMAL syncs only at checkpoints (a crash
+        # can lose the last commits, never corrupt the DB).
+        _conn.execute("PRAGMA synchronous=NORMAL")
         _migrate(_conn)
         _conn.executescript(SCHEMA)
     return _conn

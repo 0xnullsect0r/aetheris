@@ -356,8 +356,11 @@ class Manager:
         return w
 
     def by_thread(self, thread_id: int) -> Worker | None:
-        live = [w for w in self.workers.values() if w.thread_id == thread_id and w.status not in ("stopped", "gone")]
-        return live[-1] if live else None
+        """The thread's newest open worker (suspended or orphaned ones included: sending resumes them), loaded from
+        the DB if it was dropped from memory."""
+        r = db.one("SELECT id FROM workers WHERE thread_id=? AND status NOT IN ('stopped','gone') "
+                   "ORDER BY created DESC LIMIT 1", thread_id)
+        return self.get_or_load(r["id"]) if r else None
 
     def get(self, wid: str) -> Worker | None:
         return self.workers.get(wid)

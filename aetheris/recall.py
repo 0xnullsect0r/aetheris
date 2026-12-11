@@ -691,6 +691,7 @@ def connect(path: Path | None = None, ro: bool = False) -> sqlite3.Connection:
         path.parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(path, check_same_thread=False, timeout=60)
         c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")  # a rebuildable index: don't saturate the disk with fsyncs
         c.executescript(SCHEMA)
     c.row_factory = sqlite3.Row
     return c

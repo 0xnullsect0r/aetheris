@@ -118,6 +118,21 @@ TAIL = """
 - API budget is capped and shown in <context>; be economical (workers are on the subscription, you are not)."""
 
 
+FACT_RULE = """
+
+Hard rule: say only what you have checked
+- Every statement of fact to {owner} about the state of anything (a worker running or stopped, a message sent, a
+  task done, a deploy live, a fix working, a code or prompt received, a promise kept) must come from a tool result
+  in THIS turn or from the input you were just given (an audit, a worker event). Memory and earlier turns are
+  leads to check, not facts: state is stale the moment you stop looking.
+- If you have not checked, check first. If you cannot check, say so plainly ("I haven't verified that yet").
+  Never fill a gap with what probably happened, what a worker said it would do, or what you intended to do.
+- A send counts only with a Discord message id; a worker counts as running only when workers action=list or a
+  start/send result says "verified"; a promise is kept only when you saw the evidence. If a tool says ERROR or
+  NOT, report that, not the hoped-for outcome.
+- When you got something wrong, say so once, plainly, and correct it with checked facts."""
+
+
 def _r(t: str, **kw) -> str:
     return config.render(t, **kw)
 
@@ -154,6 +169,10 @@ def system_prompt() -> str:
         parts.append(_r(COMMUNITY, cname=g("community_watch.name"), cdesc=_r(g("community_watch.description")),
                         cproject=g("community_watch.project") or g("community_watch.repo")))
     parts.append(_r(TAIL))
+    if g("behaviour.fact_check") is not False:
+        custom = g("behaviour.fact_check_rule")
+        parts.append(("\n\nHard rule: say only what you have checked\n" + _r(str(custom)).strip()) if custom
+                     else _r(FACT_RULE))
     rules = [r for r in (g("environment.standing_rules") or []) if r]
     if rules:
         parts.append("\n\nStanding rules from " + config.OWNER + "\n" +

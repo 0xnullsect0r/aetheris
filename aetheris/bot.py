@@ -605,13 +605,14 @@ class AetherisBot(discord.Client, Sink):
         if bridged and not ADDRESSED.match(msg.content or ""):
             return  # the bridge that owns this channel handles it
         show = shows_indicators(msg.channel)
+        # receipt first: 👀 / typing go out before anything that could wait on the disk (DB writes)
+        typer = self.typing_hold(msg.channel) if not show and self.shows_typing(msg.channel) else None
+        if show:
+            await self._ack(msg, "👀")
         self._track(msg)
         # DM: typing from receipt until the reply is fully sent. Independent of the reaction path
         # (which never runs there), and stopped only here, after the handler has sent everything.
         # Shared per channel (concurrent messages don't stop each other's), poked after every progress line.
-        typer = self.typing_hold(msg.channel) if not show and self.shows_typing(msg.channel) else None
-        if show:
-            await self._ack(msg, "👀")
         try:
             done = await self._handle_owner_message(msg)
         except Exception:

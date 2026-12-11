@@ -23,6 +23,27 @@ OWNER, WS = config.OWNER, config.WORKSTATION
 S = lambda *t: {"type": list(t) if len(t) > 1 else t[0]}  # noqa: E731  (schema shorthand)
 STR, NSTR, NINT = S("string"), S("string", "null"), S("integer", "null")
 
+# Fact-check enforcement: a reply that asserts live state (running, sent, done, deployed...) while no tool ran in
+# the turn is sent back once to be verified or reworded (behaviour.fact_check).
+CLAIM_RX = re.compile(
+    r"\b(?:is|are|was|were|has been|have been|it's|they're|now)\s+(?:still\s+|now\s+|all\s+)?(?:running|working on|"
+    r"restarted|resumed|deployed|live|fixed|done|complete|completed|finished|sent|delivered|unlocked|resolved|"
+    r"healthy|up|stopped|merged|pushed|published|released)\b|\bI(?:'ve| have)\s+(?:sent|delivered|restarted|"
+    r"resumed|deployed|fixed|unlocked|resolved|checked|verified|confirmed)\b", re.I)
+FACT_CHECK_NUDGE = ("(system fact-check, not from the owner) Your reply states as fact: \"{claim}\", but you ran no "
+                    "tool this turn, so it is not checked. Verify it now with your tools (workers action=list, "
+                    "job_status, run_shell, ssh...) and answer from what they return, or rewrite the reply to say "
+                    "plainly what you have not verified. Never state unchecked status as fact.")
+
+
+def unverified_claim(text: str) -> str | None:
+    """The first sentence of text that asserts live state, or None."""
+    for sent_ in re.split(r"(?<=[.!?\n])\s+", text or ""):
+        if CLAIM_RX.search(sent_):
+            return " ".join(sent_.split())[:200]
+    return None
+
+
 # Grouped tools: one tool per area with an `action`, so the list stays far under the API's 20-strict-tool cap.
 # _tool() translates (tool, action) back to the internal handlers via GROUPED.
 TOOLS = [
@@ -530,6 +551,8 @@ class Brain:
         final = ""
         sent: set[str] = set()
         acked = False
+        tools_used = 0
+        fact_checked = False
         self.failed[key] = False
         try:
             for _ in range(int(config.get("models.max_tool_rounds") or 14)):
@@ -564,7 +587,16 @@ class Brain:
                     continue
                 uses = [b for b in resp.content if b.type == "tool_use"]
                 if not uses:
+                    claim = unverified_claim(final) if not tools_used and not fact_checked else None
+                    if claim and config.get("behaviour.fact_check", True):
+                        # fact-check, enforced: a status claim with no tool check behind it this turn goes back
+                        fact_checked = True
+                        db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back")
+                        msgs.append({"role": "user", "content": [{"type": "text", "text": FACT_CHECK_NUDGE.format(
+                            claim=claim)}]})
+                        continue
                     break
+                tools_used += len(uses)
                 if on_progress and texts and final and final not in sent:
                     sent.add(final)
                     try:

@@ -74,3 +74,24 @@ def test_cleanup_skips_unfinished_projects():
         threads.due = orig
     assert archived == [12]
 
+
+
+def test_thread_message_resumes_worker_dropped_from_memory():
+    from aetheris.workers import Manager
+    db.ex("DELETE FROM workers")
+    add_worker("inis", 77)
+    m = Manager()  # nothing in memory, as after an archive or before load
+    w = m.by_thread(77)
+    assert w is not None and w.thread_id == 77 and m.get(w.id) is w
+    db.ex("UPDATE workers SET status='stopped'")
+    assert Manager().by_thread(77) is None
+
+
+def test_receipt_reaction_before_any_db_write():
+    import inspect
+    src = inspect.getsource(bot_mod.AetherisBot.on_message)
+    assert src.index('self._ack(msg, "👀")') < src.index("self._track(msg)")
+
+
+def test_db_does_not_fsync_every_commit():
+    assert db.one("PRAGMA synchronous")[0] == 1  # NORMAL

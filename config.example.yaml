@@ -76,6 +76,9 @@ api:                               # the brain's HTTP API, used by the workers' 
   worker_url: ""                   # how workers reach it when they run elsewhere, e.g. http://203.0.113.5:8787
 
 behaviour:                         # the generic rules, enforced in code where possible
+  fact_check: true                 # hard rule: state only what a tool checked this turn; code sends an unchecked
+                                   #   status claim ("X is running", "I've sent it") back once to be verified
+  fact_check_rule: ""              # optional replacement text for that rule (empty = built-in)
   ack_first: true                  # prompt: the first line of a reply says what is about to happen
   auto_ack_tools: true             # code: a slow tool call with no text gets an automatic "On it: ..." line
   slow_tools: [ssh, run_shell, pass, proxmox, workers, self_evolve, web_search]
