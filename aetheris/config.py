@@ -82,6 +82,7 @@ DEFAULTS: dict = {
         "redact_outbound": True,       # scrub secret-looking strings from everything sent to Discord
         "one_agent_per_repo": True,
         "autoanswer_from_memory": True,
+        "question_triage": True,       # worker questions: answered by the assistant unless owner-only
         "question_redeliver_minutes": 30,
         "question_redeliver_max": 3,
     },
@@ -107,7 +108,9 @@ DEFAULTS: dict = {
         "retry_seconds": 90,           # a deferred review is retried this soon, not a whole tick later
         "add_owner_to_threads": True,  # make sure the owner is a member of every live project thread (else hidden)
     },
-    "promises": {"capture": True, "stale_minutes": 30, "nag_every_minutes": 60, "escalate_after_nags": 2},
+    "promises": {"capture": True, "stale_minutes": 30, "nag_every_minutes": 60, "escalate_after_nags": 2,
+                 "dedupe_window_minutes": 240, "dedupe_similarity": 0.5, "link_workers": True,
+                 "vague_expire_hours": 6, "cleanup_on_startup": True},
     "memory": {"note_default_ttl_hours": 72, "max_in_context": 60},
     "threads": {
         "idle_hours": 12,

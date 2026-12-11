@@ -570,7 +570,8 @@ class Brain:
             try:
                 reply = await self._turn(key, text, where, on_progress, auto_ack)
                 try:
-                    proactive.capture_promises(self._last_text.get(key, ""), key)
+                    proactive.capture_promises(self._last_text.get(key, ""), key,
+                                               self._turn_worker.pop(key, None))
                 except Exception:
                     log.debug("promise capture failed", exc_info=True)
                 return reply
@@ -595,7 +596,14 @@ class Brain:
                 checked.add(txt)
                 db.audit("aetheris", "fact_check_tool", f"{key}: {u.name} {claim!r} sent back")
                 return CLAIM_TOOL_NUDGE.format(claim=claim)
-        return await self._run_tool(u.name, u.input, key)
+        out = await self._run_tool(u.name, u.input, key)
+        if u.name in ("workers", "self_evolve"):   # the worker this turn dealt with: promises link to it
+            m = re.search(r"\b(?:started \w+|resumed existing \w+|sent to|queued: ) ?(w[0-9a-f]{4})\b", out or "")
+            wid = (m.group(1) if m else None) or (inp.get("worker_id") if inp.get("action") in ("send", "start_builder")
+                                                  else None)
+            if wid:
+                self.__dict__.setdefault("_turn_worker", {})[key] = wid
+        return out
 
     async def _turn(self, key: str, text: str, where: str, on_progress, auto_ack: bool = False) -> str:
         msgs = self._load(key)
@@ -606,6 +614,8 @@ class Brain:
         sent: set[str] = set()
         acked = False
         tools_used = 0
+        self._turn_worker = getattr(self, "_turn_worker", {})
+        self._turn_worker.pop(key, None)
         fact_checked = False
         evidence: list[str] = []          # this turn's tool results: what claims may rest on
         tool_checked: set[str] = set()    # outgoing texts already sent back once
@@ -899,21 +909,55 @@ class Brain:
 
     # ---------- worker questions ----------
     async def try_autoanswer(self, worker_line: str, question: str, options: list[str]) -> str | None:
-        """Answer a worker's question from memory if it is clearly covered; else None."""
+        """Triage a worker's question before it reaches the owner (behaviour.question_triage). The assistant answers
+        it itself when it is within its own knowledge and authority (memories, config defaults, the owner's
+        earlier answers to similar questions, sensible engineering defaults); only owner-only decisions go to the
+        owner. Code-enforced: OWNER_ONLY_RX questions always go to the owner. Audited either way. -> answer|None."""
+        triage = config.get("behaviour.question_triage", True)
+        if not triage and not config.get("behaviour.autoanswer_from_memory"):
+            return None
+        if OWNER_ONLY_RX.search(question or "") or any(OWNER_ONLY_RX.search(o or "") for o in options or []):
+            db.audit("aetheris", "question_triage", f"owner-only: {question[:200]}")
+            return None
         mems = "\n".join(av.describe(m) for m in av.active_memories() if m["kind"] != "directive")
-        if not mems:
-            return None
-        if not config.get("behaviour.autoanswer_from_memory"):
-            return None
+        past = "\n".join(f"- Q: {' '.join((r['question'] or '').split())[:200]} -> A: {(r['answer'] or '')[:120]}"
+                         for r in db.q("SELECT question, answer FROM questions WHERE status='answered' AND answer "
+                                       "IS NOT NULL ORDER BY answered DESC LIMIT 25"))
+        if not triage:
+            if not mems:
+                return None
+            rule = ("If these memories clearly and specifically settle the question, reply exactly 'ANSWER: <answer>'. "
+                    "If not clearly settled, reply exactly 'ASK'. Do not guess.")
+        else:
+            rule = (f"You are {config.NAME}, the orchestrator, triaging this before it reaches {OWNER}. Answer it "
+                    f"yourself when it is within your knowledge and authority: settled by the memories or {OWNER}'s "
+                    "earlier answers below, or a technical/engineering choice with a sensible default (tooling, "
+                    "file layout, retries, test strategy, which approach to try first, whether to proceed with the "
+                    f"agreed task). Escalate (ASK) only decisions only {OWNER} can make: money, accounts and "
+                    "credentials, taste/creative direction, irreversible or outward-facing actions with real "
+                    "consequences, or genuinely ambiguous requirements. Reply exactly 'ANSWER: <answer, with a "
+                    "one-line reason>' or 'ASK: <why only the owner can decide>'.")
         prompt = (f"A Claude Code worker ({worker_line}) asks {OWNER}:\n{question}\nOptions: {options or 'free text'}\n\n"
-                  f"{config.possessive(OWNER)} stored facts, preferences and grants:\n{mems}\n\n"
-                  "If these memories clearly and specifically settle the question, reply exactly 'ANSWER: <answer>'. "
-                  "If not clearly settled, reply exactly 'ASK'. Do not guess.")
+                  f"{config.possessive(OWNER)} stored facts, preferences and grants:\n{mems or '(none)'}\n\n"
+                  + (f"{config.possessive(OWNER)} earlier answers to worker questions:\n{past or '(none)'}\n\n"
+                     if triage else "") + rule)
         try:
-            out = await llm.quick(prompt, model=config.BRAIN_MODEL, max_tokens=600)
+            out = (await llm.quick(prompt, model=config.BRAIN_MODEL, max_tokens=600)).strip()
         except Exception:
             return None
-        return out[7:].strip() if out.startswith("ANSWER:") else None
+        ans = out[7:].strip() if out.startswith("ANSWER:") else None
+        db.audit("aetheris", "question_triage", ("answered: " + (ans or "")[:150] if ans else
+                                                 "to owner: " + out[:150]) + f" | {question[:150]}")
+        return ans or None
+
+
+# decisions that always go to the owner, whatever the triage model thinks (money, accounts, taste, going public)
+OWNER_ONLY_RX = re.compile(
+    r"\b(?:pay|paid|purchase|buy|price|pricing|cost|budget|invoice|subscription|billing|credit card|\$\d|"
+    r"create (?:an? )?(?:new )?account|sign ?up|your password|2fa code|verification code|which (?:colou?r|style|"
+    r"design|name|logo|font|look)|do you (?:prefer|like)|publish|go public|announce|release (?:it )?(?:publicly|to "
+    r"(?:the )?(?:public|store|users))|delete (?:the )?(?:production|prod|live)|drop (?:the )?(?:production|prod) "
+    r"database|send (?:an? )?email to)\b", re.I)
 
 
 def _list_projects_cmd() -> str:

@@ -91,15 +91,110 @@ def done_contradicted(evidence: str) -> str | None:
 
 
 # ---------------------------------------------------------------- promises (persistent todo store)
-def promise_add(text: str, due_ts: float | None = None, source: str = "", project: str | None = None) -> int:
+_P_STOP = set("""i ill i'll will you your once when it its that this the and to of for a an on in is be as so
+then tell let know message dm ping update get back report soon now again done plainly either way confirmed confirm
+works worked working deployed it's that's i've""".split())
+
+
+def _pwords(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9][a-z0-9'_-]+", (text or "").lower()) if w not in _P_STOP}
+
+
+def similar(a: str, b: str) -> float:
+    """Word-overlap (Jaccard) of two promises, ignoring filler ("I'll tell you once it's deployed")."""
+    x, y = _pwords(a), _pwords(b)
+    if len(x) <= 2 and len(y) <= 2:
+        return 1.0          # both vague ("once that change is deployed"): the same promise in practice
+    return len(x & y) / max(1, len(x | y))
+
+
+def _duplicate_of(text: str, source: str, project: str | None, worker_id: str | None, now: float) -> int | None:
+    window = float(config.get("promises.dedupe_window_minutes") or 240) * 60
+    sim = float(config.get("promises.dedupe_similarity") or 0.5)
+    for r in db.q("SELECT * FROM promises WHERE status='open' ORDER BY id"):
+        same_ctx = (worker_id and r["worker_id"] == worker_id) or (project and r["project"] == project) \
+            or (r["source"] == source)
+        recent = now - (r["touched"] or r["created"] or 0) < window
+        if r["text"].lower() == text.lower() or (same_ctx and recent and similar(r["text"], text) >= sim):
+            return r["id"]
+    return None
+
+
+def promise_add(text: str, due_ts: float | None = None, source: str = "", project: str | None = None,
+                auto: bool = False, worker_id: str | None = None) -> int:
+    """Record a promise. A similar open one from the same conversation/project/worker within the dedupe window
+    is merged instead (code-enforced: one 'I'll tell you once it's deployed', not fifteen)."""
     text = " ".join((text or "").split())[:500]
-    dup = db.one("SELECT id FROM promises WHERE status='open' AND lower(text)=lower(?)", text)
+    now = time.time()
+    dup = _duplicate_of(text, source, project, worker_id, now)
     if dup:
-        return dup["id"]
-    pid = db.ex("INSERT INTO promises(text,project,due_ts,created,source) VALUES(?,?,?,?,?)",
-                text, project, due_ts, time.time(), source)
-    db.audit("aetheris", "promise", f"#{pid}: {text}")
+        db.ex("UPDATE promises SET merged=COALESCE(merged,0)+1, touched=?, worker_id=COALESCE(worker_id, ?) "
+              "WHERE id=?", now, worker_id, dup)
+        return dup
+    turns = None
+    if worker_id:
+        r = db.one("SELECT turns, project FROM workers WHERE id=?", worker_id)
+        if r:
+            turns, project = r["turns"], project or r["project"]
+    pid = db.ex("INSERT INTO promises(text,project,due_ts,created,source,auto,worker_id,link_turns,touched) "
+                "VALUES(?,?,?,?,?,?,?,?,?)", text, project, due_ts, now, source, int(auto), worker_id, turns, now)
+    db.audit("aetheris", "promise", f"#{pid}: {text}" + (f" [linked {worker_id}]" if worker_id else ""))
     return pid
+
+
+def collapse_duplicate_promises() -> list[tuple[int, int]]:
+    """Fold existing duplicate open promises into the oldest similar one (status 'merged'). Idempotent, audited.
+    -> [(merged id, kept id)]"""
+    sim = float(config.get("promises.dedupe_similarity") or 0.5)
+    rows = db.q("SELECT * FROM promises WHERE status='open' ORDER BY id")
+    kept: list = []
+    orig: dict[int, str] = {r["id"]: r["text"] for r in rows}   # similarity uses the original wording
+    out = []
+    for r in rows:
+        k = next((x for x in kept if similar(orig.get(x["id"], x["text"]), r["text"]) >= sim and
+                  (not r["due_ts"] or not x["due_ts"] or abs((r["due_ts"] or 0) - (x["due_ts"] or 0)) < 3600)), None)
+        if k is None:
+            kept.append(r)
+            continue
+        db.ex("UPDATE promises SET status='merged', done_ts=?, note=? WHERE id=?", time.time(), f"merged into #{k['id']}",
+              r["id"])
+        # the kept promise carries the merged wording, so no distinct obligation disappears from view
+        extra = "" if r["text"].lower() == orig[k["id"]].lower() else f" | also: {r['text']}"
+        db.ex("UPDATE promises SET merged=COALESCE(merged,0)+1, text=substr(text || ?, 1, 900) WHERE id=?",
+              extra, k["id"])
+        k = dict(k) | {"text": (k["text"] + extra)[:900]}
+        kept = [k if x["id"] == k["id"] else x for x in kept]
+        out.append((r["id"], k["id"]))
+    if out:
+        db.audit("aetheris", "promise_collapse", ", ".join(f"#{a}->#{b}" for a, b in out)[:500])
+    return out
+
+
+def settle_linked_promises() -> tuple[list[str], list[int]]:
+    """Promises linked to a worker are settled when it finishes: retired/stopped, or a newer finished turn whose
+    result says DONE. Vague captured promises with no link expire quietly. -> (review lines for the brain to tell
+    the owner once, expired ids)."""
+    now = time.time()
+    lines, expired = [], []
+    for p in db.q("SELECT * FROM promises WHERE status='open'"):
+        if p["worker_id"]:
+            w = db.one("SELECT * FROM workers WHERE id=?", p["worker_id"])
+            if not w:
+                continue
+            res = " ".join((w["last_result"] or "").split())
+            finished = w["status"] in ("stopped", "gone") or (
+                (w["turns"] or 0) > (p["link_turns"] or 0) and re.match(r"\W*DONE\b", res or "", re.I))
+            if finished:
+                ev = f"worker {w['id']} {w['status']} after {w['turns']} turns; last result: {res[-300:] or '(none)'}"
+                promise_resolve(p["id"], "auto: " + ev, "done")
+                lines.append(f"promise P{p['id']} \"{p['text'][:160]}\" was linked to {w['id']}, which finished "
+                             f"({ev}). Check that result and tell the owner the outcome ONCE in the DM (it is "
+                             "resolved; no further follow-up for it)")
+        elif p["auto"] and not p["project"] and not p["due_ts"] and \
+                now - (p["touched"] or p["created"] or now) > float(config.get("promises.vague_expire_hours") or 6) * 3600:
+            promise_resolve(p["id"], "auto: vague, no linked work, no activity", "expired")
+            expired.append(p["id"])
+    return lines, expired
 
 
 def promise_resolve(pid: int, note: str = "", status: str = "done") -> bool:
@@ -121,15 +216,19 @@ def promise_line(r) -> str:
     return f"P{r['id']} {r['text']}{due} [open {age} min, nagged {r['nags']}x]"
 
 
-def capture_promises(reply: str, source: str) -> list[int]:
-    """Record every 'I'll report back / let you know / DM you when...' sentence in a reply as a promise."""
+def capture_promises(reply: str, source: str, worker_id: str | None = None) -> list[int]:
+    """Record every 'I'll report back / let you know / DM you when...' sentence in a reply as a promise, linked to
+    the worker the turn dealt with (settled when it finishes) and merged with a similar open one."""
     if not config.get("promises.capture"):
         return []
     out = []
     for m in PROMISE_RX.finditer(reply or ""):
         s = m.group(0).strip()
         if len(s) > 12:
-            out.append(promise_add(s, None, source))
+            pid = promise_add(s, None, source, auto=True,
+                              worker_id=worker_id if config.get("promises.link_workers", True) else None)
+            if pid not in out:
+                out.append(pid)
     return out
 
 
@@ -613,6 +712,17 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
 
     # ---- promises: reviewed when due/stale (backoff), or at once when their project changed; escalated when
     # nagged repeatedly. Each line carries the linked project's LIVE state, so the brain checks instead of guessing.
+    if act:
+        try:
+            for old, keep in collapse_duplicate_promises():
+                a.actions.append(f"merged duplicate promise P{old} into P{keep}")
+            done_lines, expired = settle_linked_promises()
+            a.review += done_lines
+            if expired:
+                a.actions.append(f"expired {len(expired)} vague promise(s) with no linked work: "
+                                 + ", ".join(f"P{i}" for i in expired))
+        except Exception:
+            log.exception("promise housekeeping failed")
     psig = db.kv_get("promise_sigs", {}) or {}
     for p in open_promises():
         proj = threads.canonical(p["project"]) if p["project"] else _project_of(p["text"], by.keys())

@@ -86,6 +86,9 @@ behaviour:                         # the generic rules, enforced in code where p
   redact_outbound: true            # code: secret-looking strings are scrubbed from everything posted to Discord
   one_agent_per_repo: true
   autoanswer_from_memory: true     # worker questions clearly settled by stored facts/grants are answered for you
+  question_triage: true            # code: every worker question is triaged first; answered from memories, config,
+                                   # defaults and your past answers when it is within the assistant's authority,
+                                   # only owner-only decisions (money, accounts, taste, irreversible/outward) reach you
   question_redeliver_minutes: 30   # an unanswered worker question is sent to you again after this long
   question_redeliver_max: 3        # ...at most this many times (urgent/critical: every 15 min, 4 times)
 
@@ -116,6 +119,13 @@ promises:                          # "I'll report back" is tracked until deliver
   stale_minutes: 30                # an open promise with no due time is reviewed after this long
   nag_every_minutes: 60
   escalate_after_nags: 2           # then the review demands: resolve with evidence, act, or ask the owner
+  dedupe_window_minutes: 240       # code: a similar open promise from the same conversation/project/worker made
+                                   # within this window is merged into the existing one, not added again
+  dedupe_similarity: 0.5           # word-overlap (Jaccard) at or above which two promises count as the same
+  link_workers: true               # code: captured promises are linked to the worker active in that turn and
+                                   # resolved (with evidence) when it finishes: DONE, exited or retired
+  vague_expire_hours: 6            # captured promises with no worker/project link and no activity expire quietly
+  cleanup_on_startup: true         # collapse duplicate open promises once at startup (idempotent, audited)
 
 memory:
   note_default_ttl_hours: 72       # notes without an expiry lapse after this (facts, prefs and grants never do)

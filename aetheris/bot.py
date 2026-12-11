@@ -1040,7 +1040,7 @@ class AetherisBot(discord.Client, Sink):
         if auto:
             api.answer_question(qid, auto, by="aetheris")
             if t:
-                for part in chunks(f"❓ {r['question']}\n-# Answered from memory: **{auto}** (reply here to override)"):
+                for part in chunks(f"❓ {r['question']}\n-# Answered by {NAME} (triage): **{auto}** (reply here to override)"):
                     await t.send(part)
             return
         if t:

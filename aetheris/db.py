@@ -47,8 +47,11 @@ CREATE TABLE IF NOT EXISTS community_reports (
 );  -- status: queued | dispatched | attached | duplicate
 CREATE TABLE IF NOT EXISTS promises (
   id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, project TEXT, due_ts REAL, created REAL,
-  source TEXT, status TEXT DEFAULT 'open', last_review REAL, nags INTEGER DEFAULT 0, done_ts REAL, note TEXT
-);  -- things the assistant told the owner it would do later; status: open | done | dropped
+  source TEXT, status TEXT DEFAULT 'open', last_review REAL, nags INTEGER DEFAULT 0, done_ts REAL, note TEXT,
+  worker_id TEXT, link_turns INTEGER, auto INTEGER DEFAULT 0, merged INTEGER DEFAULT 0, touched REAL
+);  -- things the assistant told the owner it would do later; status: open | done | dropped | expired | merged
+--   auto: captured from reply text (not the promise tool); worker_id/link_turns: the worker active when it
+--   was made (resolved when that worker finishes); merged: duplicates folded in; touched: last made/merged
 """
 
 _conn: sqlite3.Connection | None = None
@@ -66,6 +69,7 @@ def conn() -> sqlite3.Connection:
         _conn.execute("PRAGMA synchronous=NORMAL")
         _migrate(_conn)
         _conn.executescript(SCHEMA)
+        _add_columns(_conn)
     return _conn
 
 
@@ -80,6 +84,21 @@ def _migrate(c: sqlite3.Connection, renames: dict | None = None) -> None:
         for old, new in (renames.get("kv_prefixes") or {}).items():
             for (k,) in c.execute("SELECT k FROM kv WHERE substr(k, 1, ?) = ?", (len(old), old)).fetchall():
                 c.execute("UPDATE OR IGNORE kv SET k=? WHERE k=?", (new + k[len(old):], k))
+
+
+# columns added after a table first shipped: (table, column, type). CREATE TABLE IF NOT EXISTS never adds them.
+ADDED_COLUMNS = [
+    ("promises", "worker_id", "TEXT"), ("promises", "link_turns", "INTEGER"),
+    ("promises", "auto", "INTEGER DEFAULT 0"), ("promises", "merged", "INTEGER DEFAULT 0"),
+    ("promises", "touched", "REAL"), ("questions", "answered_by", "TEXT"),
+]
+
+
+def _add_columns(c: sqlite3.Connection) -> None:
+    for table, col, typ in ADDED_COLUMNS:
+        have = {r[1] for r in c.execute(f'PRAGMA table_info("{table}")')}
+        if col not in have:
+            c.execute(f'ALTER TABLE "{table}" ADD COLUMN {col} {typ}')
 
 
 def q(sql: str, *args) -> list[sqlite3.Row]:
