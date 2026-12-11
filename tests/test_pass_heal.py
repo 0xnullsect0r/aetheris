@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import db, pass_vault  # noqa: E402
+from aetheris import db, pass_vault  # noqa: E402
 
 # Fake pass-cli. Modes (file $HOME/mode):
 #   ok        everything works
@@ -50,8 +50,8 @@ def sandbox(mode: str, backups: int = 0) -> Path:
     (h / "bin/pass-cli").write_text(FAKE)
     (h / "bin/pass-cli").chmod(0o755)
     (h / "mode").write_text(mode)
-    (h / ".config/jarvis").mkdir(parents=True)
-    (h / ".config/jarvis/pass.env").write_text("PROTON_PASS_AGENT_TOKEN=pst_x::y\nPROTON_PASS_AGENT_EXPIRES=2099-01-01\n")
+    (h / ".config/aetheris").mkdir(parents=True)
+    (h / ".config/aetheris/pass.env").write_text("PROTON_PASS_AGENT_TOKEN=pst_x::y\nPROTON_PASS_AGENT_EXPIRES=2099-01-01\n")
     s = h / ".local/share/proton-pass-cli/.session"
     s.mkdir(parents=True)
     (s / "pass-cli.db").write_text("old")

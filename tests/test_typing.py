@@ -8,8 +8,8 @@ import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
-from jarvis import bot as bot_mod, config, voice  # noqa: E402
-from jarvis.brain import brain  # noqa: E402
+from aetheris import bot as bot_mod, config, voice  # noqa: E402
+from aetheris.brain import brain  # noqa: E402
 
 
 class Chan:
@@ -40,7 +40,7 @@ class Chan:
 
 
 def make_bot():
-    b = bot_mod.JarvisBot.__new__(bot_mod.JarvisBot)
+    b = bot_mod.AetherisBot.__new__(bot_mod.AetherisBot)
     b._seen_msgs, b._wacks, b._inflight, b._recovered = {}, {}, {}, set()
     b._connection = types.SimpleNamespace(user=types.SimpleNamespace(id=1))
     b.community = types.SimpleNamespace(is_watched=lambda g: False, observe=lambda m: None)

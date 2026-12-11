@@ -8,7 +8,7 @@ from aiohttp import web
 
 from . import config, db, jobs, ssh_access, sunshine as _sun
 
-log = logging.getLogger("jarvis.api")
+log = logging.getLogger("aetheris.api")
 _events: dict[str, asyncio.Event] = {}
 
 
@@ -24,16 +24,26 @@ def answer_question(qid: str, answer: str, by: str = "owner") -> bool:
     return True
 
 
+def token_ok(headers) -> bool:
+    """X-Aetheris-Token, or any X-<name>-Token header: workers started before a rename of the assistant keep
+    their API access until they restart. Constant-time compare."""
+    import hmac
+    for k, v in headers.items():
+        if k.lower().startswith("x-") and k.lower().endswith("-token") and hmac.compare_digest(v, config.API_TOKEN):
+            return True
+    return False
+
+
 @web.middleware
 async def _auth(request: web.Request, handler):
-    if config.API_TOKEN and request.headers.get("X-Jarvis-Token") != config.API_TOKEN:
+    if config.API_TOKEN and not token_ok(request.headers):
         return web.json_response({"error": "unauthorized"}, status=401)
     return await handler(request)
 
 
 def make_app(bot) -> web.Application:
     if config.API_HOST not in ("127.0.0.1", "localhost") and not config.API_TOKEN:
-        raise SystemExit("JARVIS_API_TOKEN is required when the API is not bound to loopback")
+        raise SystemExit("AETHERIS_API_TOKEN is required when the API is not bound to loopback")
     app = web.Application(middlewares=[_auth])
 
     async def ask(req: web.Request):

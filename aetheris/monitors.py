@@ -7,7 +7,7 @@ import aiohttp
 
 from . import config, db, host
 
-log = logging.getLogger("jarvis.monitors")
+log = logging.getLogger("aetheris.monitors")
 
 
 def sites() -> dict[str, str]:

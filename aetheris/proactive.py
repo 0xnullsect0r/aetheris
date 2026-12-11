@@ -23,7 +23,7 @@ import time
 from . import availability as av
 from . import config, db, host, prompts, ssh_access, threads
 
-log = logging.getLogger("jarvis.proactive")
+log = logging.getLogger("aetheris.proactive")
 P = lambda k: config.get(f"proactive.{k}")  # noqa: E731
 
 TICK_S = int(60 * float(P("tick_minutes") or 10))
@@ -62,7 +62,7 @@ def promise_add(text: str, due_ts: float | None = None, source: str = "", projec
         return dup["id"]
     pid = db.ex("INSERT INTO promises(text,project,due_ts,created,source) VALUES(?,?,?,?,?)",
                 text, project, due_ts, time.time(), source)
-    db.audit("jarvis", "promise", f"#{pid}: {text}")
+    db.audit("aetheris", "promise", f"#{pid}: {text}")
     return pid
 
 
@@ -71,7 +71,7 @@ def promise_resolve(pid: int, note: str = "", status: str = "done") -> bool:
     if not r or r["status"] != "open":
         return False
     db.ex("UPDATE promises SET status=?, done_ts=?, note=? WHERE id=?", status, time.time(), note[:500], pid)
-    db.audit("jarvis", f"promise_{status}", f"#{pid}: {note[:300]}")
+    db.audit("aetheris", f"promise_{status}", f"#{pid}: {note[:300]}")
     return True
 
 
@@ -105,7 +105,7 @@ def mark_project(project: str, state: str, note: str = "") -> str:
     ps = db.kv_get("project_state", {}) or {}
     ps[key] = {"state": state, "ts": time.time(), "note": note[:300], "sig": _sig(key)}
     db.kv_set("project_state", ps)
-    db.audit("jarvis", "project_mark", f"{key}: {state} {note[:200]}")
+    db.audit("aetheris", "project_mark", f"{key}: {state} {note[:200]}")
     return key
 
 
@@ -294,7 +294,7 @@ async def _resume(w, why: str, a: Audit, manager) -> bool:
     interrupted = db.kv_get("interrupted_workers", {}) or {}
     if interrupted.pop(w.id, None) is not None:
         db.kv_set("interrupted_workers", interrupted)
-    db.audit("jarvis", "auto_resume", f"{w.id} ({w.project}): {why}")
+    db.audit("aetheris", "auto_resume", f"{w.id} ({w.project}): {why}")
     a.actions.append(f"resumed {w.id} ({threads.title(w.project)}): {why}")
     return True
 
@@ -346,11 +346,11 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         deliberate = (db.kv_get("last_deliberate_stop", 0) or 0) > snap.get("ts", 0)
         if deliberate:
             causes.append("a deliberate stop (/stop or workers stop)")
-        cause = "; ".join(causes) or "unknown (they exited together; see journalctl --user -u jarvis)"
+        cause = "; ".join(causes) or "unknown (they exited together; see journalctl --user -u aetheris)"
         msg = f"mass stop: {len(dropped)} workers stopped at once ({', '.join(dropped)}). Root cause: {cause}"
         log.warning(msg)
         if act:
-            db.audit("jarvis", "mass_stop", msg)
+            db.audit("aetheris", "mass_stop", msg)
         a.alerts.append(msg)
         if act and not deliberate:
             for wid in dropped:

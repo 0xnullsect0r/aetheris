@@ -2,13 +2,13 @@
 
 Two files, both outside the code:
 - config.yaml: who the owner is, the persona, machines, features. Nothing secret.
-  Looked up at $JARVIS_CONFIG, then ~/.config/jarvis/config.yaml, then ./config.yaml.
+  Looked up at $AETHERIS_CONFIG, then ~/.config/aetheris/config.yaml, then ./config.yaml.
 - .env: secrets only (API keys, tokens, Discord IDs), as KEY=VALUE lines, chmod 600.
-  Looked up at $JARVIS_ENV, then ~/.config/jarvis/jarvis.env, then ./.env.
+  Looked up at $AETHERIS_ENV, then ~/.config/aetheris/aetheris.env, then ./.env.
 
 Precedence: built-in DEFAULTS < config.yaml < environment variables (see ENV_OVERRIDES).
 Nothing owner-specific lives in the code: a fresh clone runs with only these two files.
-CLI for shell scripts: `python -m jarvis.config get deploy.target` prints one value.
+CLI for shell scripts: `python -m aetheris.config get deploy.target` prints one value.
 """
 from __future__ import annotations
 
@@ -27,9 +27,10 @@ DEFAULT_VITAL = (r"\b(bank|credit|card|paypal|venmo|stripe|coinbase|crypto|walle
 
 DEFAULTS: dict = {
     "assistant": {
-        "name": "Jarvis",
+        "name": "Aetheris",
+        "full_name": "Aetheris Orchestrator",
         "persona": ("a calm, dry, capable British butler-engineer: brief, warm, a little wry, never fawning"),
-        "wake_word": "jarvis",
+        "wake_word": "aetheris",
     },
     "owner": {
         "name": "the owner",
@@ -41,9 +42,9 @@ DEFAULTS: dict = {
     # system prompt verbatim ({owner}, {name}, {workstation} are substituted).
     "environment": {"description": "", "standing_rules": []},
     "discord": {
-        "category": "Jarvis",
+        "category": "Aetheris",
         "channels": {"inbox": "inbox", "projects": "projects", "audit": "audit"},
-        "voice_channel": "Jarvis Voice",
+        "voice_channel": "Aetheris Voice",
         "bridged_channels": [],        # channel ids owned by another bridge: only wake-word messages reach the brain
         "quiet_dm": True,              # DM/#inbox: typing indicator only, no status lines or reactions
         "typing_every": 8,             # DM/#inbox: re-trigger the typing indicator this often (seconds, < 10)
@@ -52,12 +53,15 @@ DEFAULTS: dict = {
         # {name} = assistant name, {time} = Discord timestamp rendered in the reader's time zone.
         "reply_footer": "-# ──────  {name} · {time}",
     },
+    # Discord identity, applied on startup when changed: username / nickname text, avatar / server_icon = image
+    # path or https URL. Empty = leave as is.
+    "branding": {"username": "", "nickname": None, "avatar": "", "server_icon": ""},
     "models": {"brain": "claude-sonnet-5-5", "small": "claude-haiku-5-5", "effort": "low", "max_tool_rounds": 14},
     "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},
     "workers": {
         "host": "",                    # ssh alias of the machine that runs Claude Code workers; "" = this one
         "host_label": "the workstation",
-        "remote_dir": "~/jarvis",      # Jarvis checkout on the worker host (its venv runs the worker MCP)
+        "remote_dir": "~/aetheris",      # Aetheris checkout on the worker host (its venv runs the worker MCP)
         "claude_bin": "~/.local/bin/claude",
         "model": "opus",
         "project_roots": ["~", "~/Projects"],
@@ -99,14 +103,26 @@ DEFAULTS: dict = {
         "archive_dir": "~/archive/threads",
         "families": [],                # [{pattern: regex, key: slug, title: "Display Name"}]
     },
-    "voice": {"enabled": True, "tts_voice": "bm_george", "stt_model": "small.en",
-              "greeting": "Hello, {owner}. I'm listening."},
-    "ssh": {"enabled": False, "key": "~/.ssh/jarvis_master", "hosts": {}},
+    "voice": {
+        "enabled": True,
+        "tts_provider": "kokoro",      # kokoro (free, local) | elevenlabs (ELEVENLABS_API_KEY)
+        "tts_voice": "bm_george",      # Kokoro voice
+        "elevenlabs": {"voice_id": "JBFqnCBsd6RMkjVDRZzb", "model": "eleven_flash_v2_5", "voice_settings": {}},
+        "stt_provider": "faster-whisper",  # faster-whisper (free, local) | deepgram (DEEPGRAM_API_KEY) | openai (OPENAI_API_KEY)
+        "stt_model": "small.en",       # faster-whisper model
+        "deepgram": {"model": "nova-3"},
+        "openai": {"model": "gpt-4o-mini-transcribe"},
+        "language": "en",
+        "stt_cleanup": False,          # Wispr Flow-style dictation polish of transcripts with the small model
+        "fallback_local": True,        # an API provider that fails falls back to the local engine
+        "greeting": "Hello, {owner}. I'm listening.",
+    },
+    "ssh": {"enabled": False, "key": "~/.ssh/aetheris_master", "hosts": {}},
     "proxmox": {"enabled": False, "description": "", "verify_tls": False},
     "sunshine": {"enabled": False, "api_url": "https://localhost:47990", "user": "sunshine",
                  "password_file": "~/.config/sunshine/password.txt",
                  "units": ["app-dev.lizardbyte.app.Sunshine", "sunshine"]},
-    "secrets_vault": {"provider": "none", "env_file": "~/.config/jarvis/pass.env", "vital_pattern": DEFAULT_VITAL},
+    "secrets_vault": {"provider": "none", "env_file": "~/.config/aetheris/pass.env", "vital_pattern": DEFAULT_VITAL},
     "monitors": {"enabled": True, "interval_minutes": 15, "sites": {}, "disks": {}},
     "community_watch": {
         "enabled": False,
@@ -124,7 +140,7 @@ DEFAULTS: dict = {
         "strong_regex": "",
         "builder_rules": [],
     },
-    "self_evolve": {"enabled": False, "repo": "~/jarvis-src", "deploy_command": "bash deploy/self-deploy.sh",
+    "self_evolve": {"enabled": False, "repo": "~/aetheris-src", "deploy_command": "bash deploy/self-deploy.sh",
                     "notes": ""},
     "recall": {"enabled": True, "remote_export": True, "threads": 4},
     "deploy": {"target": "", "api_url": "", "wait_seconds": 900},
@@ -133,27 +149,29 @@ DEFAULTS: dict = {
 
 # env var -> (dotted key, type). Kept so existing .env files keep working.
 ENV_OVERRIDES = {
-    "JARVIS_TZ": ("owner.timezone", str),
-    "JARVIS_BRAIN_MODEL": ("models.brain", str),
-    "JARVIS_SMALL_MODEL": ("models.small", str),
-    "JARVIS_DAILY_CAP_USD": ("budget.daily_usd", float),
-    "JARVIS_MONTHLY_CAP_USD": ("budget.monthly_usd", float),
-    "JARVIS_CLAUDE_BIN": ("workers.claude_bin", str),
-    "JARVIS_WORKER_MODEL": ("workers.model", str),
-    "JARVIS_WORKER_HOST": ("workers.host", str),
-    "JARVIS_REMOTE_DIR": ("workers.remote_dir", str),
-    "JARVIS_API_HOST": ("api.host", str),
-    "JARVIS_API_PORT": ("api.port", int),
-    "JARVIS_WORKER_API_URL": ("api.worker_url", str),
-    "JARVIS_VOICE": ("voice.enabled", lambda v: v == "1" or v.lower() == "true"),
-    "JARVIS_TTS_VOICE": ("voice.tts_voice", str),
-    "JARVIS_STT_MODEL": ("voice.stt_model", str),
-    "JARVIS_IGNORE_CHANNELS": ("discord.bridged_channels", lambda v: [int(x) for x in v.split(",") if x.strip()]),
-    "JARVIS_ARCHIVE": ("threads.archive_dir", str),
-    "JARVIS_THREAD_IDLE_HOURS": ("threads.idle_hours", float),
-    "JARVIS_THREAD_STOPPED_HOURS": ("threads.stopped_hours", float),
-    "JARVIS_RECALL_THREADS": ("recall.threads", int),
-    "JARVIS_DEPLOY_TARGET": ("deploy.target", str),
+    "AETHERIS_TZ": ("owner.timezone", str),
+    "AETHERIS_BRAIN_MODEL": ("models.brain", str),
+    "AETHERIS_SMALL_MODEL": ("models.small", str),
+    "AETHERIS_DAILY_CAP_USD": ("budget.daily_usd", float),
+    "AETHERIS_MONTHLY_CAP_USD": ("budget.monthly_usd", float),
+    "AETHERIS_CLAUDE_BIN": ("workers.claude_bin", str),
+    "AETHERIS_WORKER_MODEL": ("workers.model", str),
+    "AETHERIS_WORKER_HOST": ("workers.host", str),
+    "AETHERIS_REMOTE_DIR": ("workers.remote_dir", str),
+    "AETHERIS_API_HOST": ("api.host", str),
+    "AETHERIS_API_PORT": ("api.port", int),
+    "AETHERIS_WORKER_API_URL": ("api.worker_url", str),
+    "AETHERIS_VOICE": ("voice.enabled", lambda v: v == "1" or v.lower() == "true"),
+    "AETHERIS_TTS_VOICE": ("voice.tts_voice", str),
+    "AETHERIS_STT_MODEL": ("voice.stt_model", str),
+    "AETHERIS_TTS_PROVIDER": ("voice.tts_provider", str),
+    "AETHERIS_STT_PROVIDER": ("voice.stt_provider", str),
+    "AETHERIS_IGNORE_CHANNELS": ("discord.bridged_channels", lambda v: [int(x) for x in v.split(",") if x.strip()]),
+    "AETHERIS_ARCHIVE": ("threads.archive_dir", str),
+    "AETHERIS_THREAD_IDLE_HOURS": ("threads.idle_hours", float),
+    "AETHERIS_THREAD_STOPPED_HOURS": ("threads.stopped_hours", float),
+    "AETHERIS_RECALL_THREADS": ("recall.threads", int),
+    "AETHERIS_DEPLOY_TARGET": ("deploy.target", str),
 }
 
 
@@ -214,9 +232,9 @@ def load(config_file: Path | None = None) -> dict:
     return merged
 
 
-ENV_FILE = _first(os.environ.get("JARVIS_ENV"), HOME / ".config/jarvis/jarvis.env", Path.cwd() / ".env")
+ENV_FILE = _first(os.environ.get("AETHERIS_ENV"), HOME / ".config/aetheris/aetheris.env", Path.cwd() / ".env")
 _load_env(ENV_FILE)
-CONFIG_FILE = _first(os.environ.get("JARVIS_CONFIG"), HOME / ".config/jarvis/config.yaml",
+CONFIG_FILE = _first(os.environ.get("AETHERIS_CONFIG"), HOME / ".config/aetheris/config.yaml",
                      Path.cwd() / "config.yaml")
 C: dict = load()
 
@@ -259,9 +277,9 @@ def possessive(name: str) -> str:
 
 
 # ---- paths and secrets (secrets come only from the environment / .env)
-DATA = Path(os.environ.get("JARVIS_DATA", HOME / ".local/share/jarvis")).expanduser()
+DATA = Path(os.environ.get("AETHERIS_DATA", HOME / ".local/share/aetheris")).expanduser()
 DATA.mkdir(parents=True, exist_ok=True)
-DB_PATH = DATA / "jarvis.db"
+DB_PATH = DATA / "aetheris.db"
 MODELS = DATA / "models"
 WORK = DATA / "work"  # per-worker scratch: mcp configs, logs
 WORK.mkdir(parents=True, exist_ok=True)
@@ -291,22 +309,22 @@ WORKER_MODEL = get("workers.model")
 
 API_HOST = get("api.host")
 API_PORT = int(get("api.port"))
-API_TOKEN = os.environ.get("JARVIS_API_TOKEN", "")            # required when API_HOST is not loopback
+API_TOKEN = os.environ.get("AETHERIS_API_TOKEN", "")            # required when API_HOST is not loopback
 WORKER_API_URL = get("api.worker_url") or ""                  # how workers reach this API
 
 
 def _remote_home(remote_dir: str) -> str:
-    """Home directory on the worker host. JARVIS_REMOTE_HOME wins; else the parent of an absolute remote_dir."""
-    if os.environ.get("JARVIS_REMOTE_HOME"):
-        return os.environ["JARVIS_REMOTE_HOME"]
+    """Home directory on the worker host. AETHERIS_REMOTE_HOME wins; else the parent of an absolute remote_dir."""
+    if os.environ.get("AETHERIS_REMOTE_HOME"):
+        return os.environ["AETHERIS_REMOTE_HOME"]
     if remote_dir.startswith("/"):
         return str(Path(remote_dir).parent)
     return str(HOME)
 
 
-_rd = get("workers.remote_dir") or "~/jarvis"
+_rd = get("workers.remote_dir") or "~/aetheris"
 REMOTE_HOME = _remote_home(_rd)
-REMOTE_JARVIS_DIR = REMOTE_HOME + _rd[1:] if _rd.startswith("~") else _rd
+REMOTE_AETHERIS_DIR = REMOTE_HOME + _rd[1:] if _rd.startswith("~") else _rd
 
 
 def work_home() -> str:
@@ -350,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if argv and argv[0] == "check":
         return check()
-    print("usage: python -m jarvis.config get <dotted.key> | show | check", file=sys.stderr)
+    print("usage: python -m aetheris.config get <dotted.key> | show | check", file=sys.stderr)
     return 2
 
 
@@ -365,7 +383,7 @@ def check() -> int:
     except Exception:
         problems.append(f"owner.timezone {get('owner.timezone')!r} is not a valid IANA zone")
     if API_HOST not in ("127.0.0.1", "localhost") and not API_TOKEN:
-        problems.append("api.host is not loopback, so JARVIS_API_TOKEN must be set")
+        problems.append("api.host is not loopback, so AETHERIS_API_TOKEN must be set")
     for name, h in (get("ssh.hosts") or {}).items():
         if not isinstance(h, dict) or not h.get("address"):
             problems.append(f"ssh.hosts.{name} needs at least an address")

@@ -8,7 +8,7 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import brain as brain_mod, host, jobs, llm  # noqa: E402
+from aetheris import brain as brain_mod, host, jobs, llm  # noqa: E402
 
 
 def run(c):
@@ -65,7 +65,7 @@ def test_explicit_background_and_cancel():
 
 
 def test_recover_marks_lost():
-    from jarvis import db
+    from aetheris import db
     jobs._ensure_table()
     db.ex("INSERT INTO jobs(id,kind,label,conv_key,status,output,created) VALUES('jdead','ssh','x','main','running','',0)")
     jobs.recover()

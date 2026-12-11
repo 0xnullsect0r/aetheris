@@ -10,7 +10,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 CONFIG = """
-assistant: {name: Jarvis}
+assistant: {name: Aetheris}
 owner: {name: Alex, timezone: America/Los_Angeles}
 workers: {host_label: the workstation}
 discord: {bridged_channels: [4242]}
@@ -35,15 +35,15 @@ community_watch:
 self_evolve: {enabled: true}
 """
 
-if not os.environ.get("JARVIS_TEST_SETUP"):
-    os.environ["JARVIS_TEST_SETUP"] = "1"
-    tmp = Path(tempfile.mkdtemp(prefix="jarvis-test-"))
+if not os.environ.get("AETHERIS_TEST_SETUP"):
+    os.environ["AETHERIS_TEST_SETUP"] = "1"
+    tmp = Path(tempfile.mkdtemp(prefix="aetheris-test-"))
     (tmp / "config.yaml").write_text(CONFIG)
-    os.environ["JARVIS_CONFIG"] = str(tmp / "config.yaml")
-    os.environ["JARVIS_ENV"] = "/nonexistent"
-    os.environ.setdefault("JARVIS_DATA", tempfile.mkdtemp())
-    os.environ.setdefault("JARVIS_ARCHIVE", tempfile.mkdtemp())
-    os.environ.setdefault("JARVIS_TRANSCRIPTS", tempfile.mkdtemp())
-    os.environ.update(DISCORD_GUILD_ID="1", DISCORD_OWNER_ID="9", JARVIS_WORKER_HOST="", DISCORD_APP_ID="1234")
-    for k in ("JARVIS_API_HOST", "JARVIS_WORKER_API_URL", "JARVIS_REMOTE_DIR", "JARVIS_IGNORE_CHANNELS"):
+    os.environ["AETHERIS_CONFIG"] = str(tmp / "config.yaml")
+    os.environ["AETHERIS_ENV"] = "/nonexistent"
+    os.environ.setdefault("AETHERIS_DATA", tempfile.mkdtemp())
+    os.environ.setdefault("AETHERIS_ARCHIVE", tempfile.mkdtemp())
+    os.environ.setdefault("AETHERIS_TRANSCRIPTS", tempfile.mkdtemp())
+    os.environ.update(DISCORD_GUILD_ID="1", DISCORD_OWNER_ID="9", AETHERIS_WORKER_HOST="", DISCORD_APP_ID="1234")
+    for k in ("AETHERIS_API_HOST", "AETHERIS_WORKER_API_URL", "AETHERIS_REMOTE_DIR", "AETHERIS_IGNORE_CHANNELS"):
         os.environ.pop(k, None)

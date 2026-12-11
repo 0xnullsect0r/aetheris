@@ -12,17 +12,17 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import brain as brain_mod, config, db, prompts, ssh_access  # noqa: E402
+from aetheris import brain as brain_mod, config, db, prompts, ssh_access  # noqa: E402
 
 
 def test_yaml_overrides_defaults_and_env_overrides_yaml():
     f = Path(tempfile.mkdtemp()) / "c.yaml"
     f.write_text("owner: {name: Sam}\nbudget: {daily_usd: 2}\nworkers: {model: sonnet}\n")
-    os.environ["JARVIS_WORKER_MODEL"] = "haiku"
+    os.environ["AETHERIS_WORKER_MODEL"] = "haiku"
     try:
         c = config.load(f)
     finally:
-        del os.environ["JARVIS_WORKER_MODEL"]
+        del os.environ["AETHERIS_WORKER_MODEL"]
     assert c["owner"]["name"] == "Sam" and c["owner"]["timezone"] == "America/Los_Angeles"  # merged, not replaced
     assert c["budget"]["daily_usd"] == 2 and c["budget"]["monthly_usd"] == 50
     assert c["workers"]["model"] == "haiku"  # env wins
@@ -38,14 +38,14 @@ def test_defaults_are_generic():
 
 def test_render_and_possessive():
     assert config.render("{owner_possessive} {name} on {workstation}, {Owner}") == \
-        "Alex's Jarvis on the workstation, Alex"
+        "Alex's Aetheris on the workstation, Alex"
     assert config.possessive("Chris") == "Chris'"
     assert config.render("{unknown} {owner}") == "{unknown} Alex"
 
 
 def test_system_prompt_is_built_from_config():
     s = prompts.system_prompt()
-    assert s.startswith("You are Jarvis, Alex's personal orchestrator agent")
+    assert s.startswith("You are Aetheris Orchestrator, Alex's personal orchestrator agent (\"Aetheris\" for short)")
     for rule in ("HARD RULE: never leave Alex waiting", "Proactive", "memory action=promise", "Memory lifetimes",
                  "One agent per repository", "Never paste secrets", "lapses after 72 hours"):
         assert rule in s, rule
@@ -90,7 +90,7 @@ def test_note_default_lifetime():
 
 
 def test_outbound_redaction():
-    from jarvis import bot
+    from aetheris import bot
     t = "token ghp_abcdefghijklmnopqrstuvwxyz0123456789 and https://u:pw12345@x.example/ and commit 3f9a2b1"
     out = "\n".join(bot.chunks(t))
     assert "ghp_" not in out and "pw12345" not in out and "3f9a2b1" in out

@@ -8,7 +8,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import brain as brain_mod, llm, threads, transcripts  # noqa: E402
+from aetheris import brain as brain_mod, llm, threads, transcripts  # noqa: E402
 
 PASTE = "BEGINPASTE " + ("lorem ipsum dolor sit amet " * 800) + " ENDPASTE"  # ~21 KB, one line
 

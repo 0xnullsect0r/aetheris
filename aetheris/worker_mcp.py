@@ -1,13 +1,13 @@
-"""Stdio MCP server loaded into every Claude Code worker. It talks to the Jarvis HTTP API.
+"""Stdio MCP server loaded into every Claude Code worker. It talks to the Aetheris HTTP API.
 
 Tools:
   ask_human(question, options, urgency)  - blocks until the owner (or the brain, from memory) answers
   tell_owner(message, urgency)           - a progress note / heads-up, does not block
   ssh / sunshine / job_status            - the owner's machines, the stream host, background ssh jobs
-  jarvis_status                          - read-only proactive audit (projects, workers, hosts, promises)
+  aetheris_status                          - read-only proactive audit (projects, workers, hosts, promises)
   archive_search / memory_search         - the archive and long-term memory
-Owner and assistant names come from JARVIS_OWNER / JARVIS_NAME (set by the brain in the MCP config), so this
-process needs no config file on the worker host. ssh/sunshine are only listed when JARVIS_MCP_FEATURES has them.
+Owner and assistant names come from AETHERIS_OWNER / AETHERIS_NAME (set by the brain in the MCP config), so this
+process needs no config file on the worker host. ssh/sunshine are only listed when AETHERIS_MCP_FEATURES has them.
 """
 import json
 import os
@@ -16,17 +16,17 @@ import urllib.request
 
 from mcp.server.mcpserver import MCPServer
 
-API = os.environ.get("JARVIS_API_URL") or f"http://127.0.0.1:{os.environ.get('JARVIS_API_PORT', '8787')}"
-TOKEN = os.environ.get("JARVIS_API_TOKEN", "")
-HDRS = {"Content-Type": "application/json", **({"X-Jarvis-Token": TOKEN} if TOKEN else {})}
-WORKER_ID = os.environ.get("JARVIS_WORKER_ID", "unknown")
-OWNER = os.environ.get("JARVIS_OWNER", "the owner")
-NAME = os.environ.get("JARVIS_NAME", "Jarvis")
-FEATURES = set(filter(None, os.environ.get("JARVIS_MCP_FEATURES", "").split(",")))
+API = os.environ.get("AETHERIS_API_URL") or f"http://127.0.0.1:{os.environ.get('AETHERIS_API_PORT', '8787')}"
+TOKEN = os.environ.get("AETHERIS_API_TOKEN", "")
+HDRS = {"Content-Type": "application/json", **({"X-Aetheris-Token": TOKEN} if TOKEN else {})}
+WORKER_ID = os.environ.get("AETHERIS_WORKER_ID", "unknown")
+OWNER = os.environ.get("AETHERIS_OWNER", "the owner")
+NAME = os.environ.get("AETHERIS_NAME", "Aetheris")
+FEATURES = set(filter(None, os.environ.get("AETHERIS_MCP_FEATURES", "").split(",")))
 _poss = OWNER + ("'" if OWNER.endswith("s") else "'s")
 
 server = MCPServer(
-    name="jarvis",
+    name="aetheris",
     instructions=(
         f"You are a worker run by {NAME}, {_poss} orchestrator. {OWNER} is usually not watching your terminal. "
         f"Use ask_human when you truly need a decision only {OWNER} can make (taste, money, accounts, irreversible "
@@ -82,9 +82,9 @@ def ask_human(question: str, options: list[str] | None = None, urgency: str = "n
 def ssh(host: str, command: str, timeout_seconds: int = 120, background: bool = False) -> str:
     """Run a command over SSH on one of the owner's configured machines, via the orchestrator.
 
-    host: an alias from the orchestrator's ssh.hosts config (jarvis_status lists them; unknown aliases return
+    host: an alias from the orchestrator's ssh.hosts config (aetheris_status lists them; unknown aliases return
     the list). Act carefully on production hosts. Returns combined stdout/stderr.
-    background: true runs it as a Jarvis background job and returns a job id immediately; poll job_status.
+    background: true runs it as a Aetheris background job and returns a job id immediately; poll job_status.
     """
     payload = {"host": host, "command": command, "timeout": timeout_seconds, "background": background,
                "worker_id": WORKER_ID}
@@ -93,7 +93,7 @@ def ssh(host: str, command: str, timeout_seconds: int = 120, background: bool = 
 
 @server.tool()
 def job_status(job_id: str = "", action: str = "status") -> str:
-    """Jarvis background jobs. job_id empty: list recent jobs. action: status (state + output) | cancel."""
+    """Aetheris background jobs. job_id empty: list recent jobs. action: status (state + output) | cancel."""
     return _post("/job", {"job_id": job_id, "action": action}, timeout=30)["out"]
 
 
@@ -132,7 +132,7 @@ def memory_search(query: str, source: str = "", since: str = "", until: str = ""
 
 
 @server.tool()
-def jarvis_status() -> str:
+def aetheris_status() -> str:
     """The orchestrator's proactive audit, read-only: every project and whether a worker is running, interrupted
     or idle, machine reachability, worker-host load, and the open promises owed to the owner."""
     return _post("/proactive", {}, timeout=90)["out"]

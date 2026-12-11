@@ -1,7 +1,7 @@
 """SSH reach into the owner's machines (config: ssh.hosts).
 
-The key (ssh.key, default ~/.ssh/jarvis_master) lives on the brain host and is authorized on every host.
-The brain calls run() directly; builders reach the same thing through the jarvis MCP `ssh` tool, which
+The key (ssh.key, default ~/.ssh/aetheris_master) lives on the brain host and is authorized on every host.
+The brain calls run() directly; builders reach the same thing through the aetheris MCP `ssh` tool, which
 posts to the API and runs here. Every call is logged to the audit table (and surfaced in #audit).
 """
 import asyncio
@@ -11,7 +11,7 @@ from . import config, db
 
 
 def key() -> str:
-    return str(config.local(config.get("ssh.key") or "~/.ssh/jarvis_master"))
+    return str(config.local(config.get("ssh.key") or "~/.ssh/aetheris_master"))
 
 
 def hosts() -> dict[str, tuple]:
@@ -45,7 +45,7 @@ async def run(host: str, command: str, timeout: int = 120, audit: bool = True) -
     user, addr = ent[0], ent[1]
     port = ent[2]
     if audit:  # the proactive loop's reachability probes are not logged
-        db.audit("jarvis", "ssh", f"{host}({user}@{addr}:{port}): {command[:400]}")
+        db.audit("aetheris", "ssh", f"{host}({user}@{addr}:{port}): {command[:400]}")
     argv = ["ssh", "-i", key(), "-p", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=12", f"{user}@{addr}", command]
     proc = None
@@ -76,7 +76,7 @@ async def scp_to(host: str, local_path: str, remote_path: str, timeout: int = 18
         return f"ERROR: unknown host '{host}'. Known: {known()}"
     user, addr = ent[0], ent[1]
     port = ent[2]
-    db.audit("jarvis", "scp", f"{host}: {local_path} -> {remote_path}")
+    db.audit("aetheris", "scp", f"{host}: {local_path} -> {remote_path}")
     argv = ["scp", "-i", key(), "-P", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
             local_path, f"{user}@{addr}:{shlex.quote(remote_path)}"]
     proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,

@@ -1,5 +1,5 @@
 #!/bin/bash
-# kwin-mcp for Jarvis workers started over ssh: borrow the live Plasma session's env so session_connect
+# kwin-mcp for Aetheris workers started over ssh: borrow the live Plasma session's env so session_connect
 # reaches the real desktop (session_start still makes an isolated virtual one).
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}

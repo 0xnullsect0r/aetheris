@@ -12,7 +12,7 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import bot as bot_mod, brain as brain_mod, db, llm, transcripts, workers  # noqa: E402
+from aetheris import bot as bot_mod, brain as brain_mod, db, llm, transcripts, workers  # noqa: E402
 
 B = brain_mod.brain
 
@@ -202,7 +202,7 @@ class HistChan:
 
 
 def make_bot(dm, inbox, extra=None):
-    b = bot_mod.JarvisBot.__new__(bot_mod.JarvisBot)
+    b = bot_mod.AetherisBot.__new__(bot_mod.AetherisBot)
     b._seen_msgs, b._inflight, b._recovered = {}, {}, set()
     b.ch = {"inbox": inbox.id}
     chans = {dm.id: dm, inbox.id: inbox, **(extra or {})}
@@ -222,7 +222,7 @@ def make_bot(dm, inbox, extra=None):
 
 def test_recovers_unanswered_and_cut_off_messages():
     dm = HistChan(100, [M(1)])                    # the owner wrote last in the DM: unanswered
-    inbox = HistChan(200, [M(2, author=1)])       # Jarvis answered last in #inbox: nothing to do
+    inbox = HistChan(200, [M(2, author=1)])       # Aetheris answered last in #inbox: nothing to do
     thread = HistChan(300, [M(3)])
     db.kv_set("inflight_msgs", {"3": {"ch": 300, "ts": time.time() - 60},           # cut off by restart
                                 "4": {"ch": 300, "ts": time.time() - 99999}})       # too old
@@ -262,7 +262,7 @@ def _row(**kw):
 
 
 def test_restarted_worker_with_zero_turns_resumes():
-    """Root cause of w8f48/w24b1/w6690 (rc=1 at 22:52): a worker launched before a Jarvis restart but with no
+    """Root cause of w8f48/w24b1/w6690 (rc=1 at 22:52): a worker launched before a Aetheris restart but with no
     finished turn was relaunched with --session-id (session already exists) instead of --resume."""
     assert not workers.Worker(_row()).started_once                   # brand new: --session-id
     w = workers.Worker(_row(status="running"))                       # launched before restart, 0 turns

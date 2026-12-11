@@ -14,8 +14,8 @@
                             │ ssh (or local) — host.py
             ┌───────────────▼──────────── worker host (workers.host) ─────────────────────────────┐
             │ claude -p --input-format stream-json ...   one long-lived process per worker         │
-            │   └─ MCP "jarvis" (worker_mcp.py): ask_human, tell_owner, ssh, job_status,           │
-            │      archive_search, memory_search, jarvis_status  → api.py                          │
+            │   └─ MCP "aetheris" (worker_mcp.py): ask_human, tell_owner, ssh, job_status,           │
+            │      archive_search, memory_search, aetheris_status  → api.py                          │
             │   └─ optional desktop MCP (e.g. kwin-mcp)                                            │
             └─────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -57,7 +57,7 @@ sent only if it changed.
 
 `recall.py` indexes local sources (the database, transcripts, archived threads) and, over ssh, a stdlib-only
 export from the worker host (Claude Code session logs, repo docs, git logs). Chunks are scrubbed, embedded once
-per unique text, and searched with BM25 + cosine + reciprocal-rank fusion. `jarvis-recall.timer` reindexes every
+per unique text, and searched with BM25 + cosine + reciprocal-rank fusion. `aetheris-recall.timer` reindexes every
 15 minutes at nice 19.
 
 ## Guards

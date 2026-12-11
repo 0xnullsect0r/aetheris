@@ -3,8 +3,8 @@
 
 Generic checks (always): private/tailnet IPv4 addresses (RFC 1918, 100.64/10; RFC 5737 documentation ranges are
 fine), Discord-style snowflake ids (17-20 digits), and /home/<user> paths other than placeholder users.
-Personal checks (optional): every line of the denylist file ($JARVIS_PRIVATE_TERMS, default
-~/.config/jarvis/private-terms.txt) is a case-insensitive regex that must not appear: your names, hostnames,
+Personal checks (optional): every line of the denylist file ($AETHERIS_PRIVATE_TERMS, default
+~/.config/aetheris/private-terms.txt) is a case-insensitive regex that must not appear: your names, hostnames,
 domains, ids. Keep that file private.
 
 Usage: python3 scripts/check_public.py [--staged]      exit 1 on findings
@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP = {"uv.lock", "check_public.py"}
-ALLOW_USERS = {"alex", "you", "user", "jarvis", "runner", "<user>", "me"}
+ALLOW_USERS = {"alex", "you", "user", "aetheris", "runner", "<user>", "me"}
 IP_RX = re.compile(r"(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![\d.])")
 SNOWFLAKE_RX = re.compile(r"(?<![\w.])\d{17,20}(?![\w])")
 HOME_RX = re.compile(r"/home/([A-Za-z0-9_.-]+)")
@@ -32,7 +32,7 @@ def files() -> list[Path]:
 
 
 def terms() -> list[re.Pattern]:
-    p = Path(os.environ.get("JARVIS_PRIVATE_TERMS", Path.home() / ".config/jarvis/private-terms.txt"))
+    p = Path(os.environ.get("AETHERIS_PRIVATE_TERMS", Path.home() / ".config/aetheris/private-terms.txt"))
     if not p.exists():
         return []
     rx = []

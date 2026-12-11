@@ -1,13 +1,13 @@
 # Contributing
 
-Thanks for helping. Jarvis is small and opinionated; the goal is that anyone can run it with only `config.yaml`
+Thanks for helping. Aetheris is small and opinionated; the goal is that anyone can run it with only `config.yaml`
 and `.env`.
 
 ## Ground rules
 
 - **No installation-specific values in code, tests or docs.** Names, hostnames, IPs, Discord ids, paths like
   `/home/<you>`, domains: all of that belongs in `config.yaml` / `.env`. If you need a new setting, add it to
-  `DEFAULTS` in `jarvis/config.py` with a generic default **and** document it in `config.example.yaml`
+  `DEFAULTS` in `aetheris/config.py` with a generic default **and** document it in `config.example.yaml`
   (`tests/test_config.py` fails if the two disagree). Use RFC 5737 addresses (`192.0.2.x`) and placeholder names
   (Alex, `~/TestProject`) in examples and tests.
 - **Optional features stay optional.** A tool for an integration is only offered to the model when its feature is
@@ -22,7 +22,7 @@ and `.env`.
 ```bash
 uv sync
 scripts/test.sh                    # every test file runs in its own process
-python3 scripts/check_public.py    # privacy check (add your own terms in ~/.config/jarvis/private-terms.txt)
+python3 scripts/check_public.py    # privacy check (add your own terms in ~/.config/aetheris/private-terms.txt)
 ```
 
 Add tests for new behaviour in `tests/` (import `_setup` first; it provides a throwaway data dir and a generic

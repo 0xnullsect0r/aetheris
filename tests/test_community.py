@@ -12,7 +12,7 @@ import _setup  # noqa: E402,F401
 import discord  # noqa: E402
 from discord.http import Route  # noqa: E402
 
-from jarvis import community, db, guard, llm  # noqa: E402
+from aetheris import community, db, guard, llm  # noqa: E402
 
 HOME_CH, WATCHED_CH, DM_CH = 11, 22, 33
 CH_GUILD = {HOME_CH: "1", WATCHED_CH: "2", DM_CH: None}
@@ -96,7 +96,7 @@ class FakeMsg:
 class FakeWorker:
     def __init__(self, wid, kind="builder", cwd=None):
         self.id, self.kind, self.status, self.busy, self.sent = wid, kind, "running", True, []
-        from jarvis import config
+        from aetheris import config
         self.cwd = cwd or config.expand("~/TestProject")
 
     async def send(self, t):
@@ -119,8 +119,8 @@ class FakeBot:
 
 
 def setup_watcher(verdicts):
-    from jarvis import host
-    from jarvis.workers import manager
+    from aetheris import host
+    from aetheris.workers import manager
     manager.workers.clear()
     bot = FakeBot()
     w = community.CommunityWatcher(bot)
@@ -166,7 +166,7 @@ def test_watcher_dispatch_dedupe_ratelimit():
 
 
 def test_attach_to_live_builder_and_rate_limit():
-    from jarvis.workers import manager
+    from aetheris.workers import manager
     db.ex("DELETE FROM community_reports")
     verdicts = [f'{{"is_report": true, "confidence": 0.9, "summary": "bug {i}", "severity": "medium", "duplicate_of": null}}'
                 for i in range(6)]

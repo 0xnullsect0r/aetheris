@@ -3,7 +3,7 @@
 A long call (timeout_seconds > LONG_TIMEOUT) runs inline for up to INLINE_S seconds; if it is still going it is
 detached into this registry and the tool returns a job id at once, so the brain can reply right away. When the job
 finishes, the owner gets a message (the conversation's thread if it came from one, else routed by availability).
-Jobs live in-process (asyncio tasks) and are mirrored to SQLite; a Jarvis restart marks running ones 'lost'.
+Jobs live in-process (asyncio tasks) and are mirrored to SQLite; a Aetheris restart marks running ones 'lost'.
 """
 import asyncio
 import logging
@@ -13,7 +13,7 @@ from typing import Awaitable, Callable
 
 from . import config, db
 
-log = logging.getLogger("jarvis.jobs")
+log = logging.getLogger("aetheris.jobs")
 
 LONG_TIMEOUT = 30   # calls with a timeout above this are eligible for the background
 INLINE_S = int(config.get("behaviour.background_inline_seconds") or 20)  # inline seconds before detaching
@@ -38,7 +38,7 @@ def set_notifier(fn: Callable[[dict], Awaitable[None]] | None) -> None:
 def recover() -> None:
     """At startup: anything still 'running' belonged to a previous process and is gone."""
     _ensure_table()
-    db.ex("UPDATE jobs SET status='lost', finished=?, output=COALESCE(output,'')||'(Jarvis restarted while this ran)' "
+    db.ex("UPDATE jobs SET status='lost', finished=?, output=COALESCE(output,'')||'(Aetheris restarted while this ran)' "
           "WHERE status='running'", time.time())
 
 
@@ -94,7 +94,7 @@ async def run(kind: str, label: str, coro: Awaitable[str], conv_key: str, timeou
     jid = "j" + secrets.token_hex(3)
     db.ex("INSERT INTO jobs(id,kind,label,conv_key,status,output,created,notify) VALUES(?,?,?,?,?,?,?,?)",
           jid, kind, label[:500], conv_key, "running", "", time.time(), 1 if notify else 0)
-    db.audit("jarvis", "job:start", f"{jid} {kind}: {label[:300]}")
+    db.audit("aetheris", "job:start", f"{jid} {kind}: {label[:300]}")
     _tasks[jid] = task
     task.add_done_callback(lambda t: asyncio.ensure_future(_finish(jid, t)))
     return (f"BACKGROUND JOB {jid} started ({kind}: {label[:120]}); still running after "
@@ -114,7 +114,7 @@ async def _finish(jid: str, t: asyncio.Task) -> None:
         status = _status_of(out)
     db.ex("UPDATE jobs SET status=?, output=?, finished=? WHERE id=? AND status='running'",
           status, out[:20000], time.time(), jid)
-    db.audit("jarvis", f"job:{status}", jid)
+    db.audit("aetheris", f"job:{status}", jid)
     r = get(jid)
     if r and r["notify"] and _notifier and status != "cancelled":
         try:

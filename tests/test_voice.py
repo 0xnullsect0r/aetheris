@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import voice  # noqa: E402
+from aetheris import voice  # noqa: E402
 
 
 def test_first_chunk_short_and_cap():

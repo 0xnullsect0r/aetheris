@@ -14,7 +14,7 @@ from . import availability as av
 from . import config, db, host, jobs, llm, proactive, prompts, ssh_access, sunshine, transcripts
 from .workers import manager
 
-log = logging.getLogger("jarvis.brain")
+log = logging.getLogger("aetheris.brain")
 
 SYSTEM = prompts.system_prompt()   # built once from config (stable, so the prompt cache holds)
 OWNER, WS = config.OWNER, config.WORKSTATION
@@ -34,10 +34,14 @@ TOOLS = [
         "BYMINUTE=0 + duration_minutes; break_through none|urgent|critical; text=description) | promise (record "
         f"something you told {OWNER} you'd do later: text, expires=due ISO or null; the proactive loop nags you until "
         "it is resolved) | promises (list open ones) | resolve (id=promise number, text=what was delivered; "
-        "kind='dropped' if obsolete). Unused fields null."),
+        "kind='dropped' if obsolete) | voice (speech settings: text null = status; text 'key=value' sets one, "
+        "'key=' resets it to config: tts_provider kokoro|elevenlabs, stt_provider faster-whisper|deepgram|openai, "
+        "stt_cleanup true|false (Wispr Flow-style dictation polish), tts_voice, stt_model, elevenlabs.voice_id, "
+        "elevenlabs.model, deepgram.model, openai.model, language, fallback_local) | speak (text: say it to "
+        f"{OWNER} aloud: live if in the voice channel, else a voice note in the DM). Unused fields null."),
      "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["remember", "list", "forget", "directive",
-                                                             "promise", "promises", "resolve"]},
+                                                             "promise", "promises", "resolve", "voice", "speak"]},
                        "kind": NSTR,
                        "text": NSTR, "expires": NSTR, "id": NINT,
                        "mode": NSTR,
@@ -107,7 +111,7 @@ TOOLS = [
                                      'action': {'type': 'string', 'enum': ['status', 'cancel']}},
                       'required': ['job_id', 'action']}},
     {"name": "archive", "description": (
-        "Jarvis's long-term memory and archives. action: ask (BEST FIRST STEP to recall anything: hybrid semantic+"
+        "Aetheris's long-term memory and archives. action: ask (BEST FIRST STEP to recall anything: hybrid semantic+"
         "keyword search over ALL history: DMs/#inbox/voice, compaction transcripts, archived threads, every "
         "worker/builder/planner/agent session on the worker host, worker results, audit log, memories, community reports, repo "
         "HANDOFF/CLAUDE/LEDGER docs, git changelogs; query=natural language; optional filters source (conversation|"
@@ -200,6 +204,16 @@ def _g_memory(i):
         return "promise_add", {"text": i.get("text") or "", "due": i.get("expires")}
     if a == "promises":
         return "promise_list", {}
+    if a == "voice":
+        t = (i.get("text") or "").strip()
+        if not t:
+            return "voice_status", {}
+        if "=" not in t:
+            raise ValueError("voice: text must be 'key=value' (or null for status)")
+        k, v = t.split("=", 1)
+        return "voice_set", {"key": k.strip(), "value": v.strip()}
+    if a == "speak":
+        return "voice_speak", {"text": i.get("text") or ""}
     if a == "resolve":
         return "promise_resolve", {"id": i.get("id"), "note": i.get("text") or "",
                                    "status": "dropped" if i.get("kind") == "dropped" else "done"}
@@ -391,7 +405,7 @@ class Brain:
         except Exception as e:
             log.critical("COMPACTION ABORTED for %s: transcript save failed, keeping full history (%d msgs, "
                          "%d chars): %r", key, len(msgs), size, e)
-            db.audit("jarvis", "compact_aborted", f"{key}: {e!r}"[:500])
+            db.audit("aetheris", "compact_aborted", f"{key}: {e!r}"[:500])
             return msgs
         log.info("saved pre-compaction transcript for %s: %s (%d msgs, %d chars)", key, path, len(msgs), size)
         earlier = transcripts.carried_refs(msgs)
@@ -414,7 +428,7 @@ class Brain:
             log.warning("compaction summary failed for %s (%r); using the recent tail instead", key, e)
             summary = "(automatic summary unavailable; most recent lines)\n" + "\n".join(
                 t[:300] for t in transcript[-12:])
-        db.audit("jarvis", "compact", f"{key} -> {path}")
+        db.audit("aetheris", "compact", f"{key} -> {path}")
         refs = f"\n{transcripts.MARK}{path}" + (f"\nearlier transcripts: {' '.join(earlier)}" if earlier else "") + \
             "\n(read with the archive tool: action read, file <name>)"
         return [{"role": "user", "content": f"<earlier-conversation-summary>\n{summary}\n{refs}\n"
@@ -604,6 +618,17 @@ class Brain:
                                    av.parse_time(inp.get("end")), inp.get("rrule") or None,
                                    inp.get("duration_minutes"), inp.get("break_through") or "none", source=key)
             return f"directive #{mid} set. Current availability now: {av.current().line()}"
+        if name in ("voice_status", "voice_set", "voice_speak"):
+            from . import voice
+            if name == "voice_status":
+                return voice.status()
+            if name == "voice_set":
+                out = voice.set_setting(inp["key"], inp["value"])
+                db.audit("brain", "voice_set", f"{inp['key']}={inp['value']}")
+                return out
+            if not inp["text"].strip():
+                return "ERROR: speak needs text"
+            return await self.bot.voice_note(inp["text"])
         if name == "list_memories":
             rows = av.active_memories(inp.get("kind") or None)
             return "\n".join(av.describe(r) for r in rows) or "(none)"

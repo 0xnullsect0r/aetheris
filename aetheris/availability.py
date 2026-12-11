@@ -45,7 +45,7 @@ def fmt_ts(ts: float | None) -> str:
 def remember(kind: str, text: str, expires_ts: float | None = None, source: str = "") -> int:
     mid = db.ex("INSERT INTO memories(kind,text,end_ts,created,source) VALUES(?,?,?,?,?)",
                 kind, text, expires_ts, time.time(), source)
-    db.audit("jarvis", "remember", f"#{mid} {kind}: {text}")
+    db.audit("aetheris", "remember", f"#{mid} {kind}: {text}")
     return mid
 
 
@@ -61,7 +61,7 @@ def add_directive(mode: str, text: str, start_ts=None, end_ts=None, rrule=None, 
         "INSERT INTO memories(kind,text,mode,start_ts,end_ts,rrule,duration_min,break_through,created,source)"
         " VALUES('directive',?,?,?,?,?,?,?,?,?)",
         text, mode, start_ts, end_ts, rrule, duration_min, break_through or "none", time.time(), source)
-    db.audit("jarvis", "directive", f"#{mid} {mode}: {text}")
+    db.audit("aetheris", "directive", f"#{mid} {mode}: {text}")
     return mid
 
 
@@ -70,7 +70,7 @@ def forget(mid: int) -> bool:
     if not r:
         return False
     db.ex("UPDATE memories SET active=0 WHERE id=?", mid)
-    db.audit("jarvis", "forget", f"#{mid}")
+    db.audit("aetheris", "forget", f"#{mid}")
     return True
 
 

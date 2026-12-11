@@ -1,6 +1,6 @@
 """Proton Pass access through a pass-cli *agent* session (created by deploy/pass-setup.sh).
 
-Jarvis never reads secret values: it finds items by name, then runs commands with secrets injected as
+Aetheris never reads secret values: it finds items by name, then runs commands with secrets injected as
 environment variables by `pass-cli run` (which also masks them in output). Every access carries a reason that
 shows up in the agent's monitor/audit log in Proton Pass.
 
@@ -19,7 +19,7 @@ from . import config, db, host
 
 VITAL = re.compile(config.get("secrets_vault.vital_pattern") or config.DEFAULT_VITAL, re.I)
 # on the worker host, written by deploy/pass-setup.sh; holds PROTON_PASS_AGENT_TOKEN (+ PROTON_PASS_AGENT_EXPIRES)
-PASS_ENV = config.get("secrets_vault.env_file") or "~/.config/jarvis/pass.env"
+PASS_ENV = config.get("secrets_vault.env_file") or "~/.config/aetheris/pass.env"
 
 
 def enabled() -> bool:
@@ -45,7 +45,7 @@ def heal_script() -> str:
     2. else `pass-cli login --pat` (fresh session from the agent token).
     3. if that fails and the error is not a PAT rejection: move the session dir to a timestamped backup
        (keep the last BACKUP_KEEP), log in again, check once more.
-    Prints JARVIS_PASS_STATUS=<ok|repaired|relogin|rejected|broken> and exits RC_REJECTED / RC_BROKEN on failure.
+    Prints AETHERIS_PASS_STATUS=<ok|repaired|relogin|rejected|broken> and exits RC_REJECTED / RC_BROKEN on failure.
     PROTON_PASS_KEY_PROVIDER=fs is always exported: a session created under another key provider can't be
     decrypted (sqlcipher hmac failure), a real failure mode seen in production."""
     rx = REJECT_RX.replace("'", "'\\''")
@@ -53,24 +53,24 @@ def heal_script() -> str:
 export PROTON_PASS_PERSONAL_ACCESS_TOKEN=$PROTON_PASS_AGENT_TOKEN PROTON_PASS_KEY_PROVIDER=fs PROTON_PASS_DISABLE_TELEMETRY=1
 unset ANTHROPIC_API_KEY
 _jp_d="${{XDG_DATA_HOME:-$HOME/.local/share}}"; _jp_s="$_jp_d/proton-pass-cli/.session"
-echo "JARVIS_PASS_EXPIRES=${{PROTON_PASS_AGENT_EXPIRES:-}}"
+echo "AETHERIS_PASS_EXPIRES=${{PROTON_PASS_AGENT_EXPIRES:-}}"
 _jp_login() {{ _jp_out=$(pass-cli login --pat "$PROTON_PASS_AGENT_TOKEN" 2>&1); }}
 _jp_rejected() {{ printf '%s' "$_jp_out" | grep -qiE '{rx}'; }}
 _jp_last() {{ printf '%s' "$_jp_out" | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300; }}
-if [ -z "${{PROTON_PASS_AGENT_TOKEN:-}}" ]; then echo "JARVIS_PASS_STATUS=rejected no agent token in {PASS_ENV}"; exit {RC_REJECTED}; fi
-if pass-cli vault list >/dev/null 2>&1; then echo "JARVIS_PASS_STATUS=ok"
-elif _jp_login && pass-cli vault list >/dev/null 2>&1; then echo "JARVIS_PASS_STATUS=relogin"
+if [ -z "${{PROTON_PASS_AGENT_TOKEN:-}}" ]; then echo "AETHERIS_PASS_STATUS=rejected no agent token in {PASS_ENV}"; exit {RC_REJECTED}; fi
+if pass-cli vault list >/dev/null 2>&1; then echo "AETHERIS_PASS_STATUS=ok"
+elif _jp_login && pass-cli vault list >/dev/null 2>&1; then echo "AETHERIS_PASS_STATUS=relogin"
 else
-  if _jp_rejected; then echo "JARVIS_PASS_STATUS=rejected $(_jp_last)"; exit {RC_REJECTED}; fi
+  if _jp_rejected; then echo "AETHERIS_PASS_STATUS=rejected $(_jp_last)"; exit {RC_REJECTED}; fi
   _jp_why=$(_jp_last)
   if [ -d "$_jp_s" ]; then
     _jp_b="$_jp_d/pass-session.bak.$(date +%s)"
-    mv "$_jp_s" "$_jp_b" && echo "JARVIS_PASS_BACKUP=$_jp_b"
+    mv "$_jp_s" "$_jp_b" && echo "AETHERIS_PASS_BACKUP=$_jp_b"
     ls -1dt "$_jp_d"/pass-session.bak.* 2>/dev/null | tail -n +{BACKUP_KEEP + 1} | while read -r o; do rm -rf -- "$o"; done
   fi
-  if _jp_login && pass-cli vault list >/dev/null 2>&1; then echo "JARVIS_PASS_STATUS=repaired $_jp_why"
-  elif _jp_rejected; then echo "JARVIS_PASS_STATUS=rejected $(_jp_last)"; exit {RC_REJECTED}
-  else echo "JARVIS_PASS_STATUS=broken $(_jp_last)"; exit {RC_BROKEN}; fi
+  if _jp_login && pass-cli vault list >/dev/null 2>&1; then echo "AETHERIS_PASS_STATUS=repaired $_jp_why"
+  elif _jp_rejected; then echo "AETHERIS_PASS_STATUS=rejected $(_jp_last)"; exit {RC_REJECTED}
+  else echo "AETHERIS_PASS_STATUS=broken $(_jp_last)"; exit {RC_BROKEN}; fi
 fi
 """
 
@@ -79,7 +79,7 @@ def _prefix(reason: str) -> str:
     return heal_script() + f"export PROTON_PASS_AGENT_REASON={shlex.quote(reason[:200])}\n"
 
 
-MARK_RX = re.compile(r"^JARVIS_PASS_(STATUS|BACKUP|EXPIRES)=(.*)$", re.M)
+MARK_RX = re.compile(r"^AETHERIS_PASS_(STATUS|BACKUP|EXPIRES)=(.*)$", re.M)
 
 
 def parse(out: str) -> tuple[dict, str]:
@@ -96,7 +96,7 @@ def parse(out: str) -> tuple[dict, str]:
 
 def _note(info: dict) -> None:
     if info["status"] in ("repaired", "relogin"):
-        db.audit("jarvis", "pass_repair", f"{info['status']}: {info['detail'][:200]} backup={info['backup']}")
+        db.audit("aetheris", "pass_repair", f"{info['status']}: {info['detail'][:200]} backup={info['backup']}")
 
 
 def failure(rc: int, info: dict) -> str | None:
@@ -149,7 +149,7 @@ async def health() -> list[str]:
     import time
     if not await configured():
         return []
-    info = await repair("jarvis health check")
+    info = await repair("aetheris health check")
     st = db.kv_get("pass_health", {}) or {}
     alerts = []
     bad = info["status"] in ("rejected", "broken")
@@ -232,7 +232,7 @@ async def run_with_secrets(command: str, refs: dict[str, str], reason: str, time
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", k):
             return f"ERROR: bad env var name {k}"
         lines.append(f"{k}={v}")
-    db.audit("jarvis", "pass_run", f"{reason} | refs={list(refs.values())} | cmd={command[:300]}")
+    db.audit("aetheris", "pass_run", f"{reason} | refs={list(refs.values())} | cmd={command[:300]}")
     script = (_prefix(reason) + "umask 077; f=$(mktemp); printf '%s\\n' "
               + " ".join(shlex.quote(l) for l in lines)
               + " > \"$f\"; pass-cli run --env-file \"$f\" -- bash -lc " + shlex.quote(command)

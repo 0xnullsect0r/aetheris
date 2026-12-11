@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import config, db
 
-log = logging.getLogger("jarvis.threads")
+log = logging.getLogger("aetheris.threads")
 
 ARCHIVE = config.local(config.get("threads.archive_dir") or "~/archive/threads")
 # A thread is archived when nothing on it is running and it has been silent this long:
@@ -124,7 +124,7 @@ def rebuild_index() -> None:
         except Exception:
             continue
     rows.sort(reverse=True)
-    lines = ["# Archived Jarvis project threads", "",
+    lines = ["# Archived Aetheris project threads", "",
              "| archived | project | thread | id | msgs | workers | file |", "|---|---|---|---|---|---|---|"]
     lines += [f"| {a[:16]} | {p} | {n} | {t} | {c} | {w} | [{fn}]({fn}) |" for a, p, n, t, c, w, fn in rows]
     (ARCHIVE / "index.md").write_text("\n".join(lines) + "\n")
@@ -144,14 +144,14 @@ async def archive_thread(thread, project: str | None = None, delete: bool = True
                                                     indent=1, default=str))
     base.with_suffix(".md").write_text(_render_md(meta, workers, msgs))
     rebuild_index()
-    db.audit("jarvis", "thread_archive", f"{thread.id} {thread.name} -> {base}.md ({len(msgs)} msgs)")
+    db.audit("aetheris", "thread_archive", f"{thread.id} {thread.name} -> {base}.md ({len(msgs)} msgs)")
     if delete:
         await thread.delete()
         forget_thread(thread.id)
         for w in workers:
             if w["status"] != "stopped":
                 db.ex("UPDATE workers SET status='stopped' WHERE id=?", w["id"])
-        db.audit("jarvis", "thread_delete", f"{thread.id} {thread.name}")
+        db.audit("aetheris", "thread_delete", f"{thread.id} {thread.name}")
     return f"{base}.md"
 
 

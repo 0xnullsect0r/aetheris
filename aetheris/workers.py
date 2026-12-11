@@ -2,7 +2,7 @@
 
 Each worker speaks stream-json on stdin/stdout, so the owner's messages can be fed in at any time. Output is
 relayed to the worker's Discord thread through a `sink` (set by the bot). Sessions are resumable: if the
-process dies or Jarvis restarts, the next message starts it again with --resume.
+process dies or Aetheris restarts, the next message starts it again with --resume.
 """
 import asyncio
 import json
@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import config, db, prompts
 
-log = logging.getLogger("jarvis.workers")
+log = logging.getLogger("aetheris.workers")
 QUICK_EXIT_S = 30  # a nonzero exit this soon after start is a launch failure: restart automatically
 
 class Sink:
@@ -43,7 +43,7 @@ def _tool_line(block: dict) -> str:
         todos = inp.get("todos") or []
         act = [t.get("content", "") for t in todos if t.get("status") == "in_progress"]
         arg = ("now: " + act[0]) if act else f"{len(todos)} todos"
-    elif name.startswith("mcp__jarvis__"):
+    elif name.startswith("mcp__aetheris__"):
         return ""  # surfaced separately
     else:
         arg = json.dumps(inp)[:80]
@@ -94,20 +94,20 @@ class Worker:
     # ---- process
     def _mcp_cfg_dict(self) -> dict:
         if config.WORKER_HOST:
-            py, root = f"{config.REMOTE_JARVIS_DIR}/.venv/bin/python", config.REMOTE_JARVIS_DIR
+            py, root = f"{config.REMOTE_AETHERIS_DIR}/.venv/bin/python", config.REMOTE_AETHERIS_DIR
         else:
             py, root = os.sys.executable, str(Path(__file__).resolve().parent.parent)
         feats = [f for f, on in (("ssh", config.enabled("ssh")), ("sunshine", config.enabled("sunshine"))) if on]
-        env = {"JARVIS_WORKER_ID": self.id, "JARVIS_API_PORT": str(config.API_PORT), "PYTHONPATH": root,
-               "JARVIS_OWNER": config.OWNER, "JARVIS_NAME": config.NAME, "JARVIS_MCP_FEATURES": ",".join(feats)}
+        env = {"AETHERIS_WORKER_ID": self.id, "AETHERIS_API_PORT": str(config.API_PORT), "PYTHONPATH": root,
+               "AETHERIS_OWNER": config.OWNER, "AETHERIS_NAME": config.NAME, "AETHERIS_MCP_FEATURES": ",".join(feats)}
         if config.WORKER_API_URL:
-            env["JARVIS_API_URL"] = config.WORKER_API_URL
+            env["AETHERIS_API_URL"] = config.WORKER_API_URL
         if config.API_TOKEN:
-            env["JARVIS_API_TOKEN"] = config.API_TOKEN
-        servers = {"jarvis": {"command": py, "args": ["-m", "jarvis.worker_mcp"], "env": env}}
+            env["AETHERIS_API_TOKEN"] = config.API_TOKEN
+        servers = {"aetheris": {"command": py, "args": ["-m", "aetheris.worker_mcp"], "env": env}}
         dm = config.get("workers.desktop_mcp") or {}
         if self.kind == "builder" and dm.get("enabled") and dm.get("command"):
-            # optional desktop-control MCP for builders (e.g. kwin-mcp via deploy/kwin-mcp-jarvis)
+            # optional desktop-control MCP for builders (e.g. kwin-mcp via deploy/kwin-mcp-aetheris)
             servers[dm.get("name") or "desktop"] = {"command": config.expand(dm["command"]),
                                                     "args": [str(x) for x in dm.get("args") or []]}
         return {"mcpServers": servers}
@@ -116,7 +116,7 @@ class Worker:
         p = config.WORK / f"{self.id}-mcp.json"
         p.write_text(json.dumps(self._mcp_cfg_dict()))
         if config.WORKER_HOST:
-            return f"/tmp/jarvis-{self.id}-mcp.json"  # written remotely in ensure_running
+            return f"/tmp/aetheris-{self.id}-mcp.json"  # written remotely in ensure_running
         return str(p)
 
     def _cmd(self) -> list[str]:
@@ -141,16 +141,16 @@ class Worker:
         env = dict(os.environ)
         env.pop("ANTHROPIC_API_KEY", None)  # workers use the subscription login, never the capped API key
         env["MCP_TOOL_TIMEOUT"] = str(7 * 24 * 3600 * 1000)
-        env["JARVIS_WORKER_ID"] = self.id
+        env["AETHERIS_WORKER_ID"] = self.id
         if config.WORKER_HOST:
             import shlex
             cfg = json.dumps(self._mcp_cfg_dict())
-            # A Jarvis restart kills the ssh link but not the remote claude, which keeps working orphaned (its
+            # A Aetheris restart kills the ssh link but not the remote claude, which keeps working orphaned (its
             # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
             # survivor holding this session first.
             remote = (f"{reap_cmd(self.session_id)}; "
                       f"mkdir -p {shlex.quote(self.cwd)} && umask 077 && printf %s {shlex.quote(cfg)} > "
-                      f"/tmp/jarvis-{self.id}-mcp.json && cd {shlex.quote(self.cwd)} && "
+                      f"/tmp/aetheris-{self.id}-mcp.json && cd {shlex.quote(self.cwd)} && "
                       f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} exec "
                       + " ".join(shlex.quote(c) for c in self._cmd()))
             argv, run_cwd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", config.WORKER_HOST, remote], None
@@ -174,7 +174,7 @@ class Worker:
         await self.proc.stdin.drain()
         self.busy = True
         self.set_status("running")
-        db.audit("jarvis", "worker_send", f"{self.id}: {text[:300]}")
+        db.audit("aetheris", "worker_send", f"{self.id}: {text[:300]}")
 
     async def stop(self):
         if self.proc and self.proc.returncode is None:
@@ -300,7 +300,7 @@ def reap_cmd(session_id: str) -> str:
     if len(sid) < 8:  # never match broadly
         return "true"
     return (f"for p in $(pgrep -x claude); do grep -qa -- {sid} /proc/$p/cmdline 2>/dev/null && "
-            f"{{ echo jarvis-reap $p >&2; kill $p; }}; done; for i in 1 2 3 4 5 6 7 8 9 10; do "
+            f"{{ echo aetheris-reap $p >&2; kill $p; }}; done; for i in 1 2 3 4 5 6 7 8 9 10; do "
             f"s=; for p in $(pgrep -x claude); do grep -qa -- {sid} /proc/$p/cmdline 2>/dev/null && s=$p; done; "
             f"[ -z \"$s\" ] && break; sleep 0.5; done; [ -n \"$s\" ] && kill -9 $s; true")
 
@@ -316,7 +316,7 @@ class Manager:
         self.sink: Sink = Sink()
 
     def load(self):
-        # workers mid-turn when Jarvis went down: the proactive loop resumes them once their session is free
+        # workers mid-turn when Aetheris went down: the proactive loop resumes them once their session is free
         cut = {r["id"]: time.time() for r in db.q("SELECT id FROM workers WHERE status='running'")}
         if cut:
             db.kv_set("interrupted_workers", {**(db.kv_get("interrupted_workers", {}) or {}), **cut})
@@ -334,7 +334,7 @@ class Manager:
         w = Worker(db.one("SELECT * FROM workers WHERE id=?", wid))
         w.extra_dirs = extra_dirs or []
         self.workers[wid] = w
-        db.audit("jarvis", "worker_create", f"{wid} {kind} {project} {cwd}")
+        db.audit("aetheris", "worker_create", f"{wid} {kind} {project} {cwd}")
         return w
 
     def by_thread(self, thread_id: int) -> Worker | None:

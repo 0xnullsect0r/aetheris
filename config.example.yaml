@@ -1,13 +1,14 @@
-# Jarvis configuration. Copy to ~/.config/jarvis/config.yaml (or ./config.yaml, or point JARVIS_CONFIG at it).
-# Everything here is optional: missing keys fall back to the defaults in jarvis/config.py (shown below).
+# Aetheris configuration. Copy to ~/.config/aetheris/config.yaml (or ./config.yaml, or point AETHERIS_CONFIG at it).
+# Everything here is optional: missing keys fall back to the defaults in aetheris/config.py (shown below).
 # Secrets do NOT go here; they go in the .env file (see .env.example).
 # Free-text fields may use {name}, {owner}, {Owner}, {owner_possessive} and {workstation}.
-# Check your settings with:  python -m jarvis.config check     (and `show` to print the merged result)
+# Check your settings with:  python -m aetheris.config check     (and `show` to print the merged result)
 
 assistant:
-  name: Jarvis                     # what it calls itself (also the Discord category / voice channel defaults)
+  name: Aetheris                     # what it calls itself (also the Discord category / voice channel defaults)
+  full_name: Aetheris Orchestrator   # formal name, used in the system prompt
   persona: "a calm, dry, capable British butler-engineer: brief, warm, a little wry, never fawning"
-  wake_word: jarvis                # in project threads, "jarvis, ..." talks to the brain instead of the worker
+  wake_word: aetheris                # in project threads, "aetheris, ..." talks to the brain instead of the worker
 
 owner:
   name: Alex                       # how the assistant refers to you
@@ -25,7 +26,7 @@ environment:
     - "Never restart the database server during business hours without asking."
 
 discord:
-  category: Jarvis                 # created on first start, with the channels below
+  category: Aetheris                 # created on first start, with the channels below
   channels: {inbox: inbox, projects: projects, audit: audit}
   voice_channel: "{name} Voice"
   bridged_channels: []             # channel ids owned by another bridge bot: only wake-word messages reach the brain
@@ -35,6 +36,13 @@ discord:
   # Small-text divider closing every finished reply / notification in the DM and #inbox ("" turns it off).
   # {name} = assistant name, {time} = a Discord timestamp shown in the reader's own time zone. Never spoken by TTS.
   reply_footer: "-# ──────  {name} · {time}"
+
+
+branding:                          # the bot's Discord identity; applied on startup, once per change
+  username: ""                     # e.g. Aetheris (Discord allows ~2 username changes per hour)
+  nickname: null                   # server nickname; "" clears it, null leaves it alone
+  avatar: ""                       # image path or https URL for the bot's avatar
+  server_icon: ""                  # image path or https URL for the server icon
 
 models:
   brain: claude-sonnet-5-5         # the always-on router (API key, capped)
@@ -49,7 +57,7 @@ budget:                            # hard caps, enforced in code before every AP
 workers:                           # Claude Code workers (the `claude` CLI, on your subscription)
   host: ""                         # ssh alias of the machine that runs workers; "" = the brain's own machine
   host_label: the workstation      # what to call that machine in messages
-  remote_dir: ~/jarvis             # a checkout of this repo on the worker host (its venv runs the worker MCP)
+  remote_dir: ~/aetheris             # a checkout of this repo on the worker host (its venv runs the worker MCP)
   claude_bin: ~/.local/bin/claude
   model: opus
   project_roots: ["~", "~/Projects"]   # where `workers action=projects` and long-term memory look for git repos
@@ -59,12 +67,12 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   desktop_mcp:                     # optional desktop-control MCP server for builders
     enabled: false
     name: kwin
-    command: ~/.local/bin/kwin-mcp-jarvis   # see deploy/kwin-mcp-jarvis (KDE Plasma / KWin)
+    command: ~/.local/bin/kwin-mcp-aetheris   # see deploy/kwin-mcp-aetheris (KDE Plasma / KWin)
     args: ["--screenshot-images", "--screenshot-max-edge", "1600"]
     notes: ""
 
 api:                               # the brain's HTTP API, used by the workers' MCP server
-  host: 127.0.0.1                  # bind address; anything but loopback requires JARVIS_API_TOKEN in .env
+  host: 127.0.0.1                  # bind address; anything but loopback requires AETHERIS_API_TOKEN in .env
   port: 8787
   worker_url: ""                   # how workers reach it when they run elsewhere, e.g. http://203.0.113.5:8787
 
@@ -108,15 +116,32 @@ threads:                           # one Discord thread per project
   families: []                     # fold project labels into one key/thread, e.g.
   #  - {pattern: '^(old-name|new-name)\b', key: new-name, title: New Name}
 
-voice:                             # free, local: Kokoro TTS + faster-whisper STT
+voice:                             # voice notes in the DM + live talk in the voice channel
   enabled: true
-  tts_voice: bm_george
-  stt_model: small.en
+  # Text-to-speech: kokoro (free, local, CPU) | elevenlabs (needs ELEVENLABS_API_KEY in .env)
+  tts_provider: kokoro
+  tts_voice: bm_george             # Kokoro voice
+  elevenlabs:
+    voice_id: JBFqnCBsd6RMkjVDRZzb # any ElevenLabs voice id (default: "George")
+    model: eleven_flash_v2_5       # low latency; eleven_multilingual_v2 for higher quality
+    voice_settings: {}             # optional: stability, similarity_boost, style, speed
+  # Speech-to-text: faster-whisper (free, local) | deepgram (DEEPGRAM_API_KEY) | openai (OPENAI_API_KEY)
+  stt_provider: faster-whisper
+  stt_model: small.en              # faster-whisper model
+  deepgram: {model: nova-3}
+  openai: {model: gpt-4o-mini-transcribe}
+  language: en
+  # Wispr Flow-style dictation: tidy each transcript with the small model (filler words, self-corrections,
+  # punctuation) before the brain sees it. Costs a tiny Haiku call per utterance.
+  stt_cleanup: false
+  fallback_local: true             # if an API provider fails, use the local engine instead
   greeting: "Hello, {owner}. I'm listening."
+  # The brain can change these at runtime (memory tool, action voice: "tts_provider=elevenlabs"); that override
+  # lives in the database until reset ("tts_provider=").
 
 ssh:                               # the `ssh` tool (brain and builders). The key must be authorized on each host.
   enabled: false
-  key: ~/.ssh/jarvis_master
+  key: ~/.ssh/aetheris_master
   hosts: {}
   #  web:   {user: root, address: 192.0.2.10, description: "web server, Docker sites in /opt/sites"}
   #  nas:   {user: admin, address: 192.0.2.20, port: 2222, description: "file server"}
@@ -135,7 +160,7 @@ sunshine:                          # the `sunshine` tool: Sunshine/Moonlight on 
 
 secrets_vault:                     # the `pass` tool; the assistant never sees secret values
   provider: none                   # none | proton-pass (then run deploy/pass-setup.sh on the worker host)
-  env_file: ~/.config/jarvis/pass.env
+  env_file: ~/.config/aetheris/pass.env
   # vital_pattern: regex of item names that always need your OK (default: banks, identity, email, 2FA, ...)
 
 monitors:                          # cheap health checks; alert on change
@@ -164,7 +189,7 @@ community_watch:                   # silent, read-only watcher on another Discor
 
 self_evolve:                       # the `self_evolve` tool: a builder extends the assistant's own code
   enabled: false
-  repo: ~/jarvis-src               # a git checkout of this repo on the worker host
+  repo: ~/aetheris-src               # a git checkout of this repo on the worker host
   deploy_command: bash deploy/self-deploy.sh
   notes: ""
 
@@ -174,7 +199,7 @@ recall:                            # long-term memory (hybrid semantic + keyword
   threads: 4                       # embedder threads (kept low on purpose; runs at nice 19)
 
 deploy:                            # used by deploy/self-deploy.sh
-  target: ""                       # ssh target of the brain host (e.g. jarvis@192.0.2.40); "" = this machine
+  target: ""                       # ssh target of the brain host (e.g. aetheris@192.0.2.40); "" = this machine
   api_url: ""                      # the brain API as seen from that host; default http://127.0.0.1:8787
   wait_seconds: 900                # wait this long for the brain to go idle before restarting
 

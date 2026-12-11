@@ -6,7 +6,7 @@ import logging
 
 from . import config, db
 
-log = logging.getLogger("jarvis.guard")
+log = logging.getLogger("aetheris.guard")
 
 
 class SendBlocked(Exception):
@@ -24,7 +24,7 @@ def install_guard(bot) -> None:
     from discord.http import Route
 
     http = bot.http
-    if getattr(http, "_jarvis_guarded", False):
+    if getattr(http, "_aetheris_guarded", False):
         return
     orig = http.request
     chan_guild: dict[int, int | None] = {}  # channel id -> guild id (None = DM / no guild)
@@ -58,7 +58,7 @@ def install_guard(bot) -> None:
         return await orig(route, **kw)
 
     http.request = guarded
-    http._jarvis_guarded = True
+    http._aetheris_guarded = True
 
     st = bot._connection
     orig_inter = st.parsers.get("INTERACTION_CREATE")

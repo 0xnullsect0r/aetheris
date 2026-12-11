@@ -10,8 +10,8 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import brain as brain_mod, db, proactive  # noqa: E402
-from jarvis.workers import Manager, Worker  # noqa: E402
+from aetheris import brain as brain_mod, db, proactive  # noqa: E402
+from aetheris.workers import Manager, Worker  # noqa: E402
 
 
 class FakeProc:
@@ -115,10 +115,10 @@ def test_mass_stop_root_cause_and_resume():
     for w in ws:
         w.busy = False
         w.set_status("exited")
-    proactive.STARTED = time.time() + 1  # as if Jarvis restarted since the snapshot
+    proactive.STARTED = time.time() + 1  # as if Aetheris restarted since the snapshot
     a = run(proactive.audit(m, **probes()))
     alert = next(x for x in a.alerts if x.startswith("mass stop"))
-    assert "Jarvis restarted" in alert and "3 workers" in alert
+    assert "Aetheris restarted" in alert and "3 workers" in alert
     assert all(len(w.sent) == 1 for w in ws)
     assert db.one("SELECT 1 FROM audit WHERE action='mass_stop'")
 
@@ -345,14 +345,14 @@ def test_tools_wired_without_new_tools():
                        "main")) == "resolved"
     assert db.one("SELECT status FROM promises WHERE id=?", pid)["status"] == "dropped"
     import inspect
-    from jarvis import worker_mcp
-    assert "jarvis_status" in inspect.getsource(worker_mcp)
+    from aetheris import worker_mcp
+    assert "aetheris_status" in inspect.getsource(worker_mcp)
 
 
 
 def test_long_deliveries_are_chunked():
     """Discord rejects messages over 2000 chars: digests and worker notes must be split."""
-    from jarvis import bot as bot_mod
+    from aetheris import bot as bot_mod
     import types
     sent = []
 
@@ -360,7 +360,7 @@ def test_long_deliveries_are_chunked():
         async def send(self, t):
             assert len(t) <= 2000
             sent.append(t)
-    b = bot_mod.JarvisBot.__new__(bot_mod.JarvisBot)
+    b = bot_mod.AetherisBot.__new__(bot_mod.AetherisBot)
 
     async def owner():
         return Owner()
@@ -405,7 +405,7 @@ def test_auto_resume_alone_never_dms_ari():
 
     async def resumed(m):
         a = proactive.Audit()
-        a.actions.append("resumed w123 (Jarvis): exited")
+        a.actions.append("resumed w123 (Aetheris): exited")
         return a
     proactive.audit = resumed
     try:
@@ -418,10 +418,10 @@ def test_auto_resume_alone_never_dms_ari():
 
 def test_thread_start_notice_has_no_mention_and_is_silent():
     import inspect
-    from jarvis import bot as botmod
-    txt = botmod.thread_start_text("Builder", "wcab3", "jarvis", "~/jarvis-src")
-    assert "<@" not in txt and txt.startswith("Builder **wcab3** for **jarvis**")
-    src = inspect.getsource(botmod.JarvisBot.open_worker)
+    from aetheris import bot as botmod
+    txt = botmod.thread_start_text("Builder", "wcab3", "aetheris", "~/aetheris-src")
+    assert "<@" not in txt and txt.startswith("Builder **wcab3** for **aetheris**")
+    src = inspect.getsource(botmod.AetherisBot.open_worker)
     assert "<@{config.DISCORD_OWNER_ID}> {role}" not in inspect.getsource(botmod)
     assert botmod.QUIET["allowed_mentions"].users is False
     assert "silent=True" in src

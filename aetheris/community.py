@@ -20,7 +20,7 @@ from datetime import datetime
 
 from . import config, db, host, llm
 
-log = logging.getLogger("jarvis.community")
+log = logging.getLogger("aetheris.community")
 CW = lambda k, d=None: config.get(f"community_watch.{k}", d)  # noqa: E731
 
 APP_PERMS = 1024 | 65536  # View Channels + Read Message History

@@ -1,5 +1,5 @@
 [project]
-name = "jarvis"
+name = "aetheris"
 version = "0.2.0"
 description = "A proactive personal orchestrator: a Discord brain on a capped Claude API key that delegates real work to Claude Code workers"
 readme = "README.md"
@@ -25,14 +25,14 @@ dependencies = [
 dev = ["pytest>=8"]
 
 [project.scripts]
-jarvis = "jarvis.main:main"
-jarvis-mcp = "jarvis.worker_mcp:main"
-jarvis-recall = "jarvis.recall:main"
-jarvis-config = "jarvis.config:main"
+aetheris = "aetheris.main:main"
+aetheris-mcp = "aetheris.worker_mcp:main"
+aetheris-recall = "aetheris.recall:main"
+aetheris-config = "aetheris.config:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["jarvis"]
+packages = ["aetheris"]

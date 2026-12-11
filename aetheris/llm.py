@@ -6,7 +6,7 @@ import anthropic
 
 from . import config, db
 
-log = logging.getLogger("jarvis.llm")
+log = logging.getLogger("aetheris.llm")
 client = anthropic.AsyncAnthropic(api_key=config.ANTHROPIC_API_KEY, max_retries=3)
 
 

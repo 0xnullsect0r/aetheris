@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from jarvis import db, threads  # noqa: E402
+from aetheris import db, threads  # noqa: E402
 
 
 def test_canonical_and_reuse():
@@ -45,19 +45,19 @@ class FakeThread:
 
 def _msg(i, who, text):
     return types.SimpleNamespace(id=i, created_at=datetime.now(timezone.utc), content=text, attachments=[], embeds=[],
-                                 author=types.SimpleNamespace(display_name=who, bot=who == "Jarvis"))
+                                 author=types.SimpleNamespace(display_name=who, bot=who == "Aetheris"))
 
 
 def test_archive_and_search():
     db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns,last_result) "
           "VALUES('wabc','widget','/x','builder','s',77,'idle',?,'build the map view',3,'Shipped v1.2 to alpha')",
           time.time())
-    t = FakeThread(77, "widget", [_msg(1, "Alex", "please fix the gps drift"), _msg(2, "Jarvis", "on it")])
+    t = FakeThread(77, "widget", [_msg(1, "Alex", "please fix the gps drift"), _msg(2, "Aetheris", "on it")])
     path = asyncio.run(threads.archive_thread(t))
     assert t.deleted and path.endswith("widget-77.md")
     md = open(path).read()
     assert "build the map view" in md and "Shipped v1.2" in md and "gps drift" in md
-    assert "widget-77.md" in open(os.path.join(os.environ["JARVIS_ARCHIVE"], "index.md")).read()
+    assert "widget-77.md" in open(os.path.join(os.environ["AETHERIS_ARCHIVE"], "index.md")).read()
     assert db.one("SELECT status FROM workers WHERE id='wabc'")["status"] == "stopped"
     assert "widget-77.md" in threads.search("GPS drift")
     assert "no matches" in threads.search("zebra unicorn")

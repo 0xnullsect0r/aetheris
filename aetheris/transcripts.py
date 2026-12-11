@@ -1,12 +1,12 @@
 """Full, verbatim conversation transcripts saved before every history compaction.
 
-save(key, msgs) writes the messages about to be compacted, untruncated, as two files on the Jarvis VM:
+save(key, msgs) writes the messages about to be compacted, untruncated, as two files on the Aetheris VM:
   <TRANSCRIPTS>/YYYY-MM-DD_HHMMSS_compaction_<key>.jsonl  one API message per line, exactly as stored
                                                           (text, tool_use, tool_result, thinking...)
   <TRANSCRIPTS>/YYYY-MM-DD_HHMMSS_compaction_<key>.md     the same, rendered for reading and grep
 Writes are atomic (tmp + fsync + rename) and verified by reading back; any failure raises, so the caller
 can refuse to compact rather than lose history. If the primary directory fails, a fallback directory
-under JARVIS_DATA is tried. The archive tool searches/reads these alongside archived threads.
+under AETHERIS_DATA is tried. The archive tool searches/reads these alongside archived threads.
 """
 import json
 import logging
@@ -17,9 +17,9 @@ from pathlib import Path
 
 from . import config
 
-log = logging.getLogger("jarvis.transcripts")
+log = logging.getLogger("aetheris.transcripts")
 
-TRANSCRIPTS = Path(os.environ.get("JARVIS_TRANSCRIPTS", str(config.HOME / "transcripts"))).expanduser()
+TRANSCRIPTS = Path(os.environ.get("AETHERIS_TRANSCRIPTS", str(config.HOME / "transcripts"))).expanduser()
 FALLBACK = config.DATA / "transcripts"
 MARK = "full transcript: "
 
@@ -56,7 +56,7 @@ def _block_md(b) -> str:
 
 
 def render_md(key: str, msgs: list, when: str) -> str:
-    out = [f"# Jarvis conversation transcript: {key}", "",
+    out = [f"# Aetheris conversation transcript: {key}", "",
            f"- saved: {when} (before compaction)", f"- messages: {len(msgs)}", ""]
     for n, m in enumerate(msgs, 1):
         c = m.get("content")

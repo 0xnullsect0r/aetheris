@@ -3,6 +3,51 @@ revision = 5
 requires-python = "==3.13.*"
 
 [[package]]
+name = "aetheris"
+version = "0.2.0"
+source = { editable = "." }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "anthropic" },
+    { name = "discord-ext-voice-recv" },
+    { name = "discord-py", extra = ["voice"] },
+    { name = "faster-whisper" },
+    { name = "kokoro-onnx" },
+    { name = "mcp" },
+    { name = "numpy" },
+    { name = "onnxruntime" },
+    { name = "python-dateutil" },
+    { name = "pyyaml" },
+    { name = "soundfile" },
+    { name = "tokenizers" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.9" },
+    { name = "anthropic", specifier = ">=2.18" },
+    { name = "discord-ext-voice-recv", specifier = ">=0.5.2a179" },
+    { name = "discord-py", extras = ["voice"], specifier = "==2.7.1" },
+    { name = "faster-whisper", specifier = ">=1.2" },
+    { name = "kokoro-onnx", specifier = ">=0.6" },
+    { name = "mcp", specifier = ">=2.3" },
+    { name = "numpy", specifier = ">=2" },
+    { name = "onnxruntime", specifier = ">=1.20" },
+    { name = "python-dateutil", specifier = ">=2.9" },
+    { name = "pyyaml", specifier = ">=6" },
+    { name = "soundfile", specifier = ">=0.12" },
+    { name = "tokenizers", specifier = ">=0.20" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
 source = { registry = "https://pypi.org/simple" }
@@ -558,51 +603,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/01/e1/2069291243c926a2f
 wheels = [
     { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
 ]
-
-[[package]]
-name = "jarvis"
-version = "0.2.0"
-source = { editable = "." }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "anthropic" },
-    { name = "discord-ext-voice-recv" },
-    { name = "discord-py", extra = ["voice"] },
-    { name = "faster-whisper" },
-    { name = "kokoro-onnx" },
-    { name = "mcp" },
-    { name = "numpy" },
-    { name = "onnxruntime" },
-    { name = "python-dateutil" },
-    { name = "pyyaml" },
-    { name = "soundfile" },
-    { name = "tokenizers" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9" },
-    { name = "anthropic", specifier = ">=2.18" },
-    { name = "discord-ext-voice-recv", specifier = ">=0.5.2a179" },
-    { name = "discord-py", extras = ["voice"], specifier = "==2.7.1" },
-    { name = "faster-whisper", specifier = ">=1.2" },
-    { name = "kokoro-onnx", specifier = ">=0.6" },
-    { name = "mcp", specifier = ">=2.3" },
-    { name = "numpy", specifier = ">=2" },
-    { name = "onnxruntime", specifier = ">=1.20" },
-    { name = "python-dateutil", specifier = ">=2.9" },
-    { name = "pyyaml", specifier = ">=6" },
-    { name = "soundfile", specifier = ">=0.12" },
-    { name = "tokenizers", specifier = ">=0.20" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "jiter"

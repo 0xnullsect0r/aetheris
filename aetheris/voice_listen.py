@@ -13,7 +13,7 @@ import davey
 from discord.ext import voice_recv
 from discord.ext.voice_recv import opus as vr_opus
 
-log = logging.getLogger("jarvis.listen")
+log = logging.getLogger("aetheris.listen")
 
 _orig_decode = vr_opus.PacketDecoder._decode_packet
 SILENCE_PCM = b"\x00" * 3840  # 20 ms of 48 kHz stereo s16

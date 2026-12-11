@@ -19,11 +19,11 @@ jobs:
       - name: Install
         run: uv sync
       - name: Import check
-        run: JARVIS_CONFIG=/nonexistent JARVIS_ENV=/nonexistent uv run python -c "import jarvis.brain, jarvis.bot, jarvis.worker_mcp"
+        run: AETHERIS_CONFIG=/nonexistent AETHERIS_ENV=/nonexistent uv run python -c "import aetheris.brain, aetheris.bot, aetheris.worker_mcp"
       - name: Tests
         run: scripts/test.sh .venv/bin/python
       - name: Example config validates
-        run: JARVIS_CONFIG=config.example.yaml JARVIS_ENV=/nonexistent uv run python -m jarvis.config show > /dev/null
+        run: AETHERIS_CONFIG=config.example.yaml AETHERIS_ENV=/nonexistent uv run python -m aetheris.config show > /dev/null
 
   privacy:
     runs-on: ubuntu-latest

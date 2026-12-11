@@ -1,4 +1,4 @@
-"""Offline tests for the long-term memory index (jarvis/recall.py). Run: .venv/bin/python tests/test_recall.py"""
+"""Offline tests for the long-term memory index (aetheris/recall.py). Run: .venv/bin/python tests/test_recall.py"""
 import asyncio
 import io
 import json
@@ -10,15 +10,15 @@ import time
 import zlib
 from pathlib import Path
 
-_SECRETS = Path(tempfile.mkdtemp()) / "jarvis.env"
-_SECRETS.write_text("DISCORD_TOKEN=plainlookingvalue123\nJARVIS_API_HOST=192.0.2.40\nPVE_PASSWORD=correct horse battery\n")
-os.environ["JARVIS_RECALL_SECRET_FILES"] = str(_SECRETS)
+_SECRETS = Path(tempfile.mkdtemp()) / "aetheris.env"
+_SECRETS.write_text("DISCORD_TOKEN=plainlookingvalue123\nAETHERIS_API_HOST=192.0.2.40\nPVE_PASSWORD=correct horse battery\n")
+os.environ["AETHERIS_RECALL_SECRET_FILES"] = str(_SECRETS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
 import numpy as np  # noqa: E402
 
-from jarvis import brain as brain_mod, db, recall, threads, transcripts  # noqa: E402
+from aetheris import brain as brain_mod, db, recall, threads, transcripts  # noqa: E402
 
 PASTE = "BEGINPASTE " + " ".join(f"word{i} lorem ipsum dolor" for i in range(700)) + " ENDPASTE"  # ~20 KB
 
@@ -59,7 +59,7 @@ def test_scrub_secrets():
         "blob Kx9fQ2mZpL7vR4tY8wN3bH6cJ1dS5gA0eU",
         "DISCORD_TOKEN=MTIzNDU2Nzg5MDEyMzQ1Njc4.GabcDE.abcdefghijklmnopqrstuvwxyz0123456789ab",
         "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----",
-        "the env says plainlookingvalue123 here",      # exact value of a secret key in jarvis.env
+        "the env says plainlookingvalue123 here",      # exact value of a secret key in aetheris.env
         "pw is correct horse battery ok",              # exact value with spaces
     ]
     for t in secret_inputs:
@@ -72,7 +72,7 @@ def test_scrub_secrets():
             "upstream/neoforge-26.1.2/src/main/java/net/neoforged/RegionTickScheduler.java",
             "git commit 8f2ecc7a1b2c3d4e5f60718293a4b5c6d7e8f901", "max_tokens: 4096",
             "env PVE_PASS ref pass://Personal/My Proxmox/password", "https://github.com/example/project",
-            "JARVIS_API_HOST=192.0.2.40", "bypassPermissions: enabled"]
+            "AETHERIS_API_HOST=192.0.2.40", "bypassPermissions: enabled"]
     for t in keep:
         assert s(t) == t, (t, s(t))
     assert recall.skip_path("/home/alex/proj/.env") and recall.skip_path("x/.env.local") \
@@ -81,12 +81,12 @@ def test_scrub_secrets():
 
 def test_index_search_read_large_paste():
     _put_history("main", [
-        {"role": "user", "content": "Jarvis, remember the gazebo paint colour is cobalt teal."},
+        {"role": "user", "content": "Aetheris, remember the gazebo paint colour is cobalt teal."},
         {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]},
         {"role": "user", "content": [{"type": "text", "text": "here is the log " + PASTE}]},
         {"role": "user", "content": "my pass token is: DB_PASSWORD=hunter2hunter2 and key sk-ant-api03-zzzzzzzzzzzzzzzzzzzzzz"},
     ])
-    db.ex("INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)", time.time(), "jarvis", "ssh", "restarted nginx on proxy")
+    db.ex("INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)", time.time(), "aetheris", "ssh", "restarted nginx on proxy")
     db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,status,created,task,last_result) VALUES(?,?,?,?,?,?,?,?,?)",
           "w1234", "widget", "~/Projects/widget", "builder", "sess-1", "stopped", time.time(),
           "add sector timing", "Done: sector timing shipped in commit abc123")
@@ -153,7 +153,7 @@ def test_incremental_dedupe_filters():
     tp.with_suffix(".jsonl").unlink()
     s = recall.index(remote=False)
     assert s["deleted"] >= 1 and not recall.search_hits("quokka", source="transcript")
-    # agent tagging: Claude Code session docs get the Jarvis worker id
+    # agent tagging: Claude Code session docs get the Aetheris worker id
     c = recall.connect()
     recall.upsert(c, recall._doc("cc:-home-alex-Projects-widget/sess-1", "agent", "widget-builder", [
         (time.time(), "assistant", "Implemented sector timing overlay")], "sig1", agent="widget-builder", thread="widget"))
@@ -235,7 +235,7 @@ def test_batch_jobs_are_capped_and_niced():
     assert "nice -n 19 ionice -c3" in src  # remote export on the worker host
     assert "batch_priority()" in inspect.getsource(recall.embed_missing)
     unit = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                             "deploy/jarvis-recall.service")).read()
+                             "deploy/aetheris-recall.service")).read()
     assert "Nice=19" in unit and "IOSchedulingClass=idle" in unit
     pid = os.fork()
     if pid == 0:  # child: lower itself and report

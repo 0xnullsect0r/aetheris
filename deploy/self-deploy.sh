@@ -3,22 +3,22 @@
 # Ships the code (and the private config.yaml) to the brain host, restarts the brain once it is idle, health-checks
 # it, and rolls the code AND config back automatically if it comes up unhealthy.
 #
-# Settings (env wins, else config.yaml via `python -m jarvis.config get`):
-#   JARVIS_DEPLOY_TARGET   ssh target of the brain host, e.g. jarvis@203.0.113.5 (deploy.target).
+# Settings (env wins, else config.yaml via `python -m aetheris.config get`):
+#   AETHERIS_DEPLOY_TARGET   ssh target of the brain host, e.g. aetheris@203.0.113.5 (deploy.target).
 #                          Empty = the brain runs on this machine: restart the local service only.
-#   JARVIS_DEPLOY_API_URL  the brain's API as seen from the target host (deploy.api_url), default http://127.0.0.1:8787
-#   JARVIS_DEPLOY_CONFIG   local config.yaml to ship (default ~/.config/jarvis/config.yaml; skipped if missing)
-#   JARVIS_WORKER_COPY     local worker copy to refresh (default ~/jarvis, used by the worker MCP; "" = skip)
-#   JARVIS_DEPLOY_WAIT     max seconds to wait for the brain to go idle (deploy.wait_seconds, default 900)
+#   AETHERIS_DEPLOY_API_URL  the brain's API as seen from the target host (deploy.api_url), default http://127.0.0.1:8787
+#   AETHERIS_DEPLOY_CONFIG   local config.yaml to ship (default ~/.config/aetheris/config.yaml; skipped if missing)
+#   AETHERIS_WORKER_COPY     local worker copy to refresh (default ~/aetheris, used by the worker MCP; "" = skip)
+#   AETHERIS_DEPLOY_WAIT     max seconds to wait for the brain to go idle (deploy.wait_seconds, default 900)
 set -uo pipefail
-SRC="${JARVIS_SRC:-$(cd "$(dirname "$0")/.." && pwd)}"
+SRC="${AETHERIS_SRC:-$(cd "$(dirname "$0")/.." && pwd)}"
 PY="$SRC/.venv/bin/python"; [ -x "$PY" ] || PY=python3
-cfg() { (cd "$SRC" && "$PY" -m jarvis.config get "$1" 2>/dev/null); }
-VM="${JARVIS_DEPLOY_TARGET:-$(cfg deploy.target)}"
-API="${JARVIS_DEPLOY_API_URL:-$(cfg deploy.api_url)}"; API="${API:-http://127.0.0.1:8787}"
-WAIT="${JARVIS_DEPLOY_WAIT:-$(cfg deploy.wait_seconds)}"; WAIT="${WAIT:-900}"
-CONF="${JARVIS_DEPLOY_CONFIG:-$HOME/.config/jarvis/config.yaml}"
-WORKER_COPY="${JARVIS_WORKER_COPY-$HOME/jarvis}"
+cfg() { (cd "$SRC" && "$PY" -m aetheris.config get "$1" 2>/dev/null); }
+VM="${AETHERIS_DEPLOY_TARGET:-$(cfg deploy.target)}"
+API="${AETHERIS_DEPLOY_API_URL:-$(cfg deploy.api_url)}"; API="${API:-http://127.0.0.1:8787}"
+WAIT="${AETHERIS_DEPLOY_WAIT:-$(cfg deploy.wait_seconds)}"; WAIT="${WAIT:-900}"
+CONF="${AETHERIS_DEPLOY_CONFIG:-$HOME/.config/aetheris/config.yaml}"
+WORKER_COPY="${AETHERIS_WORKER_COPY-$HOME/aetheris}"
 EX="--exclude .venv --exclude .git --exclude __pycache__ --exclude config.yaml --exclude .env"
 
 if [ -n "$VM" ]; then
@@ -29,33 +29,33 @@ fi
 echo "[self-deploy] source $SRC -> ${VM:-this machine}${WORKER_COPY:+ + worker copy $WORKER_COPY}"
 
 # preflight: offline tests (incl. the API's strict-tool limits, which /health can't catch) and the privacy check
-if ! bash "$SRC/scripts/test.sh" "$PY" >/tmp/jarvis-deploy-tests.log 2>&1; then
-  grep -E "^FAIL" /tmp/jarvis-deploy-tests.log; echo "[self-deploy] tests failed — not deploying"; exit 3
+if ! bash "$SRC/scripts/test.sh" "$PY" >/tmp/aetheris-deploy-tests.log 2>&1; then
+  grep -E "^FAIL" /tmp/aetheris-deploy-tests.log; echo "[self-deploy] tests failed — not deploying"; exit 3
 fi
-TOK=$(R 'grep -h ^JARVIS_API_TOKEN= ~/.config/jarvis/jarvis.env 2>/dev/null | cut -d= -f2') || true
+TOK=$(R 'grep -h ^AETHERIS_API_TOKEN= ~/.config/aetheris/aetheris.env 2>/dev/null | cut -d= -f2') || true
 
 # snapshot code + config for rollback
-R 'rm -rf ~/jarvis.bak && cp -a ~/jarvis ~/jarvis.bak && { [ -f ~/.config/jarvis/config.yaml ] && cp -a ~/.config/jarvis/config.yaml ~/.config/jarvis/config.yaml.bak || rm -f ~/.config/jarvis/config.yaml.bak; }' \
+R 'rm -rf ~/aetheris.bak && cp -a ~/aetheris ~/aetheris.bak && { [ -f ~/.config/aetheris/config.yaml ] && cp -a ~/.config/aetheris/config.yaml ~/.config/aetheris/config.yaml.bak || rm -f ~/.config/aetheris/config.yaml.bak; }' \
   || { echo "[self-deploy] snapshot failed"; exit 2; }
 
 if [ -n "$WORKER_COPY" ] && [ "$(realpath -m "$WORKER_COPY")" != "$(realpath -m "$SRC")" ]; then
   rsync -a $EX "$SRC"/ "$WORKER_COPY/"
 fi
 if [ -n "$VM" ]; then
-  rsync -a $EX "$SRC"/ "$VM:jarvis/" || { echo "[self-deploy] rsync to $VM failed"; exit 2; }
+  rsync -a $EX "$SRC"/ "$VM:aetheris/" || { echo "[self-deploy] rsync to $VM failed"; exit 2; }
   if [ -f "$CONF" ]; then
-    R 'mkdir -p ~/.config/jarvis' && rsync -a --chmod=F600 "$CONF" "$VM:.config/jarvis/config.yaml" \
+    R 'mkdir -p ~/.config/aetheris' && rsync -a --chmod=F600 "$CONF" "$VM:.config/aetheris/config.yaml" \
       || { echo "[self-deploy] config copy failed"; exit 2; }
   fi
 else
-  [ "$(realpath -m "$SRC")" != "$(realpath -m ~/jarvis)" ] && rsync -a $EX "$SRC"/ ~/jarvis/
+  [ "$(realpath -m "$SRC")" != "$(realpath -m ~/aetheris)" ] && rsync -a $EX "$SRC"/ ~/aetheris/
 fi
-R 'cd ~/jarvis && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; }' || { echo "[self-deploy] uv sync failed"; exit 2; }
-R 'cd ~/jarvis && .venv/bin/python -m jarvis.config check' || echo "[self-deploy] WARNING: config check reported problems (see above)"
+R 'cd ~/aetheris && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; }' || { echo "[self-deploy] uv sync failed"; exit 2; }
+R 'cd ~/aetheris && .venv/bin/python -m aetheris.config check' || echo "[self-deploy] WARNING: config check reported problems (see above)"
 
 # Restart only when no brain turn / owner message / compaction is in flight, so no reply is dropped.
 # (Messages cut off anyway are re-run on startup.)
-curl_api() { R "curl -sk -m3 -H 'X-Jarvis-Token: $TOK' $API$1" 2>/dev/null; }
+curl_api() { R "curl -sk -m3 -H 'X-Aetheris-Token: $TOK' $API$1" 2>/dev/null; }
 waited=0; idle_n=0
 while [ "$waited" -lt "$WAIT" ]; do
   b=$(curl_api /busy)
@@ -68,7 +68,7 @@ while [ "$waited" -lt "$WAIT" ]; do
   sleep 3; waited=$((waited+3))
 done
 [ "$waited" -ge "$WAIT" ] && echo "[self-deploy] still busy after ${WAIT}s; restarting anyway (cut-off messages are re-run on startup)"
-R 'systemctl --user restart jarvis'
+R 'systemctl --user restart aetheris'
 
 ok=
 for i in $(seq 1 24); do
@@ -77,15 +77,15 @@ for i in $(seq 1 24); do
 done
 
 if [ -n "$ok" ]; then
-  R 'rm -rf ~/jarvis.bak ~/.config/jarvis/config.yaml.bak'
+  R 'rm -rf ~/aetheris.bak ~/.config/aetheris/config.yaml.bak'
   # long-term memory reindex timer (idempotent)
-  R 'mkdir -p ~/.config/systemd/user && cp ~/jarvis/deploy/jarvis-recall.service ~/jarvis/deploy/jarvis-recall.timer ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now jarvis-recall.timer' \
-    || echo "[self-deploy] WARNING: could not install jarvis-recall.timer"
+  R 'mkdir -p ~/.config/systemd/user && cp ~/aetheris/deploy/aetheris-recall.service ~/aetheris/deploy/aetheris-recall.timer ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now aetheris-recall.timer' \
+    || echo "[self-deploy] WARNING: could not install aetheris-recall.timer"
   echo "[self-deploy] OK — brain healthy on new version"
   exit 0
 fi
 
 echo "[self-deploy] UNHEALTHY after restart — rolling back"
-R 'rm -rf ~/jarvis && mv ~/jarvis.bak ~/jarvis && { [ -f ~/.config/jarvis/config.yaml.bak ] && mv ~/.config/jarvis/config.yaml.bak ~/.config/jarvis/config.yaml || true; } && cd ~/jarvis && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; } && systemctl --user restart jarvis'
+R 'rm -rf ~/aetheris && mv ~/aetheris.bak ~/aetheris && { [ -f ~/.config/aetheris/config.yaml.bak ] && mv ~/.config/aetheris/config.yaml.bak ~/.config/aetheris/config.yaml || true; } && cd ~/aetheris && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; } && systemctl --user restart aetheris'
 echo "[self-deploy] rolled back. The new code is pushed to git but NOT live; report what failed."
 exit 1

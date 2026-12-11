@@ -1,5 +1,5 @@
 [Unit]
-Description=Reindex Jarvis's long-term memory every 15 minutes
+Description=Reindex Aetheris's long-term memory every 15 minutes
 
 [Timer]
 OnBootSec=3min

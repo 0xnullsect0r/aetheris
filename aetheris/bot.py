@@ -20,7 +20,7 @@ from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE rec
 from .brain import brain
 from .workers import Sink, Worker, manager
 
-log = logging.getLogger("jarvis.bot")
+log = logging.getLogger("aetheris.bot")
 OWNER, NAME = config.OWNER, config.NAME
 CATEGORY = config.get("discord.category") or NAME
 _CH = config.get("discord.channels") or {}
@@ -35,11 +35,11 @@ _SHORT = re.compile(rf"^\s*{re.escape((config.get('assistant.wake_word') or NAME
 
 
 def addressed(text: str) -> bool:
-    """'Jarvis, ...' (the wake word) or the 'j:' / 'j,' shorthand: meant for the brain, not the thread's worker."""
+    """'Aetheris, ...' (the wake word) or the 'j:' / 'j,' shorthand: meant for the brain, not the thread's worker."""
     return bool(ADDRESSED.match(text or "") or _SHORT.match(text or ""))
 # Bridged channels (discord.bridged_channels: ids owned by another bridge bot, or any channel whose topic starts
 # with "[bridge]"). The brain answers there only when a message starts with the wake word.
-INTERIM_AFTER = 20      # project threads only: seconds of silence before Jarvis says it is still working
+INTERIM_AFTER = 20      # project threads only: seconds of silence before Aetheris says it is still working
 INTERIM_REPEAT = 90     # then at most this often while the silence lasts
 # discord.quiet_dm: in the DM and #inbox the ONLY working indicator is Discord's typing indicator. No ack text,
 # no emoji, no 'still working' / 'compacting' status lines, no reactions. Threads keep their indicators.
@@ -100,6 +100,17 @@ QUIET = {"allowed_mentions": discord.AllowedMentions.none()}
 def thread_start_text(role: str, wid: str, project: str, cwd: str) -> str:
     return (f"{role} **{wid}** for **{project}** in `{cwd}`. "
             f"Talk to it here; start a message with “{NAME},” to talk to me instead.")
+
+
+async def _read_image(src: str) -> bytes:
+    """Image bytes from a local path (~ expanded) or an http(s) URL."""
+    if src.startswith(("http://", "https://")):
+        import aiohttp
+        async with aiohttp.ClientSession() as s:
+            async with s.get(src, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                r.raise_for_status()
+                return await r.read()
+    return Path(src).expanduser().read_bytes()
 
 class QuestionView(discord.ui.View):
     def __init__(self, qid: str, options: list[str]):
@@ -276,7 +287,7 @@ def with_footer(text: str, footer: str | None = None, limit: int = 2000) -> list
     return parts
 
 
-class JarvisBot(discord.Client, Sink):
+class AetherisBot(discord.Client, Sink):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
@@ -362,7 +373,17 @@ class JarvisBot(discord.Client, Sink):
         if not g:
             log.error("guild %s not found", config.DISCORD_GUILD_ID)
             return
-        cat = discord.utils.get(g.categories, name=CATEGORY) or await g.create_category(CATEGORY)
+        known = db.kv_get("channels", {}) or {}
+        cat = discord.utils.get(g.categories, name=CATEGORY)
+        if not cat:
+            # the assistant (or its category) was renamed in config: rename the category we created before
+            prev = g.get_channel(int(known.get("inbox") or 0))
+            if prev is not None and getattr(prev, "category", None) is not None:
+                cat = prev.category
+                await cat.edit(name=CATEGORY, reason="category renamed in config")
+                log.info("renamed category to %s", CATEGORY)
+            else:
+                cat = await g.create_category(CATEGORY)
         for key, (name, topic) in TEXT_CHANNELS.items():
             c = discord.utils.get(g.text_channels, name=name)
             if not c:
@@ -370,9 +391,56 @@ class JarvisBot(discord.Client, Sink):
             self.ch[key] = c.id
         v = discord.utils.get(g.voice_channels, name=VOICE_CHANNEL)
         if not v:
-            v = await g.create_voice_channel(VOICE_CHANNEL, category=cat)
+            prev = g.get_channel(int(known.get("voice") or 0))
+            if isinstance(prev, discord.VoiceChannel):
+                v = prev
+                await v.edit(name=VOICE_CHANNEL, reason="voice channel renamed in config")
+                log.info("renamed voice channel to %s", VOICE_CHANNEL)
+            else:
+                v = await g.create_voice_channel(VOICE_CHANNEL, category=cat)
         self.ch["voice"] = v.id
         db.kv_set("channels", self.ch)
+        try:
+            await self.apply_branding(g)
+        except Exception:
+            log.exception("branding failed")
+
+    async def apply_branding(self, g: discord.Guild | None = None) -> list[str]:
+        """Bot username / avatar, server nickname and server icon from config `branding.*` (a file path or an
+        https URL). Each is applied once per change (content hash in kv), so restarts don't hit Discord's limits."""
+        import hashlib
+        b = config.get("branding") or {}
+        done: list[str] = []
+        g = g or self.get_guild(config.DISCORD_GUILD_ID)
+        want_user = (b.get("username") or "").strip()
+        if want_user and self.user and self.user.name != want_user:
+            try:
+                await self.user.edit(username=want_user)
+                done.append(f"username {want_user}")
+            except discord.HTTPException as e:  # Discord allows ~2 username changes per hour
+                log.warning("username change refused: %s", e)
+        want_nick = b.get("nickname")
+        if want_nick is not None and g and g.me and (g.me.nick or "") != want_nick:
+            await g.me.edit(nick=want_nick or None)
+            done.append(f"nickname {want_nick or '(none)'}")
+        for key in ("avatar", "server_icon"):
+            src = (b.get(key) or "").strip()
+            if not src or (key == "server_icon" and not g):
+                continue
+            data = await _read_image(src)
+            sig = hashlib.sha256(data).hexdigest()
+            if db.kv_get(f"branding_{key}") == sig:
+                continue
+            if key == "avatar":
+                await self.user.edit(avatar=data)
+            else:
+                await g.edit(icon=data, reason="branding.server_icon")
+            db.kv_set(f"branding_{key}", sig)
+            done.append(key)
+        if done:
+            log.info("branding applied: %s", ", ".join(done))
+            db.audit(NAME.lower(), "branding", ", ".join(done))
+        return done
 
     def chan(self, name: str):
         return self.get_channel(self.ch.get(name, 0))
@@ -521,7 +589,7 @@ class JarvisBot(discord.Client, Sink):
                 log.warning("recovery: message %s in %s not found", mid, cid)
                 continue
             log.warning("recovering unanswered message %s from the owner in %s", mid, cid)
-            db.audit("jarvis", "recover_msg", f"{mid} in {cid}: {(msg.content or '')[:200]}")
+            db.audit("aetheris", "recover_msg", f"{mid} in {cid}: {(msg.content or '')[:200]}")
             self._recovered.add(mid)
             asyncio.create_task(self.on_message(msg))
 
@@ -677,13 +745,13 @@ class JarvisBot(discord.Client, Sink):
     async def send_reply(self, ch, text: str, speak: bool = False):
         for part in (with_footer(text) if self.shows_typing(ch) else chunks(text)):
             await ch.send(part)
-        live = self._owner_in_voice() and not getattr(ch, "_jarvis_voice", False)
+        live = self._owner_in_voice() and not getattr(ch, "_aetheris_voice", False)
         if live:
             asyncio.create_task(self.speak(text, posted=time.time()))
         if speak and config.VOICE_ENABLED and not live:  # in the call he hears it live; skip the voice note
             try:
                 path = await voice.tts(text, "ogg")
-                await ch.send(file=discord.File(path, filename="jarvis.ogg"))
+                await ch.send(file=discord.File(path, filename=f"{NAME.lower()}.ogg"))
                 os.unlink(path)
             except Exception:
                 log.exception("tts reply failed")
@@ -740,7 +808,7 @@ class JarvisBot(discord.Client, Sink):
         auto = await brain.try_autoanswer(w.line() if w else r["worker_id"], r["question"], opts)
         t = await self.get_thread(w.thread_id) if w else None
         if auto:
-            api.answer_question(qid, auto, by="jarvis")
+            api.answer_question(qid, auto, by="aetheris")
             if t:
                 await t.send(f"❓ {r['question']}\n-# Answered from memory: **{auto}** (reply here to override)")
             return
@@ -782,7 +850,7 @@ class JarvisBot(discord.Client, Sink):
     # ---------- delivery ----------
     async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False):
         route = av.route(urgency)
-        db.audit("jarvis", f"deliver:{route}", text[:500])
+        db.audit("aetheris", f"deliver:{route}", text[:500])
         if route == "queue":
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
             return
@@ -809,6 +877,21 @@ class JarvisBot(discord.Client, Sink):
                 self.typing_poke(inbox)
         if route == "voice":
             asyncio.create_task(self.call(text))
+
+    async def voice_note(self, text: str) -> str:
+        """Say text to the owner: live if they are in the voice channel, else a TTS voice note in the DM."""
+        if not config.VOICE_ENABLED:
+            return "voice is disabled (voice.enabled)"
+        if self._owner_in_voice():
+            asyncio.create_task(self.speak(text, posted=time.time()))
+            return "speaking in the voice channel"
+        path = await voice.tts(text, "ogg")
+        try:
+            owner = await self.owner()
+            await owner.send(file=discord.File(path, filename=f"{NAME.lower()}.ogg"))
+        finally:
+            os.unlink(path)
+        return f"voice note sent ({voice.tts_provider()})"
 
     def _owner_in_voice(self) -> bool:
         g = self.get_guild(config.DISCORD_GUILD_ID)
@@ -1088,7 +1171,7 @@ class JarvisBot(discord.Client, Sink):
         def owner_only(inter: discord.Interaction) -> bool:
             return inter.user.id == config.DISCORD_OWNER_ID
 
-        @tree.command(description="How Jarvis may reach you right now, budget, workers")
+        @tree.command(description="How Aetheris may reach you right now, budget, workers")
         async def status(inter: discord.Interaction):
             if not owner_only(inter):
                 return await inter.response.send_message("No.", ephemeral=True)
@@ -1148,5 +1231,5 @@ class JarvisBot(discord.Client, Sink):
 
 
 def run():
-    bot = JarvisBot()
+    bot = AetherisBot()
     bot.run(config.DISCORD_TOKEN, log_handler=None)

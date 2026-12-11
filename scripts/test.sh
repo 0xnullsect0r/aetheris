@@ -6,11 +6,11 @@ cd "$(dirname "$0")/.."
 PY=${1:-$( [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3 )}
 fail=0
 for t in tests/test_*.py; do
-  if "$PY" -m pytest -q -p no:cacheprovider "$t" >/tmp/jarvis-test.$$ 2>&1; then
+  if "$PY" -m pytest -q -p no:cacheprovider "$t" >/tmp/aetheris-test.$$ 2>&1; then
     echo "pass $t"
   else
-    echo "FAIL $t"; tail -25 /tmp/jarvis-test.$$; fail=1
+    echo "FAIL $t"; tail -25 /tmp/aetheris-test.$$; fail=1
   fi
 done
-rm -f /tmp/jarvis-test.$$
+rm -f /tmp/aetheris-test.$$
 exit $fail

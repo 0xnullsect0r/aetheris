@@ -4,21 +4,21 @@ Source's librarian (Web LXC /opt/sites/source) does: chunks in SQLite, FTS5 (por
 snowflake-arctic-embed-m-v1.5 (ONNX, CPU, CLS pooling, query prefix), fused with reciprocal-rank fusion (k=60),
 at most 2 hits per document, each hit cited with its source and location. This is the same design, here:
 
-  corpus   DMs/#inbox/voice/thread histories (jarvis.db), compaction transcripts (~/transcripts), archived
+  corpus   DMs/#inbox/voice/thread histories (aetheris.db), compaction transcripts (~/transcripts), archived
            threads (~/archive/threads), audit log, workers (task + final result), memories, community reports,
            and, pulled from the worker host over ssh: every Claude Code session (all workers/builders/planners and
            any other agent), HANDOFF/CLAUDE/AGENTS/LEDGER/PLAN/README of every repo under workers.project_roots,
-           each repo's git log (changelog), community report files and an older jarvis.db if one is there.
+           each repo's git log (changelog), community report files and an older aetheris.db if one is there.
   index    <DATA>/recall.db: docs (full scrubbed text, readable by offset), chunks (~1.6 KB, packed on message
            boundaries so appends only touch the tail; tagged source/agent/thread/date), chunks_fts (FTS5),
            vecs (embedding per chunk-text hash: dedupes identical text and survives reindexing).
   updates  incremental: a doc is re-chunked only when its signature (mtime/size/row max) changes; only new
-           chunk texts are embedded. `jarvis-recall index` runs from a systemd timer; `rebuild` starts over.
+           chunk texts are embedded. `aetheris-recall index` runs from a systemd timer; `rebuild` starts over.
   privacy  every text passes scrub() before it is stored: key/token/password patterns, PEM keys, env-style
-           secret assignments, high-entropy blobs and the exact values of secrets in jarvis.env are replaced
+           secret assignments, high-entropy blobs and the exact values of secrets in aetheris.env are replaced
            by [REDACTED]; .env/credential/key files are never read.
 
-The export half (`python3 -m jarvis.recall export`) runs on the worker host with the stdlib only.
+The export half (`python3 -m aetheris.recall export`) runs on the worker host with the stdlib only.
 """
 import argparse
 import hashlib
@@ -35,8 +35,8 @@ from pathlib import Path
 
 from . import config
 
-DB = Path(os.environ.get("JARVIS_RECALL_DB", str(config.DATA / "recall.db")))
-MODEL_DIR = Path(os.environ.get("JARVIS_RECALL_MODEL", str(config.MODELS / "arctic-embed-m-v1.5")))
+DB = Path(os.environ.get("AETHERIS_RECALL_DB", str(config.DATA / "recall.db")))
+MODEL_DIR = Path(os.environ.get("AETHERIS_RECALL_MODEL", str(config.MODELS / "arctic-embed-m-v1.5")))
 MODEL_REPO = "Snowflake/snowflake-arctic-embed-m-v1.5"
 MODEL_FILES = ("onnx/model.onnx", "tokenizer.json", "config.json")
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
@@ -100,7 +100,7 @@ def _exact_secrets() -> list[str]:
     global _exact
     if _exact is None:
         vals = set()
-        for f in (config.ENV_FILE, *[Path(p) for p in os.environ.get("JARVIS_RECALL_SECRET_FILES", "").split(":") if p]):
+        for f in (config.ENV_FILE, *[Path(p) for p in os.environ.get("AETHERIS_RECALL_SECRET_FILES", "").split(":") if p]):
             try:
                 for line in Path(f).read_text().splitlines():
                     k, _, v = line.partition("=")
@@ -339,7 +339,7 @@ def _project_from_dir(name: str) -> str:
 
 
 def db_docs(db_path: Path, prefix: str = "") -> list[dict]:
-    """Docs from a jarvis.db (the live one, or an older one found on the worker host)."""
+    """Docs from a aetheris.db (the live one, or an older one found on the worker host)."""
     if not Path(db_path).exists():
         return []
     c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
@@ -363,7 +363,7 @@ def db_docs(db_path: Path, prefix: str = "") -> list[dict]:
             title = {"main": f"{config.OWNER} <-> {config.NAME} main conversation (DM, #inbox, voice)"}.get(
                 key, f"conversation {key}")
             out.append(_doc(f"{prefix}conv:{key}", "conversation", title, segs_from_messages(msgs, r["updated"]),
-                            f"{r['updated']}:{len(r['messages'])}", agent="jarvis", thread=thread or kind,
+                            f"{r['updated']}:{len(r['messages'])}", agent="aetheris", thread=thread or kind,
                             ts=r["updated"]))
     if "audit" in tables:
         days = {}
@@ -372,7 +372,7 @@ def db_docs(db_path: Path, prefix: str = "") -> list[dict]:
             days.setdefault(d, []).append((r["ts"], f"{r['actor']} {r['action']}", r["detail"] or ""))
         for d, segs in days.items():
             out.append(_doc(f"{prefix}audit:{d}", "audit", f"audit log {d}", segs, f"{len(segs)}:{segs[-1][0]}",
-                            agent="jarvis", ts=segs[-1][0]))
+                            agent="aetheris", ts=segs[-1][0]))
     if "workers" in tables:
         for r in c.execute("SELECT * FROM workers"):
             segs = [(r["created"], "task", r["task"] or "")]
@@ -387,7 +387,7 @@ def db_docs(db_path: Path, prefix: str = "") -> list[dict]:
             label = r["kind"] + (f" mode={r['mode']}" if r["mode"] else "") + (" (inactive)" if "active" in r.keys() and not r["active"] else "")
             out.append(_doc(f"{prefix}memory:{r['id']}", "memory", f"memory #{r['id']} ({r['kind']})",
                             [(ts, label, r["text"])], hashlib.sha1(json.dumps(dict(r), default=str).encode()).hexdigest()[:16],
-                            agent="jarvis", ts=ts))
+                            agent="aetheris", ts=ts))
     rt = "community_reports"
     if rt in tables:
         for r in c.execute(f"SELECT * FROM {rt}"):
@@ -416,7 +416,7 @@ def local_file_docs() -> list[tuple[str, Path, callable]]:
             items.append((f"transcript:{f.stem}", f, _load_transcript))
         for f in d.glob("*.md"):
             if not f.with_suffix(".jsonl").exists():
-                items.append((f"transcript:{f.stem}", f, _load_md("transcript", "jarvis")))
+                items.append((f"transcript:{f.stem}", f, _load_md("transcript", "aetheris")))
     if threads.ARCHIVE.exists():
         for f in threads.ARCHIVE.glob("*.md"):
             if f.name != "index.md":
@@ -430,7 +430,7 @@ def _load_transcript(doc_id, f: Path) -> dict:
     ts = f.stat().st_mtime
     key = m.group(3) if m else f.stem
     return _doc(doc_id, "transcript", f"compaction transcript {key} ({f.name})", segs_from_messages(msgs, ts),
-                _sig(f), agent="jarvis", thread="dm" if key == "main" else key, ts=ts)
+                _sig(f), agent="aetheris", thread="dm" if key == "main" else key, ts=ts)
 
 
 def _load_md(source, agent):
@@ -486,7 +486,7 @@ def remote_items(home: Path) -> list[tuple[str, str, str]]:
         for f in hr.rglob("*"):
             if f.is_file() and f.suffix in (".md", ".txt", ".json") and not skip_path(f) and f.stat().st_size < 2_000_000:
                 items.append((f"community-file:{f.relative_to(hr)}", "communityfile", str(f)))
-    old = home / ".local/share/jarvis/jarvis.db"
+    old = home / ".local/share/aetheris/aetheris.db"
     if old.exists():
         items.append(("remote-db", "db", str(old)))
     return items
@@ -558,7 +558,7 @@ def export(known: dict, home: Path | None = None, out=sys.stdout) -> None:
         try:
             docs = remote_load(doc_id, kind, path, sig)
             if kind == "db":  # a marker doc carries the db's own signature
-                docs.append(_doc(doc_id, "meta", "worker-host jarvis.db (older install)", [], sig))
+                docs.append(_doc(doc_id, "meta", "worker-host aetheris.db (older install)", [], sig))
             for d in docs:
                 present.append(d["id"])
                 if known.get(d["id"]) == d["sig"]:
@@ -602,7 +602,7 @@ class Embedder:
     """snowflake-arctic-embed-m-v1.5 via onnxruntime on CPU (identical to Source's librarian)."""
 
     def __init__(self, model_dir: Path = MODEL_DIR, threads: int | None = None):
-        threads = clamp_threads(threads if threads is not None else os.environ.get("JARVIS_RECALL_THREADS", "2"))
+        threads = clamp_threads(threads if threads is not None else os.environ.get("AETHERIS_RECALL_THREADS", "2"))
         self.threads = threads
         import onnxruntime as ort
         from tokenizers import Tokenizer
@@ -752,16 +752,16 @@ def _gc(c) -> None:
 
 # ----------------------------------------------------------------------------------------------- indexing
 def _remote_cmd() -> list[str] | None:
-    host = os.environ.get("JARVIS_RECALL_REMOTE", config.WORKER_HOST)
+    host = os.environ.get("AETHERIS_RECALL_REMOTE", config.WORKER_HOST)
     if not host or not config.get("recall.remote_export", True):
         return None
     import shlex
-    rd = config.REMOTE_JARVIS_DIR
+    rd = config.REMOTE_AETHERIS_DIR
     roots = ",".join(config.get("workers.project_roots") or ["~"])
     reports = config.get("community_watch.reports_dir") or "~/Projects/community-reports"
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host,
-            f"cd {shlex.quote(rd)} && JARVIS_CONFIG=/nonexistent PYTHONPATH={shlex.quote(rd)} nice -n 19 ionice -c3 "
-            f"python3 -m jarvis.recall export --roots {shlex.quote(roots)} --reports {shlex.quote(reports)}"]
+            f"cd {shlex.quote(rd)} && AETHERIS_CONFIG=/nonexistent PYTHONPATH={shlex.quote(rd)} nice -n 19 ionice -c3 "
+            f"python3 -m aetheris.recall export --roots {shlex.quote(roots)} --reports {shlex.quote(reports)}"]
 
 
 def index(rebuild: bool = False, remote: bool = True, embed: bool = True, log=print) -> dict:
@@ -791,7 +791,7 @@ def index(rebuild: bool = False, remote: bool = True, embed: bool = True, log=pr
         if stats["changed"] % 50 == 0:
             c.commit()
 
-    # local: live jarvis.db + transcripts + archived threads
+    # local: live aetheris.db + transcripts + archived threads
     for d in db_docs(config.DB_PATH):
         put(d)
     for doc_id, f, loader in local_file_docs():
@@ -836,7 +836,7 @@ def index(rebuild: bool = False, remote: bool = True, embed: bool = True, log=pr
         if doc_id.startswith(local_prefixes) or remote_ok:
             delete_doc(c, doc_id)
             stats["deleted"] += 1
-    _tag_workers(c)  # agent tagging: Claude Code session ids -> Jarvis worker ids
+    _tag_workers(c)  # agent tagging: Claude Code session ids -> Aetheris worker ids
     _gc(c)
     _bump(c)
     c.commit()
@@ -845,7 +845,7 @@ def index(rebuild: bool = False, remote: bool = True, embed: bool = True, log=pr
         if emb:
             stats["embedded"] = embed_missing(c, emb, log=log)
         else:
-            stats["errors"].append(f"no embedding model at {MODEL_DIR} (run: jarvis-recall setup); keyword search only")
+            stats["errors"].append(f"no embedding model at {MODEL_DIR} (run: aetheris-recall setup); keyword search only")
     _bump(c)
     c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('last_index',?)", (json.dumps({"at": time.time(), **stats}),))
     c.commit()
@@ -857,7 +857,7 @@ def index(rebuild: bool = False, remote: bool = True, embed: bool = True, log=pr
 
 
 def _tag_workers(c) -> None:
-    """Claude Code sessions started by Jarvis get the worker id (and kind) as their agent tag."""
+    """Claude Code sessions started by Aetheris get the worker id (and kind) as their agent tag."""
     if not config.DB_PATH.exists():
         return
     j = sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True, timeout=30)
@@ -1060,7 +1060,7 @@ def read(doc_id: str, offset: int = 0, max_chars: int = 12000) -> str | None:
 
 def stats_text() -> str:
     if not DB.exists():
-        return "memory index not built yet (jarvis-recall index)"
+        return "memory index not built yet (aetheris-recall index)"
     c = _con()
     s = corpus_stats(c)
     last = c.execute("SELECT v FROM meta WHERE k='last_index'").fetchone()
@@ -1082,7 +1082,7 @@ def warm() -> None:
 
 # ----------------------------------------------------------------------------------------------- CLI
 def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(prog="jarvis-recall", description="Jarvis long-term memory index")
+    ap = argparse.ArgumentParser(prog="aetheris-recall", description="Aetheris long-term memory index")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("setup", help="download the embedding model")
     p = sub.add_parser("index", help="incremental index of all sources")
