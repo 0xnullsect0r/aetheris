@@ -112,7 +112,7 @@ def test_keepalive_continuous_through_long_turn_and_stops_after_reply():
         t0, t_end = asyncio.run(go())
     reply_at = max(e[1] for e in ch.events if e[0] == "send")
     assert ch.sends()[0] == "On it: checking the server."
-    assert ch.sends()[-1].startswith("all done\n-# ")
+    assert ch.sends()[-1] == "all done"
     assert max_gap(ch.typed(), t0, reply_at) < 0.2, ch.events  # never more than ~one period without typing
     assert not ch.typed(after=t_end), "typing must stop once the reply is sent"
     assert not b._typers
@@ -267,30 +267,8 @@ def test_typing_stops_when_turn_fails():
     assert ch.typed() and not ch.typed(after=t) and not b._typers
 
 
-# ---------- reply divider ----------
-def test_footer_default_and_off_switch():
-    f = bot_mod.reply_footer(1_700_000_000)
-    assert f.startswith("-# ") and "<t:1700000000:t>" in f and config.NAME in f
-    assert len(f) <= 40 and "\n" not in f  # one short line: no wrap on a narrow phone
-    with patched((config, "C", {**config.C, "discord": {**config.C["discord"], "reply_footer": ""}})):
-        assert bot_mod.reply_footer() == ""
-        assert bot_mod.with_footer("hello") == ["hello"]
-
-
-def test_with_footer_chunking_respects_limit():
-    f = bot_mod.reply_footer()
-    assert bot_mod.with_footer("short") == [f"short\n{f}"]
-    long = "\n".join("x" * 100 for _ in range(40))          # ~4 KB -> several parts
-    parts = bot_mod.with_footer(long)
-    assert parts[-1].endswith(f) and all(len(p) <= 2000 for p in parts)
-    assert sum(p.count(f) for p in parts) == 1
-    full = "y" * 1890                                       # last part can't take the footer: it goes alone
-    parts = bot_mod.with_footer(full, limit=1900)
-    assert parts == [full, f]
-    assert bot_mod.with_footer("") == [f]
-
-
-def test_footer_only_in_dm_replies():
+# ---------- DMs are plain text: no divider/footer ----------
+def test_dm_and_thread_replies_are_plain():
     dmch = Chan(5)
 
     class Thread(bot_mod.discord.Thread):
@@ -304,12 +282,12 @@ def test_footer_only_in_dm_replies():
         b = make_bot()
         asyncio.run(b.send_reply(dmch, "hi there"))
         asyncio.run(b.send_reply(th, "hi there"))
-    assert dmch.sends() == [f"hi there\n{bot_mod.reply_footer()}"]
+    assert dmch.sends() == ["hi there"]
     assert th.sent == ["hi there"]
+    assert not hasattr(bot_mod, "reply_footer") and not hasattr(bot_mod, "with_footer")
 
 
-def test_divider_after_reply_sent_as_progress():
-    """When the model's final text already went out as a progress line, the turn still closes with the divider."""
+def test_no_divider_after_reply_sent_as_progress():
     ch = Chan()
 
     async def fake_handle(key, text, where, on_progress=None, on_notice=None, auto_ack=False):
@@ -317,29 +295,17 @@ def test_divider_after_reply_sent_as_progress():
         return ""
     with patched((bot_mod, "TYPING_EVERY", 0.05), (brain, "handle", fake_handle), dm(Chan)):
         asyncio.run(make_bot().on_message(Msg(40, ch)))
-    assert ch.sends() == ["Here's the answer.", bot_mod.reply_footer()], ch.sends()
+    assert ch.sends() == ["Here's the answer."], ch.sends()
 
 
-def test_proactive_dm_notification_gets_divider():
-    dmch = Chan(5)
-
-    class Owner:
-        dm_channel = dmch
-
-        async def send(self, t):
-            await dmch.send(t)
-    b = make_bot()
-
-    async def owner():
-        return Owner()
-    b.owner = owner
-    with patched((bot_mod.av, "route", lambda u: "dm")):
-        asyncio.run(b.deliver("Backup finished.", "normal"))
-    assert dmch.sends() == [f"Backup finished.\n{bot_mod.reply_footer()}"]
+def test_dm_long_text_chunks_within_limit():
+    long = "\n".join("x" * 100 for _ in range(40))
+    parts = bot_mod.dm_parts(long)
+    assert len(parts) > 1 and all(len(p) <= 2000 for p in parts) and bot_mod.dm_parts("") == []
 
 
 def test_tts_never_reads_divider():
-    text = f"The server is up.\n{bot_mod.reply_footer()}"
+    text = "The server is up.\n-# ──────  Aetheris · <t:1700000000:t>"
     said = voice.speakable(text)
     assert said == "The server is up.", said
     assert "t:" not in voice.speakable("ok <t:1700000000:t>") and "─" not in voice.speakable("a\n──────\nb")

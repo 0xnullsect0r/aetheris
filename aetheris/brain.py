@@ -28,8 +28,8 @@ STR, NSTR, NINT = S("string"), S("string", "null"), S("integer", "null")
 TOOLS = [
     {"name": "memory", "description": (
         f"{config.possessive(OWNER)} memories and availability. action: remember (kind fact|pref|grant|note, text, expires ISO or null="
-        "permanent) | list (kind or null=all) | forget (id) | directive (how {OWNER} may be contacted: mode voice "
-        "(calls ok) | dm (text only) | queue (hold everything) | silent; one-off: start/end ISO or null (start null="
+        "permanent) | list (kind or null=all) | forget (id) | directive (how {OWNER} may be contacted: mode "
+        "dm (normal) | queue (hold everything) | silent; one-off: start/end ISO or null (start null="
         "now, end null=until revoked); recurring: rrule RFC5545 e.g. FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;"
         "BYMINUTE=0 + duration_minutes; break_through none|urgent|critical; text=description) | promise (record "
         f"something you told {OWNER} you'd do later: text, expires=due ISO or null; the proactive loop nags you until "
@@ -221,7 +221,9 @@ def _g_memory(i):
     if a == "resolve":
         return "promise_resolve", {"id": i.get("id"), "note": i.get("text") or "",
                                    "status": "dropped" if i.get("kind") == "dropped" else "done"}
-    for f, ok in (("kind", ("fact", "pref", "grant", "note")), ("mode", ("voice", "dm", "queue", "silent")),
+    if i.get("mode") == "voice":  # the voice/call mode was removed: it means a plain DM
+        i = {**i, "mode": "dm"}
+    for f, ok in (("kind", ("fact", "pref", "grant", "note")), ("mode", ("dm", "queue", "silent")),
                   ("break_through", ("none", "urgent", "critical"))):
         if i.get(f) is not None and i[f] not in ok:
             raise ValueError(f"{f} must be one of {'|'.join(ok)}")

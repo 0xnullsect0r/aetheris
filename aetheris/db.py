@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,            -- fact | pref | grant | note | directive
   text TEXT NOT NULL,
-  mode TEXT,                     -- directives: voice | dm | queue | silent
+  mode TEXT,                     -- directives: dm | queue | silent (legacy "voice" reads as dm)
   start_ts REAL, end_ts REAL,    -- one-off window / expiry (unix seconds)
   rrule TEXT, duration_min INTEGER,   -- recurring directives
   break_through TEXT,            -- none | urgent | critical

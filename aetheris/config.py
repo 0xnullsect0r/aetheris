@@ -53,9 +53,6 @@ DEFAULTS: dict = {
         # Worker output (text, tool lines, notes, questions) goes to a project thread only once the owner opened it
         # (wrote there, a planner thread, or workers action=watch). true = always post it in the thread.
         "relay_worker_text": False,
-        # Small-text divider closing each finished reply / notification in the DM ("" = off).
-        # {name} = assistant name, {time} = Discord timestamp rendered in the reader's time zone.
-        "reply_footer": "-# ──────  {name} · {time}",
     },
     # Discord identity, applied on startup when changed: username / nickname text, avatar / server_icon = image
     # path or https URL. Empty = leave as is.

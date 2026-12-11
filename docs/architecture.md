@@ -44,8 +44,11 @@ Planners may only write `PLAN.md`; their `PLAN READY:` line shows a **Build it**
 
 ## Delivery
 
-`bot.deliver(text, urgency)` (main-context text only) asks `availability.route()`: `voice` (DM + join the voice channel and speak), `dm`,
+`bot.deliver(text, urgency)` (main-context text only) asks `availability.route()`: `dm`,
 `post` (silent DM or the project thread, no ping), or `queue` (held in `outbox`, sent as one brief when the quiet period ends).
+DMs are plain text: no footer/divider and no join-voice line. There is no voice/call route: the owner is never invited
+to or called in the voice channel; a stored `voice` directive reads as `dm`. Live voice conversation happens only when
+the owner joins the voice channel and speaks.
 The owner DM is the only main chat surface (besides project threads, `#audit` and voice): there is no general
 text channel, and a `#inbox` left by older versions is deleted on startup. A failed DM is retried (`DM_RETRIES`),
 then logged and audited (`dm_failed` + a line in `#audit`); it never falls back to a mention in a channel.

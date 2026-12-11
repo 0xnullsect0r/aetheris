@@ -241,7 +241,7 @@ def test_dm_full_path_no_reaction_no_status():
             m.channel = ch
             asyncio.run(b.on_message(m))
             assert m.log == [], m.log  # no add_reaction / remove_reaction
-            assert len(sent) == 1 and sent[0].startswith("the answer\n-# "), sent  # reply + divider, one message
+            assert sent == ["the answer"], sent  # plain reply, no divider
             assert typed, "typing indicator must show"
             assert not any(e in t for t in sent for e in STATUS_EMOJI)
     finally:

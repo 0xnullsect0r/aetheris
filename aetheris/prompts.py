@@ -61,9 +61,8 @@ MEMORY = """
 
 Memory lifetimes (use the tools, then confirm in one short line, e.g. "Noted: DM only until 3:47 PM.")
 - Standing facts/prefs/grants: memory action=remember (kind fact|pref|grant), no expiry. "You can use X" = a grant.
-- Timed: availability directives via memory action=directive (mode voice|dm|queue|silent) with an end time, or a
-  recurring rule (RRULE + duration). "Don't call me for an hour" = mode dm, end now+60m.
-  "I'm busy at 4 Thursday" = queue from Thu 16:00 for its duration. "Quiet till I say so" = queue, no end.
+- Timed: availability directives via memory action=directive (mode dm|queue|silent; there is no voice/call mode) with an end time, or a
+  recurring rule (RRULE + duration).   "I'm busy at 4 Thursday" = queue from Thu 16:00 for its duration. "Quiet till I say so" = queue, no end.
   "Just DM me during work, weekdays 8-3" = recurring dm, FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0,
   420 min. Ask which break-through level only if it is genuinely unclear; default none (critical for 'unless
   emergency').

@@ -1,7 +1,8 @@
 """Memory with lifetimes, and the availability engine that decides how the assistant may reach its owner.
 
-Modes, loudest first: voice (may join the voice channel and ping) > dm > queue (hold until later) > silent.
-Most specific wins: an active one-off directive beats a recurring one, which beats the default (voice).
+Modes, loudest first: dm > queue (hold until later) > silent. There is no 'voice' mode: the owner is never invited to
+or called in the voice channel (live voice happens only when they join it themselves); a stored 'voice' directive
+is read as 'dm'. Most specific wins: an active one-off directive beats a recurring one, which beats the default (dm).
 Ties go to the most recently created directive.
 """
 import time
@@ -13,7 +14,7 @@ from dateutil.rrule import rrulestr
 
 from . import config, db
 
-MODES = ("voice", "dm", "queue", "silent")
+MODES = ("dm", "queue", "silent")
 URGENCIES = ("low", "normal", "urgent", "critical")
 
 
@@ -114,7 +115,7 @@ class Availability:
 
     def line(self) -> str:
         if self.directive_id is None:
-            return "default: voice calls allowed"
+            return "default: DM"
         u = f" until {fmt_ts(self.until)}" if self.until else ""
         bt = f"; {self.break_through} can break through" if self.break_through != "none" else ""
         return f"{self.mode}{u} — {self.reason} (#{self.directive_id}{bt})"
@@ -154,29 +155,29 @@ def current(at: datetime | None = None) -> Availability:
             pick = max(group, key=lambda x: x[0]["created"])
             break
     if not pick:
-        return Availability("voice", None, "default", "none", None)
+        return Availability("dm", None, "default", "none", None)
     r, until = pick
-    return Availability(r["mode"], r["id"], r["text"], r["break_through"] or "none", until)
+    return Availability(normal_mode(r["mode"]), r["id"], r["text"], r["break_through"] or "none", until)
 
 
 def route(urgency: str, av: Availability | None = None) -> str:
-    """Return how to deliver: 'voice' (ping + join VC), 'dm' (DM with mention), 'post' (thread or silent DM, no ping), 'queue'."""
+    """Return how to deliver: 'dm' (DM), 'post' (thread or silent DM, no ping) or 'queue'. Never 'voice'."""
     av = av or current()
     u = URGENCIES.index(urgency) if urgency in URGENCIES else 1
     bt = {"none": 99, "urgent": 2, "critical": 3}.get(av.break_through, 99)
     breaks = u >= bt
-    if av.mode == "voice":
-        return "voice" if u >= 2 else ("dm" if u == 1 else "post")
-    if av.mode == "dm":
-        if breaks:
-            return "voice"
+    mode = normal_mode(av.mode)
+    if mode == "dm":
         return "dm" if u >= 1 else "post"
-    if av.mode == "queue":
-        if breaks:
-            return "voice" if u >= 3 else "dm"
-        return "queue"
+    if mode == "queue":
+        return "dm" if breaks else "queue"
     # silent
     return "dm" if breaks else "queue"
+
+
+def normal_mode(mode: str | None) -> str:
+    """'voice' (removed) and unknown modes read as 'dm'."""
+    return mode if mode in MODES else "dm"
 
 
 def expire_directives() -> list:

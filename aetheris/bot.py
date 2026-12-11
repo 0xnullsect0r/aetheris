@@ -297,26 +297,9 @@ class TypingKeeper:
             pass
 
 
-def reply_footer(ts: float | None = None) -> str:
-    """The divider that closes a finished reply / notification in the DM (discord.reply_footer;
-    empty = off). {name} -> assistant name, {time} -> a Discord timestamp shown in the reader's own time zone."""
-    tpl = config.get("discord.reply_footer")
-    if not tpl:
-        return ""
-    return str(tpl).replace("{name}", NAME).replace("{time}", f"<t:{int(ts or time.time())}:t>").strip()
-
-
-def with_footer(text: str, footer: str | None = None, limit: int = 2000) -> list[str]:
-    """chunks(text) with the reply divider on the last part (or as its own part if it would not fit)."""
-    parts = chunks(text) if (text or "").strip() else []
-    f = reply_footer() if footer is None else footer
-    if not f:
-        return parts or ["…"]
-    if parts and len(parts[-1]) + 1 + len(f) <= limit:
-        parts[-1] = f"{parts[-1]}\n{f}"
-    else:
-        parts.append(f)
-    return parts
+def dm_parts(text: str) -> list[str]:
+    """A DM is plain text only: no footer/divider, no call or join-voice line."""
+    return chunks(text) if (text or "").strip() else []
 
 
 class AetherisBot(discord.Client, Sink):
@@ -759,9 +742,6 @@ class AetherisBot(discord.Client, Sink):
                                     quiet=self.shows_typing(ch))
         if reply:
             await self.send_reply(ch, reply, speak=spoke, source=key)
-        elif self.shows_typing(ch) and reply_footer():
-            with outgoing.source(key):  # the reply went out as progress text: close it
-                await ch.send(reply_footer(), silent=True, **QUIET)
         if brain.failed.get(key) and shows_indicators(ch):
             raise RuntimeError("brain turn failed")  # -> ❌ (the error text was already posted)
         return True
@@ -857,7 +837,7 @@ class AetherisBot(discord.Client, Sink):
     async def send_reply(self, ch, text: str, speak: bool = False, source: str = ""):
         """A conversation's reply in its own channel. `source` = its conversation key ("main" for the DM)."""
         src = source or outgoing.current()
-        for part in (with_footer(text) if self.shows_typing(ch) else chunks(text)):
+        for part in (dm_parts(text) if self.shows_typing(ch) else chunks(text)):
             with outgoing.source(src):
                 await ch.send(part)
         live = self._owner_in_voice() and not getattr(ch, "_aetheris_voice", False)
@@ -1155,15 +1135,11 @@ class AetherisBot(discord.Client, Sink):
                     for part in chunks(text):
                         await t.send(part, silent=True, **QUIET)
                 else:
-                    return await self.dm_send(with_footer(text), view=view, silent=True, what="post",
+                    return await self.dm_send(dm_parts(text), view=view, silent=True, what="post",
                                               source="main:deliver")
             return []
-        vch = self.get_channel(self.ch.get("voice", 0)) if route == "voice" else None
-        body = text + (f"\n-# 📞 join {vch.mention}" if vch else "")  # one message, not a separate ping
-        sent = await self.dm_send(with_footer(body), view=view, what=route, source="main:deliver")
-        if route == "voice" and sent:
-            asyncio.create_task(self.call(text))
-        return sent
+        # plain text only: never a join-voice line, never a call (live voice only when the owner joins himself)
+        return await self.dm_send(dm_parts(text), view=view, what=route, source="main:deliver")
 
     async def voice_note(self, text: str) -> str:
         """Say text to the owner: live if they are in the voice channel, else a TTS voice note in the DM."""
@@ -1237,7 +1213,7 @@ class AetherisBot(discord.Client, Sink):
             if self.vc and self.vc.is_connected() else None  # start speech before posting text
         try:
             # silent while they listen live; a normal (notifying) DM when they left before the answer
-            await self.dm_send(with_footer(reply), silent=task is not None, what="voice reply", source="main:voice")
+            await self.dm_send(dm_parts(reply), silent=task is not None, what="voice reply", source="main:voice")
         finally:
             if dm:
                 self.typing_release(dm)
@@ -1349,10 +1325,6 @@ class AetherisBot(discord.Client, Sink):
             del voice.TIMINGS[:-20]
             log.info("voice timing %s", rec)
             self.vc_idle_since = time.time()
-
-    async def call(self, text: str):
-        """'Call' the owner: say it in the voice channel (the DM that carried the text has the join link)."""
-        await self.speak(text)
 
     # ---------- background ----------
     async def _background(self):
