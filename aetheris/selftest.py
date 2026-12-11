@@ -837,6 +837,8 @@ class SelfTest:
 
     async def unknown(self):
         await self.probe("brain", "unknown tool", self.tool("nonexistent_tool"), expect_error=True)
+        if self.only:
+            return  # a filtered run (--only) is not meant to cover every tool
         from . import brain as brain_mod
         offered = {t["name"] for t in brain_mod.TOOLS}
         tested = {r.tool for r in self.results}

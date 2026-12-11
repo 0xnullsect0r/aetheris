@@ -202,11 +202,11 @@ SEARCH = r"""import json, subprocess, sys
 q = sys.argv[1].lower()
 vs = json.loads(subprocess.run(["pass-cli", "vault", "list", "--output", "json"], capture_output=True, text=True).stdout)["vaults"]
 hits = []
-for v in vs:
-    r = subprocess.run(["pass-cli", "item", "list", v["name"], "--output", "json", "--filter-state", "active"],
-                       capture_output=True, text=True)
+procs = [(v, subprocess.Popen(["pass-cli", "item", "list", v["name"], "--output", "json", "--filter-state", "active"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)) for v in vs]  # parallel
+for v, p in procs:
     try:
-        items = json.loads(r.stdout).get("items", [])
+        items = json.loads(p.communicate()[0]).get("items", [])
     except Exception:
         continue
     for it in items:
