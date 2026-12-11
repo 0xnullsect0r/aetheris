@@ -215,7 +215,10 @@ recall:                            # long-term memory (hybrid semantic + keyword
 deploy:                            # used by deploy/self-deploy.sh
   target: ""                       # ssh target of the brain host (e.g. aetheris@192.0.2.40); "" = this machine
   api_url: ""                      # the brain API as seen from that host; default http://127.0.0.1:8787
-  wait_seconds: 900                # wait this long for the brain to go idle before restarting
+  wait_seconds: 900                # how long the deploy script waits for the brain's own idle restart. The brain
+                                   # restarts itself only when no turn/message/compaction is in flight (never
+                                   # mid-turn); if it is still busy then, the restart stays queued in the brain.
+  unit: aetheris                   # systemd --user unit the brain restarts itself with
 
 storage:                           # one-time renames when upgrading an older install's database
   legacy_renames:

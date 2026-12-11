@@ -26,6 +26,9 @@ if [ -n "$VM" ]; then
 else
   R() { bash -c "$*"; }
 fi
+# one deploy at a time (two builders deploying back to back restarted the brain twice in two minutes)
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/aetheris-self-deploy.lock"
+flock -w 3600 9 || { echo "[self-deploy] another deploy is still running"; exit 6; }
 echo "[self-deploy] source $SRC -> ${VM:-this machine}${WORKER_COPY:+ + worker copy $WORKER_COPY}"
 
 # preflight: offline tests (incl. the API's strict-tool limits, which /health can't catch) and the privacy check
@@ -53,22 +56,50 @@ fi
 R 'cd ~/aetheris && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; }' || { echo "[self-deploy] uv sync failed"; exit 2; }
 R 'cd ~/aetheris && .venv/bin/python -m aetheris.config check' || echo "[self-deploy] WARNING: config check reported problems (see above)"
 
-# Restart only when no brain turn / owner message / compaction is in flight, so no reply is dropped.
-# (Messages cut off anyway are re-run on startup.)
-curl_api() { R "curl -sk -m3 -H 'X-Aetheris-Token: $TOK' $API$1" 2>/dev/null; }
-waited=0; idle_n=0
-while [ "$waited" -lt "$WAIT" ]; do
-  b=$(curl_api /busy)
-  if [ -z "$b" ] || ! echo "$b" | grep -q '"idle"'; then break; fi   # old build without /busy, or down
-  if echo "$b" | grep -q '"idle": true'; then
-    idle_n=$((idle_n+1)); [ "$idle_n" -ge 2 ] && break   # idle on two polls 3s apart
-  else
-    idle_n=0; [ $((waited % 30)) -eq 0 ] && echo "[self-deploy] waiting for the brain to go idle: $b"
+# Restart only when nothing is in flight, so no reply is ever cut off. The brain does the restart itself
+# (POST /restart): it checks idle and asks systemd to restart in the same event-loop step, so no message can
+# slip in between a poll and the restart. If it is still busy after WAIT seconds the restart stays queued in
+# the brain; we never force it. Old builds without /restart: wait on /busy, and an unanswered /busy (frozen
+# event loop, timeout) means busy, never idle.
+curl_api() { R "curl -sk -m5 -H 'X-Aetheris-Token: $TOK' $API$1" 2>/dev/null; }
+before=$(curl_api /health_info)
+r=$(R "curl -sk -m5 -o /dev/null -w '%{http_code}' -X POST -H 'X-Aetheris-Token: $TOK' -H 'Content-Type: application/json' -d '{\"reason\":\"self-deploy\"}' $API/restart" 2>/dev/null)
+if [ "$r" = 200 ]; then
+  echo "[self-deploy] restart queued in the brain (runs when idle)"
+  waited=0; restarted=
+  while [ "$waited" -lt "$WAIT" ]; do
+    sleep 5; waited=$((waited+5))
+    now=$(curl_api /health_info)
+    if [ -n "$now" ] && [ "$now" != "$before" ]; then restarted=1; break; fi
+    [ $((waited % 60)) -eq 0 ] && echo "[self-deploy] waiting for the brain to go idle: $(curl_api /busy)"
+  done
+  if [ -z "$restarted" ]; then
+    echo "[self-deploy] brain still busy after ${WAIT}s; restart stays queued (new code is in place, backup kept at ~/aetheris.bak). Not forcing it."
+    exit 5
   fi
-  sleep 3; waited=$((waited+3))
-done
-[ "$waited" -ge "$WAIT" ] && echo "[self-deploy] still busy after ${WAIT}s; restarting anyway (cut-off messages are re-run on startup)"
-R 'systemctl --user restart aetheris'
+else
+  waited=0; idle_n=0; down_n=0
+  while :; do
+    code=$(R "curl -sk -m5 -o /dev/null -w '%{http_code}' -H 'X-Aetheris-Token: $TOK' $API/busy" 2>/dev/null)
+    b=$(curl_api /busy)
+    if [ "$code" = 404 ]; then break; fi                                    # very old build: no gate
+    if [ -z "$b" ] || [ "$code" != 200 ]; then                              # frozen or down
+      if curl_api /health | grep -q '"ok"'; then down_n=0; else down_n=$((down_n+1)); fi
+      [ "$down_n" -ge 6 ] && { echo "[self-deploy] brain is down; restarting"; break; }  # nothing to cut off
+      idle_n=0
+    elif echo "$b" | grep -q '"idle": true'; then
+      idle_n=$((idle_n+1)); [ "$idle_n" -ge 2 ] && break
+    else
+      idle_n=0
+    fi
+    sleep 3; waited=$((waited+3))
+    if [ "$waited" -ge "$WAIT" ]; then
+      echo "[self-deploy] brain still busy after ${WAIT}s; NOT restarting mid-turn. New code is in place (backup kept); restart later."
+      exit 5
+    fi
+  done
+  R 'systemctl --user restart aetheris'
+fi
 
 ok=
 for i in $(seq 1 24); do

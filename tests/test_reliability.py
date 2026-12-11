@@ -203,7 +203,7 @@ class HistChan:
 
 def make_bot(dm, extra=None):
     b = bot_mod.AetherisBot.__new__(bot_mod.AetherisBot)
-    b._seen_msgs, b._inflight, b._recovered = {}, {}, set()
+    b._seen_msgs, b._inflight, b._recovered, b._recover_extra = {}, {}, set(), {}
     b.ch = {}
     chans = {dm.id: dm, **(extra or {})}
     b.get_channel = lambda cid: chans.get(cid)
@@ -243,6 +243,83 @@ def test_old_dm_not_recovered():
     b, handled = make_bot(dm)
     asyncio.run(b.recover_unanswered())
     assert handled == []
+
+
+def _reset_recovery():
+    db.kv_set("answered_msgs", [])
+    db.kv_set("recover_tries", {})
+
+
+def test_restart_loop_never_answers_a_message_twice():
+    """Root cause of '4+ answers to one DM': every restart re-ran the newest owner DM again (the dedupe set lived
+    in memory). Now a re-run is counted persistently and a handled message is remembered across restarts."""
+    _reset_recovery()
+    for _ in range(4):                                    # four restarts in a row, message never answered
+        dm = HistChan(100, [M(1)])
+        db.kv_set("inflight_msgs", {"1": {"ch": 100, "ts": time.time() - 30}})
+        b, handled = make_bot(dm)
+        asyncio.run(b.recover_unanswered())
+        if _ == 0:
+            assert handled == [1]
+        else:
+            assert handled == [], handled
+
+
+def test_answered_message_is_not_rerun_after_restart():
+    _reset_recovery()
+    bot_mod.AetherisBot._mark_answered(7)
+    b, handled = make_bot(HistChan(100, [M(7)]))          # owner wrote last, but it was answered (e.g. in a thread)
+    asyncio.run(b.recover_unanswered())
+    assert handled == []
+
+
+def test_cut_off_burst_is_coalesced_into_one_rerun():
+    _reset_recovery()
+    dm = HistChan(100, [M(13), M(11), M(12)])
+    db.kv_set("inflight_msgs", {str(i): {"ch": 100, "ts": time.time() - 30} for i in (11, 12)})
+    b, handled = make_bot(dm)
+    asyncio.run(b.recover_unanswered())
+    assert handled == [13], handled                       # one answer for the newest
+    assert b._recover_extra[13] == ["hello", "hello"]     # the earlier two folded into it
+    assert {11, 12} <= set(db.kv_get("answered_msgs"))
+
+
+def test_restart_waits_for_idle_and_never_cuts_a_turn():
+    calls = []
+    orig_cmd, orig_idle = bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS
+    bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS = (lambda reason: calls.append(time.time())), 0.3
+    b, _ = make_bot(HistChan(1, []))
+    msg = types.SimpleNamespace(id=56, channel=types.SimpleNamespace(id=1))
+    try:
+        async def go():
+            b._track(msg)                                 # a message is being handled
+            r = b.request_restart("test", max_wait=10)
+            assert r["scheduled"] and b.request_restart("again")["already"]
+            await asyncio.sleep(1.5)
+            assert calls == [] and b.busy()["restart_pending"]     # busy: no restart
+            b._untrack(msg)
+            t0 = time.time()
+            await asyncio.wait_for(b._restart_task, 5)
+            assert calls and calls[0] - t0 >= 0.3           # restarted only after being idle long enough
+        asyncio.run(go())
+    finally:
+        bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS = orig_cmd, orig_idle
+
+
+def test_restart_request_expires_instead_of_forcing():
+    calls = []
+    orig = bot_mod.RESTART_CMD
+    bot_mod.RESTART_CMD = lambda reason: calls.append(1)
+    b, _ = make_bot(HistChan(1, []))
+    b._track(types.SimpleNamespace(id=57, channel=types.SimpleNamespace(id=1)))
+    try:
+        async def go():
+            b.request_restart("test", max_wait=1.5)
+            await asyncio.wait_for(b._restart_task, 5)
+        asyncio.run(go())
+        assert calls == []
+    finally:
+        bot_mod.RESTART_CMD = orig
 
 
 def test_track_and_busy():

@@ -51,6 +51,20 @@ INTERIM_REPEAT = 90     # then at most this often while the silence lasts
 # discord.quiet_dm: in the DM the ONLY working indicator is Discord's typing indicator. No ack text,
 # no emoji, no 'still working' / 'compacting' status lines, no reactions. Threads keep their indicators.
 RECOVER_MAX_AGE = 3 * 3600  # on startup, answer the owner's dropped/unanswered messages up to this old
+RECOVER_MAX_TRIES = 1       # a cut-off message is re-run at most this many times (restart loops never multiply it)
+RESTART_IDLE_SECONDS = 3    # self-restart only after this long with no turn/message/compaction in flight
+RESTART_MAX_WAIT = 6 * 3600
+
+
+def _systemd_restart(reason: str) -> None:
+    """Queue a restart of our own unit (--no-block: systemd stops us after this returns)."""
+    import subprocess
+    unit = config.get("deploy.unit") or "aetheris"
+    subprocess.Popen(["systemctl", "--user", "--no-block", "restart", unit], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+RESTART_CMD = _systemd_restart
 WORKER_TYPING_CAP = 120  # typing in a worker thread until it answers (tool lines show progress after)
 TYPING_CAP = 45         # the typing indicator never stays on longer than this per stretch
 TYPING_EVERY = float(config.get("discord.typing_every") or 8)  # DM: re-trigger typing this often (Discord
@@ -319,6 +333,7 @@ class AetherisBot(discord.Client, Sink):
         self._typers: dict[int, TypingKeeper] = {}  # channel id -> shared typing keepalive (DM)
         self._inflight: dict[int, float] = {}  # owner's message ids being handled now (deploy waits for none)
         self._recovered: set[int] = set()  # message ids re-run after a restart
+        self._recover_extra: dict[int, list[str]] = {}  # re-run id -> earlier cut-off messages folded into it
         self._recovery_done = False
         self.vc_idle_since = 0.0
         self._cur_src = None  # StreamSource currently playing (aborted on auto-leave)
@@ -624,6 +639,8 @@ class AetherisBot(discord.Client, Sink):
             if typer:
                 self.typing_release(msg.channel)
             self._untrack(msg)
+        if done:
+            self._mark_answered(msg.id)
         if done and show:
             await self._ack(msg, "✅", "👀")
 
@@ -644,44 +661,115 @@ class AetherisBot(discord.Client, Sink):
         """What would be dropped by a restart right now (the deploy script waits until this is empty)."""
         return {"messages": len(self._inflight),
                 "turns": {k: round(time.time() - t) for k, t in brain.inflight.items()},
-                "compacting": [k for k, t in brain._compacting.items() if not t.done()]}
+                "compacting": [k for k, t in brain._compacting.items() if not t.done()],
+                "restart_pending": bool(getattr(self, "_restart_task", None) and not self._restart_task.done())}
+
+    def is_idle(self) -> bool:
+        b = self.busy()
+        return not (b["messages"] or b["turns"] or b["compacting"])
+
+    def request_restart(self, reason: str, max_wait: float = RESTART_MAX_WAIT) -> dict:
+        """Restart this service once nothing is in flight. The idle check and the restart request happen in the
+        same event-loop step (no await between them), so no owner message or brain turn can start in between:
+        a deploy can never cut a turn off. Idempotent: a second request joins the pending one."""
+        t = getattr(self, "_restart_task", None)
+        if t and not t.done():
+            return {"scheduled": True, "already": True}
+        self._restart_task = asyncio.create_task(self._restart_when_idle(reason, max_wait))
+        return {"scheduled": True, "already": False}
+
+    async def _restart_when_idle(self, reason: str, max_wait: float):
+        start, idle_since = time.time(), None
+        db.audit("aetheris", "restart_requested", reason[:300])
+        while True:
+            if self.is_idle():
+                idle_since = idle_since or time.time()
+                if time.time() - idle_since >= RESTART_IDLE_SECONDS:
+                    # still idle at this instant, and nothing below yields to the loop before systemd stops us
+                    log.warning("restart (idle %.0fs): %s", time.time() - idle_since, reason)
+                    db.audit("aetheris", "restart_now", f"waited {time.time() - start:.0f}s: {reason[:200]}")
+                    RESTART_CMD(reason)
+                    return
+            else:
+                idle_since = None
+            if time.time() - start > max_wait:
+                db.audit("aetheris", "restart_gave_up", f"never idle for {RESTART_IDLE_SECONDS}s in {max_wait:.0f}s")
+                log.warning("restart request expired: never idle (%s)", reason)
+                return
+            await asyncio.sleep(1)
+
+    @staticmethod
+    def _mark_answered(mid: int) -> None:
+        """Persist that a message was handled, so no restart re-runs it (in-memory _seen_msgs dies with us)."""
+        done = db.kv_get("answered_msgs", []) or []
+        if mid not in done:
+            done.append(mid)
+            db.kv_set("answered_msgs", done[-500:])
+
+    def recovery_plan(self, pend: dict, latest: list[tuple[int, int, str]], now: float | None = None
+                      ) -> list[tuple[int, int, list[int]]]:
+        """Pure: which cut-off messages to re-run. pend: kv inflight_msgs; latest: [(msg_id, channel_id, kind)]
+        newest owner messages seen in channels. -> [(msg_id_to_run, channel_id, [older ids folded into it])].
+        Skips anything already answered or already re-run RECOVER_MAX_TRIES times (persisted, so a restart loop
+        can't answer the same message again and again), and coalesces several cut-off messages in one channel
+        into one re-run of the newest (one answer, not a burst)."""
+        now = now or time.time()
+        answered = set(db.kv_get("answered_msgs", []) or [])
+        tries = db.kv_get("recover_tries", {}) or {}
+        cands: dict[int, int] = {}
+        for mid, d in pend.items():
+            if now - d.get("ts", 0) < RECOVER_MAX_AGE:
+                cands[int(mid)] = d["ch"]
+        for mid, cid, _ in latest:
+            cands.setdefault(mid, cid)
+        by_ch: dict[int, list[int]] = {}
+        for mid, cid in sorted(cands.items()):
+            if mid in answered or mid in self._seen_msgs or tries.get(str(mid), 0) >= RECOVER_MAX_TRIES:
+                continue
+            by_ch.setdefault(cid, []).append(mid)
+        return [(ids[-1], cid, ids[:-1]) for cid, ids in by_ch.items()]
 
     async def recover_unanswered(self):
         """After a restart: re-run the owner's messages whose handling was cut off (recorded in kv), and answer the
-        DM if its newest message is the owner's (they wrote and got no reply)."""
-        cands: dict[int, int] = {}
+        DM if its newest message is the owner's (they wrote and got no reply). Deduped and coalesced: see
+        recovery_plan."""
         pend = db.kv_get("inflight_msgs", {}) or {}
         db.kv_set("inflight_msgs", {})
-        for mid, d in pend.items():
-            if time.time() - d.get("ts", 0) < RECOVER_MAX_AGE:
-                cands[int(mid)] = d["ch"]
-        chans = []
+        latest = []
         try:
-            chans.append((await self.owner()).dm_channel or await (await self.owner()).create_dm())
-        except Exception:
-            log.exception("recovery: cannot open the owner DM")
-        for ch in chans:
-            try:
-                last = [m async for m in ch.history(limit=1)]
-            except Exception:
-                log.exception("recovery: history read failed for %s", getattr(ch, "id", "?"))
-                continue
+            ch = (await self.owner()).dm_channel or await (await self.owner()).create_dm()
+            last = [m async for m in ch.history(limit=1)]
             if last and last[0].author.id == config.DISCORD_OWNER_ID and \
                     time.time() - last[0].created_at.timestamp() < RECOVER_MAX_AGE:
-                cands.setdefault(last[0].id, ch.id)
-        for mid, cid in sorted(cands.items()):
-            if mid in self._seen_msgs:
-                continue
+                latest.append((last[0].id, ch.id, "dm"))
+        except Exception:
+            log.exception("recovery: cannot read the owner DM")
+        tries = db.kv_get("recover_tries", {}) or {}
+        for mid, cid, older in self.recovery_plan(pend, latest):
             try:
                 ch = self.get_channel(cid) or await self.fetch_channel(cid)
                 msg = await ch.fetch_message(mid)
+                folded = []
+                for o in older:
+                    try:
+                        folded.append((await ch.fetch_message(o)).content or "")
+                    except Exception:
+                        pass
             except Exception:
                 log.warning("recovery: message %s in %s not found", mid, cid)
                 continue
-            log.warning("recovering unanswered message %s from the owner in %s", mid, cid)
-            db.audit("aetheris", "recover_msg", f"{mid} in {cid}: {(msg.content or '')[:200]}")
+            for o in [mid, *older]:
+                tries[str(o)] = tries.get(str(o), 0) + 1
+                if o != mid:
+                    self._seen_msgs[o] = None
+                    self._mark_answered(o)        # folded into the newest one's re-run
+            db.kv_set("recover_tries", dict(list(tries.items())[-500:]))
+            log.warning("recovering unanswered message %s (+%d folded) from the owner in %s", mid, len(older), cid)
+            db.audit("aetheris", "recover_msg", f"{mid} (+{older}) in {cid}: {(msg.content or '')[:200]}")
             self._recovered.add(mid)
-            asyncio.create_task(self.on_message(msg))
+            if folded:
+                self._recover_extra[mid] = folded
+            await self.on_message(msg)            # one at a time: never parallel answers to a burst
 
     async def _ack(self, msg: discord.Message, add: str | None = None, remove: str | None = None):
         """Receipt/status reactions on the owner's message (👀 got it, ✅ answered, ❌ failed). Never in read-only
@@ -739,7 +827,11 @@ class AetherisBot(discord.Client, Sink):
             where += f" ({OWNER} sent a voice message; your reply will be spoken)"
         if msg.id in self._recovered:
             where += (" (re-delivered: a restart cut off this message before you answered it; answer it "
-                      "now and briefly say it was delayed by a restart)")
+                      "now, once, and briefly say it was delayed by a restart)")
+            extra = self._recover_extra.pop(msg.id, None)
+            if extra:
+                text = ("[earlier messages cut off by the same restart, answer them together with this one:]\n"
+                        + "\n".join(f"- {t}" for t in extra) + "\n[latest:]\n" + text)
         reply = await self.run_turn(ch, key, text, where, indicators=shows_indicators(ch),
                                     quiet=self.shows_typing(ch))
         if reply:
@@ -750,6 +842,7 @@ class AetherisBot(discord.Client, Sink):
 
     # ---------- worker-bound acks: 👀 + typing until the worker answers, then ✅ (❌ if it dies) ----------
     def _worker_pending(self, w: Worker, msg: discord.Message):
+        self._mark_answered(msg.id)  # delivered to the worker = handled; a restart must not re-run it
         ent = self._wacks.setdefault(w.id, {"msgs": [], "typing": None})
         ent["msgs"].append(msg)
         if not ent["typing"] or ent["typing"].done():

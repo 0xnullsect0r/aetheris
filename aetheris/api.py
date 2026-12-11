@@ -1,12 +1,15 @@
 """Local HTTP API (127.0.0.1 only) used by the workers' MCP server: questions and notes."""
 import asyncio
 import logging
+import os
 import secrets
 import time
 
 from aiohttp import web
 
 from . import config, db, jobs, ssh_access, sunshine as _sun
+
+STARTED = time.time()
 
 log = logging.getLogger("aetheris.api")
 _events: dict[str, asyncio.Event] = {}
@@ -134,7 +137,22 @@ def make_app(bot) -> web.Application:
         b["idle"] = not (b["messages"] or b["turns"] or b["compacting"])
         return web.json_response(b)
 
-    app.add_routes([web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify),
+    async def restart(req: web.Request):
+        """Deploy: restart this service as soon as nothing is in flight (never mid-turn). Returns immediately."""
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        if not hasattr(bot, "request_restart"):
+            return web.json_response({"error": "unsupported"}, status=501)
+        return web.json_response(bot.request_restart(str(body.get("reason") or "deploy"),
+                                                     float(body.get("max_wait") or 6 * 3600)))
+
+    async def health_info(_req):
+        return web.json_response({"ok": True, "pid": os.getpid(), "started": STARTED})
+
+    app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info),
+                    web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify),
                     web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
                     web.get("/busy", busy)])
     return app
