@@ -106,7 +106,10 @@ DEFAULTS: dict = {
         "stale_alert_minutes": 20,     # watchdog: the loop not ticking this long raises an alert and restarts it
         "judgement_wait_seconds": 120,  # wait this long for a busy main conversation before deferring the review
         "retry_seconds": 90,           # a deferred review is retried this soon, not a whole tick later
-        "add_owner_to_threads": True,  # make sure the owner is a member of every live project thread (else hidden)
+        "add_owner_to_threads": True,
+        "external_agents": [],         # agent sessions outside the worker system that also get a thread:
+                                       # [{name, project, tmux}] (thread kept while the tmux session exists)
+        "thread_audit_ignore": [],     # thread or parent-channel ids the thread audit skips (e.g. bridged channels)  # make sure the owner is a member of every live project thread (else hidden)
     },
     "promises": {"capture": True, "stale_minutes": 30, "nag_every_minutes": 60, "escalate_after_nags": 2,
                  "dedupe_window_minutes": 240, "dedupe_similarity": 0.5, "link_workers": True,

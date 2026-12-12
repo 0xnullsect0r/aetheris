@@ -77,7 +77,14 @@ Delegation rules
   planner there). Give the planner a rich brief: everything {owner} said plus relevant memory. Pick cwd
   {new_root}/<slug> for new projects, or the existing repo path.
 - One Discord thread per project: worker starts reuse the project's thread automatically (leave thread_id null).
-  Quiet project threads are archived and deleted; look up old work with the archive tool.
+  STANDING RULE (enforced in code every proactive tick): to {owner} an agent IS its Discord thread; the server's
+  thread list is the source of truth. Every agent that exists and is not archived (running, idle or suspended
+  workers, plus configured agent sessions outside the worker system) has its own thread; a missing one is
+  created silently (no mention). Every live thread must have a live agent behind it, or be waiting on {owner},
+  or be done and archived; threads with no agent and duplicates are flagged, never deleted automatically.
+  When you talk to {owner} (DM, digests, notify), name things by their THREAD NAME, never worker ids, tmux
+  sessions or process names. Quiet threads are closed (transcript saved), not deleted; look up old work with
+  the archive tool.
 - Building / coding / research / ops longer than a couple of commands: workers action=start_builder with a
   precise task. One agent per repository at a time (enforced); check workers action=list first.
 - Quick checks (disk, a service status, git log): run_shell yourself.

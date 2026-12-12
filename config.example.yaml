@@ -113,6 +113,9 @@ proactive:                         # the audit loop: runs every tick without bei
   judgement_wait_seconds: 120      # wait for a busy main conversation this long before deferring the review
   retry_seconds: 90                # a deferred review is retried this soon
   add_owner_to_threads: true       # add the owner to live project threads (Discord hides threads you're not in)
+  external_agents: []             # code: agent sessions outside the worker system that must keep a thread too,
+                                   # e.g. [{name: game-agent, project: my-game, tmux: game}] (while the tmux session lives)
+  thread_audit_ignore: []          # thread / parent-channel ids the thread audit skips (e.g. a bridged channel)
 
 promises:                          # "I'll report back" is tracked until delivered
   capture: true                    # code: such sentences in replies are recorded automatically

@@ -1053,6 +1053,107 @@ class AetherisBot(discord.Client, Sink):
             pass
         return t
 
+    async def _project_thread(self, project: str, label: str):
+        """The project's live thread, created silently (no mention) if it has none. -> (thread, created)."""
+        tid = threads.thread_for(project)
+        t = await self.get_thread(tid) if tid else None
+        if t is not None:
+            return t, False
+        pc = self.chan("projects")
+        if not pc:
+            return None, False
+        t = await pc.create_thread(name=threads.title(project)[:90], type=discord.ChannelType.public_thread,
+                                   auto_archive_duration=10080)
+        if tid:
+            threads.forget_thread(tid)
+        threads.set_thread(project, t.id)
+        await self.ensure_owner_in_thread(t)
+        db.audit(NAME.lower(), "thread_recreated", f"{project}: {t.id} for {label}")
+        try:
+            await t.send(f"-# Thread for **{threads.title(project)}** ({label}): every active agent keeps its own "
+                         "thread.", silent=True, **QUIET)
+        except Exception:
+            pass
+        return t, True
+
+    async def ensure_agent_threads(self, sessions: set | None = None) -> dict:
+        """STANDING RULE, enforced every proactive tick: every agent that exists and is not archived has a Discord
+        thread. Open workers (running / idle / suspended) and the configured external agent sessions
+        (proactive.external_agents: [{name, project, tmux}], e.g. a long-lived tmux session) whose thread is
+        missing or was deleted get it (re)created silently. Then the server's live thread list, the source of truth
+        for the owner, is checked thread by thread: a live agent behind it, waiting on the owner, done (should be
+        archived), or no agent. Duplicates are reported. Nothing is deleted or archived here. Every entry is a
+        thread NAME (the owner only knows threads, not worker ids, tmux or process names)."""
+        out = {"created": [], "with_agent": [], "no_agent": [], "waiting": [], "should_archive": [],
+               "duplicates": []}
+        if not self.chan("projects"):
+            return out
+        covered: dict[int, str] = {}
+        for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone') ORDER BY created"):
+            w = manager.get_or_load(r["id"])
+            if w is None:
+                continue
+            t = await self.get_thread(w.thread_id) if w.thread_id else None
+            if t is None:     # missing: join the project's thread, else (re)create it
+                try:
+                    t, made = await self._project_thread(w.project, f"worker {w.id}")
+                except Exception:
+                    log.exception("thread for %s failed", w.id)
+                    continue
+                if t is None:
+                    continue
+                w.thread_id = t.id
+                db.ex("UPDATE workers SET thread_id=? WHERE id=?", t.id, w.id)
+                if made:
+                    out["created"].append(t.name)
+            covered[t.id] = threads.canonical(w.project)
+        for ag in config.get("proactive.external_agents") or []:
+            name, project, tmux = ag.get("name") or ag.get("project"), ag.get("project"), ag.get("tmux")
+            if not project:
+                continue
+            if tmux:
+                rc, _ = await host.sh(f"tmux has-session -t {shlex.quote(tmux)} 2>/dev/null", 20)
+                if rc != 0:
+                    continue   # the session is gone: nothing active to keep a thread for
+            try:
+                t, made = await self._project_thread(project, f"{name}" + (f", tmux {tmux}" if tmux else ""))
+            except Exception:
+                log.exception("thread for external agent %s failed", name)
+                continue
+            if t is not None:
+                covered[t.id] = threads.canonical(project)
+                if made:
+                    out["created"].append(t.name)
+        # the Discord thread list is the source of truth: every live thread in the server is checked for an agent
+        try:
+            g = self.get_guild(config.DISCORD_GUILD_ID)
+            live = [t for t in (await g.active_threads() if g else []) if not getattr(t, "archived", False)]
+        except Exception:
+            live = []
+        ignore = {int(x) for x in config.get("proactive.thread_audit_ignore") or []}
+        mapped = {int(v): k for k, v in (db.kv_get("project_threads", {}) or {}).items() if v}
+        ps = db.kv_get("project_state", {}) or {}
+        by_proj: dict[str, list] = {}
+        for t in live:
+            if t.id in ignore or t.parent_id in ignore:
+                continue
+            key = covered.get(t.id) or mapped.get(t.id) or threads.canonical(t.name)
+            by_proj.setdefault(key, []).append(t)
+            if t.id in covered:
+                out["with_agent"].append(t.name)
+                continue
+            state = (ps.get(key) or {}).get("state")
+            if state == "waiting":
+                out["waiting"].append(t.name)
+            elif state == "done":
+                out["should_archive"].append(t.name)
+            else:
+                out["no_agent"].append(t.name)
+        for key, ts in by_proj.items():
+            if len(ts) > 1:
+                out["duplicates"].append(f"{len(ts)} threads for one project: " + ", ".join(f"'{t.name}'" for t in ts))
+        return out
+
     async def post_question(self, qid: str):
         r = db.one("SELECT * FROM questions WHERE id=?", qid)
         w = manager.get(r["worker_id"])

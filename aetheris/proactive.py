@@ -776,11 +776,31 @@ def _recent_deliveries(hours: float = 3) -> str:
     return "\n".join(f"- {av.fmt_ts(r['ts'])}: {r['detail'][:200]}" for r in rows) or "(none)"
 
 
+def thread_report(a: "Audit", th: dict) -> None:
+    """Fold the thread audit into the tick, by THREAD NAME only. A finding is raised once (kv thread_flags);
+    nothing is deleted or archived automatically."""
+    for c in th["created"]:
+        a.actions.append(f"created thread '{c}': an active agent had no thread")
+    flags = [f"thread '{n}' has no active agent behind it" for n in th["no_agent"]] + \
+            [f"thread '{n}' is done and should be archived" for n in th["should_archive"]] + \
+            [f"duplicate threads: {d}" for d in th["duplicates"]]
+    flagged = db.kv_get("thread_flags", []) or []
+    a.alerts += [f for f in flags if f not in flagged]
+    db.kv_set("thread_flags", flags)
+    a.info.append(f"threads: {len(th['with_agent'])} with a live agent, {len(th['waiting'])} waiting on the owner "
+                  f"({', '.join(th['waiting']) or '-'}), {len(th['no_agent'])} without an agent")
+
+
 async def tick(bot, use_llm: bool = True) -> Audit:
     from .brain import brain
     from .workers import manager
     a = await audit(manager)
     digest, judged, note = "", False, ""
+    if hasattr(bot, "ensure_agent_threads"):  # standing rule: every active agent has its own thread
+        try:
+            thread_report(a, await bot.ensure_agent_threads(recent_sessions()))
+        except Exception:
+            log.exception("agent thread check failed")
     if hasattr(bot, "sweep_owner_threads"):  # Discord hides threads the owner is not a member of
         try:
             for name in await bot.sweep_owner_threads():
