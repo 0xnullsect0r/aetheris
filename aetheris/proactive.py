@@ -63,6 +63,22 @@ PROMISE_RX = re.compile(
     r"when (?:it|that|they|this)(?:'s| is| are)? (?:done|finished|ready|back))[^.!?\n]*[.!?]?", re.I)
 
 
+STALL_S = int(config.get("proactive.stall_minutes") or 20) * 60
+
+
+async def session_quiet_s(session_id: str | None) -> float | None:
+    """Seconds since the worker's Claude Code session log last changed on the worker host (None = not found)."""
+    if not session_id or not re.fullmatch(r"[0-9a-f-]{36}", session_id):
+        return None
+    try:
+        rc, out = await host.sh(f"find ~/.claude/projects -maxdepth 2 -name '{session_id}.jsonl' -printf '%T@\\n' "
+                                "2>/dev/null | sort -n | tail -1; date +%s", 20)
+        vals = [float(x) for x in out.split()]
+        return vals[-1] - vals[0] if len(vals) >= 2 else None
+    except Exception:
+        return None
+
+
 DONE_EVIDENCE_CMD = ("cd {q} 2>/dev/null || {{ echo 'repo missing'; exit 0; }}; "
                      "git rev-parse --git-dir >/dev/null 2>&1 || {{ echo 'not a git repo'; exit 0; }}; "
                      "echo \"head: $(git log -1 --format='%h %cr: %s' 2>/dev/null | cut -c1-120)\"; "
@@ -190,9 +206,9 @@ def settle_linked_promises() -> tuple[list[str], list[int]]:
             if finished:
                 ev = f"worker {w['id']} {w['status']} after {w['turns']} turns; last result: {res[-300:] or '(none)'}"
                 promise_resolve(p["id"], "auto: " + ev, "done")
-                lines.append(f"promise P{p['id']} \"{p['text'][:160]}\" was linked to {w['id']}, which finished "
-                             f"({ev}). Check that result and tell the owner the outcome ONCE in the DM (it is "
-                             "resolved; no further follow-up for it)")
+                lines.append(f"promise delivered: \"{p['text'][:160]}\" (thread '{threads.title(w['project'])}' "
+                             f"finished: {res[-300:] or 'no result text'}). Check that result and tell the owner the "
+                             "outcome ONCE in the DM (it is resolved; no further follow-up for it)")
         elif p["auto"] and not p["project"] and not p["due_ts"] and \
                 now - (p["touched"] or p["created"] or now) > float(config.get("promises.vague_expire_hours") or 6) * 3600:
             promise_resolve(p["id"], "auto: vague, no linked work, no activity", "expired")
@@ -623,10 +639,25 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         live_by_project[key] = f"{w.id} {state}"
         res = " ".join((latest["last_result"] or "").split())
         if state == "running" or any(x.busy for x in ws):
-            a.info.append(f"{threads.title(key)}: running ({w.id}, verified: turn in flight)")
+            bw = next((x for x in ws if x.busy), w)
+            idle = now - (getattr(bw, "last_activity", 0) or now)
+            if idle >= STALL_S:   # a turn in flight but nothing happening: stalled, not working
+                flag = f"{bw.id}:{int(getattr(bw, 'last_activity', 0))}"
+                told = db.kv_get("stall_told", []) or []
+                if flag not in told and act:
+                    a.alerts.append(f"thread '{threads.title(key)}' looks stalled: its agent has done nothing for "
+                                    f"{int(idle / 60)} min (last: {(getattr(bw, 'last_step', '') or '?')[:80]})")
+                    db.kv_set("stall_told", (told + [flag])[-50:])
+            else:
+                a.info.append(f"{threads.title(key)}: working ({bw.activity()})")
             continue
         if state == "orphaned":
             age = now - interrupted.get(w.id, now)
+            quiet = await session_quiet_s(w.session_id)
+            if quiet is not None and quiet >= STALL_S:
+                a.info.append(f"{threads.title(key)}: cut off by a restart and its session log has not changed for "
+                              f"{int(quiet / 60)} min (stalled)")
+                age = max(age, ORPHAN_GRACE_S)   # nothing is happening in it: resume now instead of waiting
             if age < ORPHAN_GRACE_S or not act:
                 a.info.append(f"{threads.title(key)}: {w.id} orphaned by a restart, still running on {WS} "
                               f"({int(age / 60)} min; resumed when it ends or after {ORPHAN_GRACE_S // 60} min)")
@@ -723,7 +754,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             for old, keep in collapse_duplicate_promises():
                 a.actions.append(f"merged duplicate promise P{old} into P{keep}")
             done_lines, expired = settle_linked_promises()
-            a.review += done_lines
+            a.alerts += done_lines       # delivered: the owner hears it (once), not only a review line
             if expired:
                 a.actions.append(f"expired {len(expired)} vague promise(s) with no linked work: "
                                  + ", ".join(f"P{i}" for i in expired))
@@ -742,6 +773,11 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                    + " ".join((lr["last_result"] or "(none)").split())[-300:])
         changed = bool(cur) and psig.get(str(p["id"])) not in (None, cur)
         due = p["due_ts"] and now >= p["due_ts"]
+        if due and act:
+            told = db.kv_get("promise_due_told", []) or []
+            if p["id"] not in told:
+                a.alerts.append(f"promise due now (tell the owner where it stands): {p['text'][:200]}")
+                db.kv_set("promise_due_told", (told + [p["id"]])[-200:])
         stale = not p["due_ts"] and now - (p["created"] or now) > PROMISE_STALE_S
         if changed or ((due or stale) and now - (p["last_review"] or 0) > PROMISE_BACKOFF):
             esc = (f"ESCALATED (nagged {p['nags']}x, still open): settle it THIS turn: resolve it with concrete "
@@ -808,6 +844,12 @@ async def tick(bot, use_llm: bool = True) -> Audit:
             thread_report(a, await bot.ensure_agent_threads(recent_sessions()))
         except Exception:
             log.exception("agent thread check failed")
+    if hasattr(bot, "post_progress"):   # thread activity visible: a periodic one-line note per working agent
+        for w in [x for x in manager.workers.values() if x.busy]:
+            try:
+                await bot.post_progress(w)
+            except Exception:
+                log.debug("progress note failed", exc_info=True)
     if hasattr(bot, "sweep_owner_threads"):  # Discord hides threads the owner is not a member of
         try:
             for name in await bot.sweep_owner_threads():

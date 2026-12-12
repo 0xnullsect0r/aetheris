@@ -66,7 +66,7 @@ def test_linked_promise_settles_when_worker_finishes():
     assert lines == []                                                  # still working
     db.ex("UPDATE workers SET turns=3, status='idle', last_result='DONE: deployed 5b47ec4, healthy' WHERE id=?", wid)
     lines, _ = proactive.settle_linked_promises()
-    assert len(lines) == 1 and "ONCE" in lines[0] and "5b47ec4" in lines[0]
+    assert len(lines) == 1 and "ONCE" in lines[0] and "5b47ec4" in lines[0] and wid not in lines[0]
     r = db.one("SELECT status, note FROM promises WHERE id=?", pid)
     assert r["status"] == "done" and r["note"].startswith("auto: worker")
     assert proactive.settle_linked_promises() == ([], [])              # told once

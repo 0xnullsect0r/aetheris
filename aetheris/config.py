@@ -109,7 +109,9 @@ DEFAULTS: dict = {
         "add_owner_to_threads": True,
         "external_agents": [],         # agent sessions outside the worker system that also get a thread:
                                        # [{name, project, tmux}] (thread kept while the tmux session exists)
-        "thread_audit_ignore": [],     # thread or parent-channel ids the thread audit skips (e.g. bridged channels)  # make sure the owner is a member of every live project thread (else hidden)
+        "thread_audit_ignore": [],
+        "stall_minutes": 20,           # a working agent with no activity this long is flagged as stalled
+        "progress_minutes": 30,        # one silent progress line in a working agent's thread this often     # thread or parent-channel ids the thread audit skips (e.g. bridged channels)  # make sure the owner is a member of every live project thread (else hidden)
     },
     "promises": {"capture": True, "stale_minutes": 30, "nag_every_minutes": 60, "escalate_after_nags": 2,
                  "dedupe_window_minutes": 240, "dedupe_similarity": 0.5, "link_workers": True,

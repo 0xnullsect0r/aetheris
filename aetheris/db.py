@@ -96,6 +96,7 @@ ADDED_COLUMNS = [
     ("promises", "worker_id", "TEXT"), ("promises", "link_turns", "INTEGER"),
     ("promises", "auto", "INTEGER DEFAULT 0"), ("promises", "merged", "INTEGER DEFAULT 0"),
     ("promises", "touched", "REAL"), ("questions", "answered_by", "TEXT"),
+    ("workers", "steps", "INTEGER DEFAULT 0"), ("workers", "last_activity", "REAL"), ("workers", "last_step", "TEXT"),
 ]
 
 

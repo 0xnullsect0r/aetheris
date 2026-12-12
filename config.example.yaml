@@ -116,6 +116,8 @@ proactive:                         # the audit loop: runs every tick without bei
   external_agents: []             # code: agent sessions outside the worker system that must keep a thread too,
                                    # e.g. [{name: game-agent, project: my-game, tmux: game}] (while the tmux session lives)
   thread_audit_ignore: []          # thread / parent-channel ids the thread audit skips (e.g. a bridged channel)
+  stall_minutes: 20                # code: a working agent with no activity (events / session log) this long is stalled
+  progress_minutes: 30             # code: one silent "working: N steps, last ..." line in its thread this often
 
 promises:                          # "I'll report back" is tracked until delivered
   capture: true                    # code: such sentences in replies are recorded automatically

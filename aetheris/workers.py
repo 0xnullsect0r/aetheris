@@ -69,6 +69,9 @@ def canonical_row(rows):
     return max(worked or started or rows, key=lambda r: r["created"] or 0)
 
 
+STEP_PERSIST_S = 15
+
+
 class Worker:
     def __init__(self, row):
         self.id: str = row["id"]
@@ -84,6 +87,10 @@ class Worker:
         # A session exists once the process was ever launched (status leaves 'new'), even with 0 finished
         # turns: a restart mid-first-turn must --resume it; --session-id on an existing session exits rc=1.
         self.started_once = bool(row["turns"]) or (row["status"] or "new") != "new"
+        keys = row.keys() if hasattr(row, "keys") else []
+        self.steps = (row["steps"] if "steps" in keys else 0) or 0
+        self.last_step = (row["last_step"] if "last_step" in keys else "") or ""
+        self.turn_steps = 0
         self.started_at = 0.0
         self.last_input: str | None = None  # last message sent, re-sent if the process dies right at start
         self._quick_retries = 0
@@ -92,6 +99,25 @@ class Worker:
         self._last_flush = time.time()
         self.extra_dirs: list[str] = []
         self.last_activity = time.time()
+
+    def note_step(self, what: str, force: bool = False) -> None:
+        """Real activity, visible while a turn runs ('turns' only counts finished turns, so a long turn read 0):
+        total steps, the last one and when; persisted at most every STEP_PERSIST_S."""
+        self.steps = getattr(self, "steps", 0) + 1
+        self.turn_steps = getattr(self, "turn_steps", 0) + 1
+        self.last_step = what
+        now = time.time()
+        if force or now - getattr(self, "_step_saved", 0) > STEP_PERSIST_S:
+            self._step_saved = now
+            db.ex("UPDATE workers SET steps=?, last_activity=?, last_step=? WHERE id=?", self.steps, now,
+                  what[:200], self.id)
+
+    def activity(self) -> str:
+        """'N steps this turn, last 3 min ago: <what>' for views, digests and thread notes."""
+        ago = int((time.time() - (self.last_activity or time.time())) / 60)
+        last = getattr(self, "last_step", "") or ""
+        return (f"{getattr(self, 'turn_steps', 0)} steps this turn, last activity {ago} min ago"
+                + (f": {last[:100]}" if last else ""))
 
     @property
     def status(self) -> str:
@@ -127,8 +153,9 @@ class Worker:
         r = db.one("SELECT * FROM workers WHERE id=?", self.id)
         live = state or self.live_state(sessions)
         last = " ".join((r["last_result"] or "").split())[:160]
+        act = f", {self.activity()}" if live.startswith("running") else ""
         return (f"{self.id} [{self.kind}] {self.project} ({config.tilde(self.cwd)}) — {live}, "
-                f"{r['turns']} turns, thread_id {self.thread_id} — task: {self.task[:80]}"
+                f"{r['turns']} turns, {self.steps} steps{act}, thread_id {self.thread_id} — task: {self.task[:80]}"
                 + (f" — last: {last}" if last else ""))
 
     # ---- process
@@ -207,6 +234,7 @@ class Worker:
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
 
     async def send(self, text: str):
+        self.turn_steps = 0
         queued = manager.take_queued(self.id)
         if queued:  # tasks parked while this worker was busy elsewhere (e.g. an orphaned session) ride along
             text += "\n\n" + "\n\n".join(f"({config.NAME}) Additional task queued for you while you were busy, "
@@ -284,10 +312,12 @@ class Worker:
                         if b.get("type") == "text" and b.get("text", "").strip():
                             await self._flush_tools(force=True)
                             await manager.sink.worker_text(self, b["text"].strip())
+                            self.note_step("wrote: " + " ".join(b["text"].split())[:100])
                         elif b.get("type") == "tool_use":
                             ln = _tool_line(b)
                             if ln:
                                 self._tool_buf.append(ln)
+                                self.note_step(ln)
                     await self._flush_tools()
                 elif t == "result":
                     await self._flush_tools(force=True)
@@ -296,8 +326,8 @@ class Worker:
                     self.turns += 1
                     cost = float(ev.get("total_cost_usd") or 0)
                     res = ev.get("result") or ""
-                    db.ex("UPDATE workers SET turns=?, last_result=?, cost_usd=?, status='idle' WHERE id=?",
-                          self.turns, res[:4000], cost, self.id)
+                    db.ex("UPDATE workers SET turns=?, last_result=?, cost_usd=?, status='idle', steps=?, "
+                          "last_activity=? WHERE id=?", self.turns, res[:4000], cost, self.steps, time.time(), self.id)
                     await manager.sink.worker_result(self, res, cost)
             except Exception:
                 log.exception("worker %s event handling failed", self.id)

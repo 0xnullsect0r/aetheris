@@ -1175,6 +1175,20 @@ class AetherisBot(discord.Client, Sink):
         db.audit("aetheris", "project_resumed", f"{key}: {out[:200]}")
         return out
 
+    async def post_progress(self, w: Worker) -> bool:
+        """One silent line in the agent's thread every proactive.progress_minutes while it works, only when it
+        did something new since the last note."""
+        every = float(config.get("proactive.progress_minutes") or 30) * 60
+        last = self.__dict__.setdefault("_progress", {}).get(w.id, (0, -1))
+        if time.time() - last[0] < every or getattr(w, "steps", 0) == last[1]:
+            return False
+        t = await self.get_thread(w.thread_id) if w.thread_id else None
+        if t is None:
+            return False
+        await t.send(f"-# ⏳ working: {w.activity()}", silent=True, **QUIET)
+        self._progress[w.id] = (time.time(), getattr(w, "steps", 0))
+        return True
+
     async def ensure_agent_threads(self, sessions: set | None = None) -> dict:
         """STANDING RULE, enforced every proactive tick: every agent that exists and is not archived has a Discord
         thread. Open workers (running / idle / suspended) and the configured external agent sessions

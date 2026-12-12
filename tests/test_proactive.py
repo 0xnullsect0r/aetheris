@@ -227,7 +227,7 @@ def test_skips_running_waiting_done_stopped_planner():
     a = run(proactive.audit(m, **probes()))
     assert a.review == [] and a.actions == [], (a.review, a.actions)
     info = "\n".join(a.info)
-    assert "running: running" in info and "waiting on the owner's answer" in info and "Play Console" in info
+    assert "running: working (" in info and "waiting on the owner's answer" in info and "Play Console" in info
     assert "planner idle" in info
 
 
