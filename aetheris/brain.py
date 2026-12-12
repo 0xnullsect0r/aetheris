@@ -45,6 +45,37 @@ def unverified_claim(text: str) -> str | None:
     return None
 
 
+# Answer-first rule: a question from the owner is answered completely before the turn ends (behaviour.
+# answer_questions). A reply that only acknowledges ("On it", "Checking that now") is sent back to answer.
+QUESTION_RX = re.compile(
+    r"\?|^\s*(?:who|what|when|where|why|how|which|whose|is|are|was|were|do|does|did|can|could|will|would|should|"
+    r"shall|have|has|had|may|might)\b[^.!\n]{3,}", re.I | re.M)
+ACK_LINE_RX = re.compile(
+    r"^\s*(?:-#.*|on it\b.*|checking\b.*|looking\b.*|let me\b.*|one (?:moment|sec)\b.*|sure\b.{0,40}|ok(?:ay)?\b.{0,40}|"
+    r"got it\b.{0,40}|working on\b.*|i'?(?:ll| will) (?:check|look|find out|get back|dig|see)\b.*|"
+    r"(?:starting|running|trying|reading|searching)\b.{0,80})\s*$", re.I)
+ANSWER_NUDGE = ("(system, not from the owner) {owner} asked: \"{question}\". Your reply does not answer it yet (only "
+                "an acknowledgement or nothing). Standing rule: answer the owner's question completely before you "
+                "move on or end the turn. Use your tools if needed, then answer it directly now.")
+
+
+def asks_question(text: str) -> str | None:
+    """The owner's question in this message (first matching sentence), or None. System/proactive input is not."""
+    t = (text or "").strip()
+    if not t or t.startswith("(system") or t.startswith("(Aetheris)") or t.startswith(f"({config.NAME})"):
+        return None
+    for sent_ in re.split(r"(?<=[.!?\n])\s+", t):
+        if QUESTION_RX.search(sent_):
+            return " ".join(sent_.split())[:200]
+    return None
+
+
+def answered(texts: list[str]) -> bool:
+    """Did the turn's own text (progress lines included) say something beyond acknowledgements?"""
+    lines = [ln for t in texts for ln in (t or "").splitlines() if ln.strip()]
+    return any(not ACK_LINE_RX.match(ln) for ln in lines)   # "Yes." or a short fact is an answer; acks are not
+
+
 # words that say nothing about WHAT a claim is about (state words, fillers): the rest must show up in evidence
 _CLAIM_STOP = set("""the and that this those these with from into onto have been were they them their there then than
 now still also just all its it's is are was any some your you our for not but yes running working restarted resumed
@@ -621,6 +652,9 @@ class Brain:
         self._turn_worker.pop(key, None)
         fact_checked = False
         evidence: list[str] = []          # this turn's tool results: what claims may rest on
+        question = asks_question(text) if config.get("behaviour.answer_questions", True) else None
+        said: list[str] = []              # every text the model wrote this turn (progress lines included)
+        answer_nudges = 0
         tool_checked: set[str] = set()    # outgoing texts already sent back once
         self.failed[key] = False
         try:
@@ -647,6 +681,7 @@ class Brain:
                 content = [b.model_dump(exclude_none=True) for b in resp.content]
                 msgs.append({"role": "assistant", "content": content})
                 texts = [b.text for b in resp.content if b.type == "text"]
+                said += texts
                 if texts:
                     final = "\n".join(t.strip() for t in texts if t.strip())
                 if resp.stop_reason == "refusal":
@@ -656,6 +691,13 @@ class Brain:
                     continue
                 uses = [b for b in resp.content if b.type == "tool_use"]
                 if not uses:
+                    if question and answer_nudges < 2 and not answered(said):
+                        # answer-first, enforced: the owner's question gets a real answer before the turn ends
+                        answer_nudges += 1
+                        db.audit("aetheris", "answer_guard", f"{key}: unanswered {question!r}, sent back")
+                        msgs.append({"role": "user", "content": [{"type": "text", "text": ANSWER_NUDGE.format(
+                            owner=OWNER, question=question)}]})
+                        continue
                     claim = unsupported_claim(final, evidence) if not fact_checked else None
                     if claim and config.get("behaviour.fact_check", True):
                         # fact-check, enforced: a status claim with no tool check behind it this turn goes back

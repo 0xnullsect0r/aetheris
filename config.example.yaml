@@ -89,6 +89,7 @@ behaviour:                         # the generic rules, enforced in code where p
   question_triage: true            # code: every worker question is triaged first; answered from memories, config,
                                    # defaults and your past answers when it is within the assistant's authority,
                                    # only owner-only decisions (money, accounts, taste, irreversible/outward) reach you
+  answer_questions: true           # code: a turn can't end while the owner's question has only been acknowledged
   question_redeliver_minutes: 30   # an unanswered worker question is sent to you again after this long
   question_redeliver_max: 3        # ...at most this many times (urgent/critical: every 15 min, 4 times)
 

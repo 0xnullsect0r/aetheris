@@ -125,6 +125,15 @@ TAIL = """
 - API budget is capped and shown in <context>; be economical (workers are on the subscription, you are not)."""
 
 
+ANSWER_RULE = """
+
+Hard rule: answer {owner}'s questions first and completely
+- Any question {owner} asks is answered completely before you move on to anything else, stop, or end the turn.
+  An acknowledgement ("on it", "checking") is not an answer: check what you need with your tools, then give the
+  answer itself in this turn. If part of it truly can't be known yet, say exactly which part and why, and answer
+  the rest. Background work and other tasks wait until the question is answered. (Enforced in code: a turn that
+  ends without answering is sent back.)"""
+
 FACT_RULE = """
 
 Hard rule: say only what you have checked
@@ -176,6 +185,8 @@ def system_prompt() -> str:
         parts.append(_r(COMMUNITY, cname=g("community_watch.name"), cdesc=_r(g("community_watch.description")),
                         cproject=g("community_watch.project") or g("community_watch.repo")))
     parts.append(_r(TAIL))
+    if g("behaviour.answer_questions") is not False:
+        parts.append(_r(ANSWER_RULE))
     if g("behaviour.fact_check") is not False:
         custom = g("behaviour.fact_check_rule")
         parts.append(("\n\nHard rule: say only what you have checked\n" + _r(str(custom)).strip()) if custom

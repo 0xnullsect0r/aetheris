@@ -82,7 +82,8 @@ DEFAULTS: dict = {
         "redact_outbound": True,       # scrub secret-looking strings from everything sent to Discord
         "one_agent_per_repo": True,
         "autoanswer_from_memory": True,
-        "question_triage": True,       # worker questions: answered by the assistant unless owner-only
+        "question_triage": True,
+        "answer_questions": True,      # code: a turn with an owner question can't end on acknowledgements only       # worker questions: answered by the assistant unless owner-only
         "question_redeliver_minutes": 30,
         "question_redeliver_max": 3,
     },
