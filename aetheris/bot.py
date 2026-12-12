@@ -828,6 +828,15 @@ class AetherisBot(discord.Client, Sink):
         ch = msg.channel
         if isinstance(ch, discord.Thread):
             open_thread(ch.id)
+            pk = self.project_of_thread(ch.id)
+            if pk and ((db.kv_get("project_state", {}) or {}).get(pk) or {}).get("state") == "paused":
+                # a paused thread is not an empty shell: the owner's message brings the worker back
+                await self.resume_project(pk, text, thread=ch)
+                await self._ack(msg, "📨")
+                rw = manager.by_thread(ch.id)
+                if rw:
+                    self._worker_pending(rw, msg)
+                return False
             w = manager.by_thread(ch.id)
             if w and not addressed(text):
                 pend = db.q("SELECT id FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
@@ -1076,6 +1085,96 @@ class AetherisBot(discord.Client, Sink):
             pass
         return t, True
 
+    PAUSED_SUFFIX = " (paused)"
+
+    @staticmethod
+    def project_of_thread(tid: int) -> str | None:
+        m = {int(v): k for k, v in (db.kv_get("project_threads", {}) or {}).items() if v}
+        if tid in m:
+            return m[tid]
+        r = db.one("SELECT project FROM workers WHERE thread_id=? ORDER BY created DESC LIMIT 1", tid)
+        return threads.canonical(r["project"]) if r else None
+
+    @staticmethod
+    def save_resume_info(project: str) -> dict:
+        """Persist what is needed to bring a paused project back (survives restarts): the newest worker that did
+        real work, its cwd, kind, session id and brief."""
+        key = threads.canonical(project)
+        rows = [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
+        if not rows:
+            return {}
+        best = max([r for r in rows if r["turns"]] or rows, key=lambda r: r["created"] or 0)
+        info = {"worker_id": best["id"], "cwd": best["cwd"], "kind": best["kind"], "session_id": best["session_id"],
+                "brief": best["task"] or "", "project": best["project"], "ts": time.time()}
+        allp = db.kv_get("paused_projects", {}) or {}
+        allp[key] = info
+        db.kv_set("paused_projects", allp)
+        return info
+
+    async def _paused_marker(self, t, paused: bool) -> None:
+        if t is None:
+            return
+        name = t.name[:-len(self.PAUSED_SUFFIX)] if t.name.endswith(self.PAUSED_SUFFIX) else t.name
+        want = (name[:90 - len(self.PAUSED_SUFFIX)] + self.PAUSED_SUFFIX) if paused else name
+        try:
+            if t.name != want:
+                await t.edit(name=want)
+            await t.send("-# ⏸️ Paused. Write here to resume it: the worker picks up from where it stopped."
+                         if paused else "-# ▶️ Resumed.", silent=True, **QUIET)
+        except Exception as e:
+            log.warning("paused marker on thread %s failed: %s", getattr(t, "id", "?"), e)
+
+    async def pause_project(self, project: str, note: str = "") -> str:
+        """Paused, first class: the project's workers stop, its thread stays (marked, never archived or deleted),
+        resume info is persisted, and the loop leaves it alone until the owner writes in the thread."""
+        from . import proactive
+        key = threads.canonical(project)
+        info = self.save_resume_info(key)
+        for r in db.q("SELECT id, project FROM workers WHERE status NOT IN ('stopped','gone')"):
+            if threads.canonical(r["project"]) == key:
+                w = manager.get_or_load(r["id"])
+                if w:
+                    await w.stop()
+        proactive.mark_project(key, "paused", note)
+        t, _ = await self._project_thread(key, "paused project")
+        await self._paused_marker(t, True)
+        db.audit("aetheris", "project_paused", f"{key}: resume info {info.get('worker_id')} {info.get('cwd')}")
+        return f"{threads.title(key)} paused; its thread stays" + (f" ('{t.name}')" if t else "")
+
+    async def resume_project(self, project: str, text: str | None = None, thread=None) -> str:
+        """Unpause: flip to active, drop the marker, and bring the worker back: the saved worker (same cwd, its
+        session resumed) or, if it no longer exists, a fresh builder in the saved cwd with the saved brief.
+        text (the owner's message) is delivered as its next instruction."""
+        from . import proactive
+        key = threads.canonical(project)
+        info = (db.kv_get("paused_projects", {}) or {}).get(key) or self.save_resume_info(key)
+        proactive.mark_project(key, "active", "resumed")
+        t = thread or (await self._project_thread(key, "resumed project"))[0]
+        await self._paused_marker(t, False)
+        msg = text or "(the owner resumed this paused project) Continue where you left off."
+        w = manager.get_or_load(info["worker_id"]) if info.get("worker_id") else None
+        if w is not None:
+            if w.status in ("stopped", "gone"):
+                w.set_status("suspended")       # deliberately stopped by the pause; its session resumes
+            if t is not None and w.thread_id != t.id:
+                w.thread_id = t.id
+                db.ex("UPDATE workers SET thread_id=? WHERE id=?", t.id, w.id)
+            await w.send(msg)
+            out = f"resumed {threads.title(key)}: its worker picked up the message (session resumed)"
+        elif info.get("cwd"):
+            if t is not None:
+                threads.set_thread(key, t.id)
+            out = await self.open_worker(info.get("kind") or "builder", info.get("project") or key, info["cwd"],
+                                         (info.get("brief") or "") + "\n\n(The owner resumed this paused project.) "
+                                         + msg, t.id if t is not None else None)
+        else:
+            out = f"ERROR: no resume info for {key} (no cwd or worker on record)"
+        allp = db.kv_get("paused_projects", {}) or {}
+        allp.pop(key, None)
+        db.kv_set("paused_projects", allp)
+        db.audit("aetheris", "project_resumed", f"{key}: {out[:200]}")
+        return out
+
     async def ensure_agent_threads(self, sessions: set | None = None) -> dict:
         """STANDING RULE, enforced every proactive tick: every agent that exists and is not archived has a Discord
         thread. Open workers (running / idle / suspended) and the configured external agent sessions
@@ -1084,7 +1183,7 @@ class AetherisBot(discord.Client, Sink):
         for the owner, is checked thread by thread: a live agent behind it, waiting on the owner, done (should be
         archived), or no agent. Duplicates are reported. Nothing is deleted or archived here. Every entry is a
         thread NAME (the owner only knows threads, not worker ids, tmux or process names)."""
-        out = {"created": [], "with_agent": [], "no_agent": [], "waiting": [], "should_archive": [],
+        out = {"created": [], "with_agent": [], "no_agent": [], "waiting": [], "paused": [], "should_archive": [],
                "duplicates": []}
         if not self.chan("projects"):
             return out
@@ -1143,7 +1242,9 @@ class AetherisBot(discord.Client, Sink):
                 out["with_agent"].append(t.name)
                 continue
             state = (ps.get(key) or {}).get("state")
-            if state == "waiting":
+            if state == "paused":
+                out["paused"].append(t.name)   # kept on purpose, no agent needed until the owner writes
+            elif state == "waiting":
                 out["waiting"].append(t.name)
             elif state == "done":
                 out["should_archive"].append(t.name)
@@ -1772,8 +1873,8 @@ class AetherisBot(discord.Client, Sink):
                 continue
             rows = db.q("SELECT project, status FROM workers WHERE thread_id=?", t.id)
             projects = {threads.canonical(r["project"]) for r in rows} | {threads.canonical(t.name)}
-            if any((ps.get(p) or {}).get("state") in ("waiting", "active") for p in projects):
-                continue   # paused or explicitly active: keep it exactly as it is
+            if any((ps.get(p) or {}).get("state") in ("waiting", "active", "paused") for p in projects):
+                continue   # paused, waiting or explicitly active: keep it exactly as it is
             open_ = [r for r in rows if r["status"] not in ("stopped", "gone")]
             if any((ps.get(threads.canonical(r["project"])) or {}).get("state") != "done" for r in open_):
                 continue

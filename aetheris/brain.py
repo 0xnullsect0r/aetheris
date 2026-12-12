@@ -110,8 +110,10 @@ TOOLS = [
         "task incl. plan path; thread_id null = the project's own thread) | send (worker_id, text) | list | stop "
         "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
-        "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active: done "
-        "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it) | answer (worker_id = "
+        "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|paused: done "
+        "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it; paused = the "
+        "owner paused it: workers stop, the thread stays (marked paused) and the owner writing there resumes it; "
+        "active on a paused project resumes it) | answer (worker_id = "
         "a pending question id like q1a2b3c, text = the answer: unblocks that worker's ask_human; list shows open "
         f"questions) | watch / unwatch (project: show / stop showing that worker's output in its thread; worker text "
         f"is never relayed to {OWNER} otherwise, writing in a thread opens it). cwd: project "
@@ -878,6 +880,12 @@ class Brain:
             a = await proactive.audit(manager, bookkeeping=False)  # restarts yes; the loop's review state untouched
             return a.report()
         if name == "mark_project":
+            from . import threads as _th
+            if inp["state"] == "paused":
+                return await self.bot.pause_project(inp["project"])
+            was = ((db.kv_get("project_state", {}) or {}).get(_th.canonical(inp["project"])) or {}).get("state")
+            if inp["state"] == "active" and was == "paused":
+                return await self.bot.resume_project(inp["project"])
             pkey = proactive.mark_project(inp["project"], inp["state"])
             out = f"{pkey} marked {inp['state']}"
             if inp["state"] == "done":

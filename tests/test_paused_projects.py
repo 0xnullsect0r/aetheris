@@ -1,0 +1,179 @@
+"""Offline: first-class paused projects. Pausing stops the workers but keeps the thread (marked, never archived),
+persists resume info; the loop leaves it alone; the owner writing in the paused thread brings the worker back
+(saved session resumed, or a fresh builder with the saved brief) with the message as its next instruction."""
+import asyncio
+import os
+import sys
+import time
+import types
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _setup  # noqa: E402,F401
+import discord  # noqa: E402
+
+from aetheris import bot as bot_mod, config, db, proactive, threads  # noqa: E402
+from aetheris.workers import Manager, Worker  # noqa: E402
+
+
+class T(discord.Thread):
+    def __init__(self, tid, name):   # no discord.Thread.__init__: a plain fake that passes isinstance
+        self.id, self._name, self.parent_id, self.archived, self.sent = tid, name, 1, False, []
+        self.last_message_id = None
+
+    @property
+    def name(self):
+        return self._name
+
+    async def edit(self, name=None, archived=None):
+        if name:
+            self._name = name
+
+    async def send(self, text=None, **kw):
+        self.sent.append((text, kw))
+
+
+class FW(Worker):
+    async def send(self, text):
+        self.sent.append(text)
+        self.set_status("running")
+
+    async def stop(self):
+        self.set_status("stopped")
+
+
+def make(project="proj-x", turns=4):
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_state", {})
+    db.kv_set("paused_projects", {})
+    db.kv_set("project_threads", {})
+    t = T(500, project)
+    wid = "w" + uuid.uuid4().hex[:4]
+    db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
+          "VALUES(?,?,?,?,?,?,?,?,?,?)", wid, project, f"/tmp/{project}", "builder", str(uuid.uuid4()), 500,
+          "suspended", time.time(), "Build the thing: original brief", turns)
+    threads.set_thread(project, 500)
+    m = Manager()
+    w = FW(db.one("SELECT * FROM workers WHERE id=?", wid))
+    w.sent = []
+    m.workers[wid] = w
+    b = bot_mod.AetherisBot.__new__(bot_mod.AetherisBot)
+    b.chan = lambda n: None
+
+    async def get_thread(tid):
+        return t if tid == 500 else None
+    b.get_thread = get_thread
+    b.opened = []
+
+    async def open_worker(kind, project, cwd, brief, thread_id):
+        b.opened.append((kind, project, cwd, brief, thread_id))
+        return "started builder"
+    b.open_worker = open_worker
+
+    async def ack(*a, **k):
+        return None
+    b._ack = ack
+    b._wacks = {}
+    return b, m, w, t
+
+
+def run(m, coro):
+    orig = bot_mod.manager
+    bot_mod.manager = m
+    try:
+        return asyncio.run(coro)
+    finally:
+        bot_mod.manager = orig
+
+
+def test_pause_keeps_the_thread_marks_it_and_saves_resume_info():
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    assert w.status == "stopped"
+    assert t.name == "proj-x (paused)" and t.sent[-1][1].get("silent") is True and "<@" not in t.sent[-1][0]
+    info = db.kv_get("paused_projects")["proj-x"]
+    assert info["worker_id"] == w.id and info["cwd"] == "/tmp/proj-x" and info["session_id"] == w.session_id
+    assert info["brief"].startswith("Build the thing")
+    assert db.kv_get("project_state")["proj-x"]["state"] == "paused"
+
+
+def test_message_in_paused_thread_resumes_the_worker_with_the_message():
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    msg = types.SimpleNamespace(id=42, content="pick it back up and fix the login bug", attachments=[], channel=t)
+    b._connection = types.SimpleNamespace(user=None)
+    out = run(m, b._handle_owner_message(msg))
+    assert out is False                                           # answered later by the worker
+    assert w.sent == ["pick it back up and fix the login bug"]     # delivered as its next instruction
+    assert w.status == "running" and w.started_once                # resumed with --resume (same session)
+    assert db.kv_get("project_state")["proj-x"]["state"] == "active"
+    assert t.name == "proj-x"                                      # marker removed
+    assert "proj-x" not in (db.kv_get("paused_projects") or {})
+
+
+def test_paused_project_whose_worker_is_gone_starts_a_fresh_builder_with_the_saved_brief():
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    db.ex("DELETE FROM workers")                                   # record gone (e.g. pruned)
+    m.workers.clear()
+    out = run(m, b.resume_project("proj-x", "carry on"))
+    assert out == "started builder"
+    kind, project, cwd, brief, tid = b.opened[0]
+    assert kind == "builder" and cwd == "/tmp/proj-x" and tid == 500
+    assert brief.startswith("Build the thing: original brief") and brief.endswith("carry on")
+
+
+def test_paused_survives_restart_and_is_left_alone_by_the_loop_and_archiver():
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    db.ex("UPDATE workers SET status='suspended'")                 # even if something reopened the record
+    a = proactive.Audit()
+    lines = []
+
+    async def fake_resume(*a_, **k):
+        lines.append("RESUMED")
+    orig = proactive._resume
+    proactive._resume = fake_resume
+
+    async def pc():
+        return {"ok": True, "load": 1, "cpus": 8, "top": "", "sessions": set()}
+
+    async def ph(h):
+        return True
+
+    async def pv():
+        return []
+    try:
+        a = asyncio.run(proactive.audit(Manager(), act=True, probe_worker_host_fn=pc, probe_host_fn=ph,
+                                        pass_health_fn=pv))
+    finally:
+        proactive._resume = orig
+    assert lines == [] and any("paused" in x for x in a.info), a.info
+    # the auto-archiver never closes or deletes a paused thread
+    archived = []
+    b.project_threads = lambda: _list([t])
+
+    async def arch(*x, **k):
+        archived.append(x)
+    b.archive_project_thread = arch
+    b._thread_live = lambda tid: (["stopped"], False, False)
+    orig_due = threads.due
+    threads.due = lambda *x: True
+    try:
+        run(m, b.auto_archive())
+    finally:
+        threads.due = orig_due
+    assert archived == []
+
+
+async def _list(x):
+    return x
+
+
+def test_thread_audit_counts_paused_threads_as_paused_not_orphans():
+    th = {"created": [], "with_agent": [], "no_agent": [], "waiting": [], "paused": ["Proj-B (paused)"],
+          "should_archive": [], "duplicates": []}
+    db.kv_set("thread_flags", [])
+    a = proactive.Audit()
+    proactive.thread_report(a, th)
+    assert a.alerts == [] and any("1 paused (Proj-B (paused))" in x for x in a.info)

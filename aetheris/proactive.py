@@ -176,7 +176,10 @@ def settle_linked_promises() -> tuple[list[str], list[int]]:
     the owner once, expired ids)."""
     now = time.time()
     lines, expired = [], []
+    paused = {k for k, v in (db.kv_get("project_state", {}) or {}).items() if v.get("state") == "paused"}
     for p in db.q("SELECT * FROM promises WHERE status='open'"):
+        if p["project"] and threads.canonical(p["project"]) in paused:
+            continue   # its worker was stopped by a pause, not finished
         if p["worker_id"]:
             w = db.one("SELECT * FROM workers WHERE id=?", p["worker_id"])
             if not w:
@@ -234,8 +237,8 @@ def capture_promises(reply: str, source: str, worker_id: str | None = None) -> l
 
 # ---------------------------------------------------------------- project state (done / waiting / active)
 def mark_project(project: str, state: str, note: str = "") -> str:
-    if state not in ("done", "waiting", "active"):
-        raise ValueError("state must be done|waiting|active")
+    if state not in ("done", "waiting", "active", "paused"):
+        raise ValueError("state must be done|waiting|active|paused")
     key = threads.canonical(project)
     ps = db.kv_get("project_state", {}) or {}
     ps[key] = {"state": state, "ts": time.time(), "note": note[:300], "sig": _sig(key)}
@@ -592,6 +595,9 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if latest["status"] in ("stopped", "gone"):
             continue  # archived, deliberately stopped, or superseded: not an open project
         st = ps.get(key, {})
+        if st.get("state") == "paused":   # paused by the owner: never resumed, nudged or reviewed by the loop
+            a.info.append(f"{threads.title(key)}: paused (resumes when the owner writes in its thread)")
+            continue
         sig = f"{latest['id']}:{latest['turns']}"
         if st.get("state") == "done" and st.get("sig") == sig:
             continue
@@ -787,7 +793,8 @@ def thread_report(a: "Audit", th: dict) -> None:
     flagged = db.kv_get("thread_flags", []) or []
     a.alerts += [f for f in flags if f not in flagged]
     db.kv_set("thread_flags", flags)
-    a.info.append(f"threads: {len(th['with_agent'])} with a live agent, {len(th['waiting'])} waiting on the owner "
+    a.info.append(f"threads: {len(th['with_agent'])} with a live agent, {len(th.get('paused', []))} paused "
+                  f"({', '.join(th.get('paused', [])) or '-'}), {len(th['waiting'])} waiting on the owner "
                   f"({', '.join(th['waiting']) or '-'}), {len(th['no_agent'])} without an agent")
 
 
