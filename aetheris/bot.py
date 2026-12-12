@@ -1152,10 +1152,14 @@ class AetherisBot(discord.Client, Sink):
         t = thread or (await self._project_thread(key, "resumed project"))[0]
         await self._paused_marker(t, False)
         msg = text or "(the owner resumed this paused project) Continue where you left off."
-        w = manager.get_or_load(info["worker_id"]) if info.get("worker_id") else None
+        w = None
+        if info.get("worker_id") and db.one("SELECT 1 FROM workers WHERE id=?", info["worker_id"]):
+            # the pause stopped it on purpose: reopen the record so its session is resumed (get_or_load skips
+            # stopped workers, which made a resume fall through to a fresh builder)
+            db.ex("UPDATE workers SET status='suspended' WHERE id=? AND status IN ('stopped','gone')",
+                  info["worker_id"])
+            w = manager.get_or_load(info["worker_id"])
         if w is not None:
-            if w.status in ("stopped", "gone"):
-                w.set_status("suspended")       # deliberately stopped by the pause; its session resumes
             if t is not None and w.thread_id != t.id:
                 w.thread_id = t.id
                 db.ex("UPDATE workers SET thread_id=? WHERE id=?", t.id, w.id)

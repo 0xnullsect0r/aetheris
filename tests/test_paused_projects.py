@@ -111,6 +111,27 @@ def test_message_in_paused_thread_resumes_the_worker_with_the_message():
     assert "proj-x" not in (db.kv_get("paused_projects") or {})
 
 
+def test_resume_after_restart_reopens_the_stopped_worker_and_resumes_its_session():
+    """Live finding: after a restart the paused (stopped) worker is not in memory and get_or_load skips stopped
+    rows, so the resume fell through to a FRESH builder instead of resuming the saved session."""
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    m2 = Manager()                                                  # restart: nothing in memory
+    sent = []
+
+    async def fake_send(self, text):
+        sent.append((self.id, self.session_id, text, "--resume" in self._cmd()))
+        self.set_status("running")
+    orig = Worker.send
+    Worker.send = fake_send
+    try:
+        out = run(m2, b.resume_project("proj-x", "continue please"))
+    finally:
+        Worker.send = orig
+    assert b.opened == [] and "session resumed" in out, out          # no fresh builder
+    assert sent == [(w.id, w.session_id, "continue please", True)]
+
+
 def test_paused_project_whose_worker_is_gone_starts_a_fresh_builder_with_the_saved_brief():
     b, m, w, t = make()
     run(m, b.pause_project("proj-x"))
