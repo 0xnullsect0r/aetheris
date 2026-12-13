@@ -590,6 +590,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     if bookkeeping:
         db.kv_set("proactive_snapshot", {"ts": now, "working": working_now})
 
+    # ---- workers cut off by a restart but still running: re-attach their output relay (never a dead stream)
+    if act and sessions and hasattr(manager, "reattach_orphans"):
+        for wid in manager.reattach_orphans(sessions):
+            w_ = manager.get(wid)
+            a.actions.append(f"re-attached the output of the agent in thread "
+                             f"'{threads.title(w_.project) if w_ else wid}' after a restart")
     # ---- duplicates: one canonical worker per repo; superseded, inactive records are retired (needs live sessions)
     if act and hasattr(manager, "retire_duplicates"):
         for old, keep in await manager.retire_duplicates(sessions, "proactive audit"):
@@ -652,6 +658,11 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 a.info.append(f"{threads.title(key)}: working ({bw.activity()})")
             continue
         if state == "orphaned":
+            if getattr(w, "relaying", None) and w.relaying():
+                # still running on the host and its output is relayed live into its thread: leave it alone
+                # (resuming it would start a second process on the same session)
+                a.info.append(f"{threads.title(key)}: working (re-attached after a restart; {w.activity()})")
+                continue
             age = now - interrupted.get(w.id, now)
             quiet = await session_quiet_s(w.session_id)
             if quiet is not None and quiet >= STALL_S:

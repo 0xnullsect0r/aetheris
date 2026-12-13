@@ -63,7 +63,7 @@ def test_cleanup_skips_unfinished_projects():
     db.kv_set("project_state", {"shipped": {"state": "done"}})
     unfinished, finished = Thread(11), Thread(12)
     add_worker("inis", 11)
-    add_worker("shipped", 12)
+    add_worker("shipped", 12, status="stopped")   # done AND no agent left: only then is it closed
     b, archived = make_bot([unfinished, finished])
     b._thread_live = lambda tid: (["idle"], False, False)
     orig = threads.due

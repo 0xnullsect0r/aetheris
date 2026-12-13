@@ -132,6 +132,7 @@ def test_orphan_waits_window_then_resumed_and_superseded_retired():
         retired.append(w.id)
         w.set_status("stopped")
     m.retire = retire
+    m.reattach_orphans = lambda sessions: []   # fallback path: no relay could attach (e.g. no session log)
     db.kv_set("interrupted_workers", {new.id: time.time()})
     a = run(proactive.audit(m, **probes(sessions=[new.session_id])))
     assert retired == [old.id] and new.sent == []

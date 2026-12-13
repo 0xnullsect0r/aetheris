@@ -6,6 +6,7 @@ process dies or Aetheris restarts, the next message starts it again with --resum
 """
 import asyncio
 import json
+import shlex
 import re
 import logging
 import os
@@ -25,6 +26,7 @@ class Sink:
     async def worker_tools(self, w: "Worker", lines: list[str]): ...
     async def worker_result(self, w: "Worker", result: str, cost: float): ...
     async def worker_exit(self, w: "Worker", rc: int, err: str): ...
+    async def worker_note(self, w: "Worker", text: str): ...
 
 
 def _tool_line(block: dict) -> str:
@@ -70,6 +72,28 @@ def canonical_row(rows):
 
 
 STEP_PERSIST_S = 15
+
+
+def _jsonl(raw) -> dict | None:
+    try:
+        ev = json.loads(raw)
+        return ev if isinstance(ev, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _blocks(ev: dict) -> list:
+    c = (ev.get("message") or {}).get("content")
+    return [b for b in c if isinstance(b, dict)] if isinstance(c, list) else []
+
+
+def _ts(ev: dict) -> float:
+    from datetime import datetime
+    t = ev.get("timestamp")
+    try:
+        return datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp() if t else 0.0
+    except ValueError:
+        return 0.0
 
 
 class Worker:
@@ -305,6 +329,123 @@ class Worker:
             self._last_flush = time.time()
             await manager.sink.worker_tools(self, lines)
 
+    async def _handle_event(self, ev: dict, relayed: bool = False):
+        """One stream-json event (or, relayed=True, one line of the session log of a worker orphaned by a restart):
+        thread posts, app events, activity and turn bookkeeping."""
+        t = ev.get("type")
+        self.last_activity = time.time()
+        try:
+            if t == "assistant":
+                for b in ev.get("message", {}).get("content", []):
+                    if b.get("type") == "text" and b.get("text", "").strip():
+                        await self._flush_tools(force=True)
+                        await manager.sink.worker_text(self, b["text"].strip())
+                        self.note_step("wrote: " + " ".join(b["text"].split())[:100])
+                        events.publish("worker_text", self.scope(), b["text"].strip(), worker=self.id,
+                                       text=b["text"].strip())
+                    elif b.get("type") == "tool_use":
+                        ln = _tool_line(b)
+                        if ln:
+                            self._tool_buf.append(ln)
+                            self.note_step(ln)
+                        events.publish("worker_tool", self.scope(), ln or b.get("name", "tool"), worker=self.id,
+                                       tool=b.get("name"), input=b.get("input"), call_id=b.get("id"),
+                                       bash=b.get("name") == "Bash")
+                    elif b.get("type") == "thinking" and b.get("thinking"):
+                        events.publish("worker_thinking", self.scope(), b["thinking"], worker=self.id,
+                                       text=b["thinking"])
+                await self._flush_tools()
+                msg = ev.get("message") or {}
+                if relayed and msg.get("stop_reason") == "end_turn":   # session logs carry no 'result' event
+                    res = "\n".join(b.get("text", "") for b in msg.get("content", []) if b.get("type") == "text")
+                    self.turns += 1
+                    db.ex("UPDATE workers SET turns=?, last_result=?, steps=?, last_activity=? WHERE id=?",
+                          self.turns, res[:4000], self.steps, time.time(), self.id)
+                    events.publish("worker_result", self.scope(), res, worker=self.id, result=res, relayed=True)
+                    await manager.sink.worker_result(self, res, 0.0)
+            elif t == "user":   # tool results come back as user messages in the stream
+                for b in (ev.get("message", {}) or {}).get("content", []) or []:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        c = b.get("content")
+                        out = c if isinstance(c, str) else "\n".join(
+                            x.get("text", "") for x in (c or []) if isinstance(x, dict))
+                        events.publish("worker_tool_result", self.scope(), (out or "")[:300], worker=self.id,
+                                       call_id=b.get("tool_use_id"), output=(out or "")[:50000],
+                                       error=bool(b.get("is_error")))
+            elif t == "result":
+                await self._flush_tools(force=True)
+                events.publish("worker_result", self.scope(), ev.get("result") or "", worker=self.id,
+                               result=ev.get("result") or "", cost=ev.get("total_cost_usd"),
+                               seconds=round((ev.get("duration_ms") or 0) / 1000, 1),
+                               turns=ev.get("num_turns"))
+                self.busy = False
+                self._quick_retries = 0
+                self.turns += 1
+                cost = float(ev.get("total_cost_usd") or 0)
+                res = ev.get("result") or ""
+                db.ex("UPDATE workers SET turns=?, last_result=?, cost_usd=?, status='idle', steps=?, "
+                      "last_activity=? WHERE id=?", self.turns, res[:4000], cost, self.steps, time.time(), self.id)
+                await manager.sink.worker_result(self, res, cost)
+        except Exception:
+            log.exception("worker %s event handling failed", self.id)
+
+    async def session_log(self) -> str | None:
+        """Path of this worker's Claude Code session log on the worker host."""
+        from . import host
+        if not re.fullmatch(r"[0-9a-f-]{36}", self.session_id or ""):
+            return None
+        rc, out = await host.sh(f"ls -t ~/.claude/projects/*/{self.session_id}.jsonl 2>/dev/null | head -1", 20)
+        out = out.strip()
+        return out if rc == 0 and out.endswith(".jsonl") else None
+
+    async def relay_orphan(self, catchup_lines: int = 3000) -> str:
+        """A restart cut this worker off from us while its process kept running: re-attach its output by tailing
+        its session log. First a short catch-up of what happened since the last step we relayed (the persisted
+        last_activity), then every new line is handled like the live stream (thread posts, app events, activity,
+        end of turn). Runs until the log stops growing for good (the process ended) or the task is cancelled."""
+        from . import host
+        path = await self.session_log()
+        if not path:
+            return "no session log"
+        r = db.one("SELECT last_activity FROM workers WHERE id=?", self.id)
+        since = (r["last_activity"] if r and r["last_activity"] else 0) or 0
+        rc, out = await host.sh(f"tail -n {int(catchup_lines)} {shlex.quote(path)}", 60)
+        new = [e for e in (_jsonl(ln) for ln in out.splitlines()) if e and _ts(e) > since]
+        tools = sum(1 for e in new for b in _blocks(e) if b.get("type") == "tool_use")
+        texts = [b.get("text", "").strip() for e in new for b in _blocks(e)
+                 if e.get("type") == "assistant" and b.get("type") == "text" and b.get("text", "").strip()]
+        last_tools = [_tool_line(b) for e in new for b in _blocks(e) if b.get("type") == "tool_use"][-5:]
+        note = (f"↩️ Reconnected after a restart. Since the last update: {tools} tool calls"
+                + (f"; latest: {'; '.join(x for x in last_tools if x)[:300]}" if last_tools else "")
+                + (f"\nLast message: {texts[-1][:600]}" if texts else ""))
+        if new:
+            await manager.sink.worker_note(self, note)
+            self.note_step("reconnected: " + (last_tools[-1] if last_tools else "catch-up"), force=True)
+        events.publish("worker_reconnected", self.scope(), note, worker=self.id, catchup_steps=tools)
+        db.audit("aetheris", "orphan_relay", f"{self.id}: re-attached to {path}, catch-up {len(new)} lines")
+        # live: follow the log from its current end
+        argv = host.argv(f"tail -n 0 -F {shlex.quote(path)}")
+        proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.DEVNULL,
+                                                    stdin=asyncio.subprocess.DEVNULL, limit=1 << 24)
+        self._relay_proc = proc
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                ev = _jsonl(raw)
+                if ev:
+                    await self._handle_event(ev, relayed=True)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+        return "relay ended"
+
+    def relaying(self) -> bool:
+        t = getattr(self, "_relay_task", None)
+        return bool(t and not t.done())
+
     async def _read_loop(self):
         proc = self.proc
         assert proc and proc.stdout
@@ -320,54 +461,7 @@ class Worker:
                 ev = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            t = ev.get("type")
-            self.last_activity = time.time()
-            try:
-                if t == "assistant":
-                    for b in ev.get("message", {}).get("content", []):
-                        if b.get("type") == "text" and b.get("text", "").strip():
-                            await self._flush_tools(force=True)
-                            await manager.sink.worker_text(self, b["text"].strip())
-                            self.note_step("wrote: " + " ".join(b["text"].split())[:100])
-                            events.publish("worker_text", self.scope(), b["text"].strip(), worker=self.id,
-                                           text=b["text"].strip())
-                        elif b.get("type") == "tool_use":
-                            ln = _tool_line(b)
-                            if ln:
-                                self._tool_buf.append(ln)
-                                self.note_step(ln)
-                            events.publish("worker_tool", self.scope(), ln or b.get("name", "tool"), worker=self.id,
-                                           tool=b.get("name"), input=b.get("input"), call_id=b.get("id"),
-                                           bash=b.get("name") == "Bash")
-                        elif b.get("type") == "thinking" and b.get("thinking"):
-                            events.publish("worker_thinking", self.scope(), b["thinking"], worker=self.id,
-                                           text=b["thinking"])
-                    await self._flush_tools()
-                elif t == "user":   # tool results come back as user messages in the stream
-                    for b in (ev.get("message", {}) or {}).get("content", []) or []:
-                        if isinstance(b, dict) and b.get("type") == "tool_result":
-                            c = b.get("content")
-                            out = c if isinstance(c, str) else "\n".join(
-                                x.get("text", "") for x in (c or []) if isinstance(x, dict))
-                            events.publish("worker_tool_result", self.scope(), (out or "")[:300], worker=self.id,
-                                           call_id=b.get("tool_use_id"), output=(out or "")[:50000],
-                                           error=bool(b.get("is_error")))
-                elif t == "result":
-                    await self._flush_tools(force=True)
-                    events.publish("worker_result", self.scope(), ev.get("result") or "", worker=self.id,
-                                   result=ev.get("result") or "", cost=ev.get("total_cost_usd"),
-                                   seconds=round((ev.get("duration_ms") or 0) / 1000, 1),
-                                   turns=ev.get("num_turns"))
-                    self.busy = False
-                    self._quick_retries = 0
-                    self.turns += 1
-                    cost = float(ev.get("total_cost_usd") or 0)
-                    res = ev.get("result") or ""
-                    db.ex("UPDATE workers SET turns=?, last_result=?, cost_usd=?, status='idle', steps=?, "
-                          "last_activity=? WHERE id=?", self.turns, res[:4000], cost, self.steps, time.time(), self.id)
-                    await manager.sink.worker_result(self, res, cost)
-            except Exception:
-                log.exception("worker %s event handling failed", self.id)
+            await self._handle_event(ev)
         rc = await proc.wait()
         err = ""
         if proc.stderr:
@@ -619,6 +713,28 @@ class Manager:
                     continue
                 await self.retire(o, f"{why}: superseded by {keep['id']}, the repo's canonical worker")
                 out.append((o.id, keep["id"]))
+        return out
+
+    def reattach_orphans(self, sessions: set | None) -> list[str]:
+        """Every worker whose process still runs on the worker host but is cut off from us (orphaned by a restart)
+        gets its output relay re-attached (relay_orphan), so no running worker is left with a dead thread stream.
+        Idempotent: a worker already being relayed is skipped; a relay whose session ended stops by itself.
+        -> ids re-attached now."""
+        if not sessions:
+            return []
+        out = []
+        for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone')"):
+            w = self.get_or_load(r["id"])
+            if w is None or w.relaying() or w.live_state(sessions) != "orphaned":
+                continue
+            w._relay_task = asyncio.create_task(w.relay_orphan())
+            out.append(w.id)
+        # relays of sessions that are no longer running end their tail
+        for w in list(self.workers.values()):
+            if w.relaying() and sessions is not None and w.session_id not in sessions:
+                p = getattr(w, "_relay_proc", None)
+                if p and p.returncode is None:
+                    p.kill()
         return out
 
     async def suspend_idle(self, after_s: int = 1800):

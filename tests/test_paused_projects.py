@@ -63,6 +63,10 @@ def make(project="proj-x", turns=4):
     async def get_thread(tid):
         return t if tid == 500 else None
     b.get_thread = get_thread
+
+    async def fetch_thread(tid):
+        return (t, False) if tid == 500 else (None, True)
+    b.fetch_thread = fetch_thread
     b.opened = []
 
     async def open_worker(kind, project, cwd, brief, thread_id):
@@ -250,3 +254,50 @@ def test_thread_id_is_read_from_the_db_so_a_live_worker_can_be_reattached():
     assert w.thread_id == 777                                           # no restart needed
     w.thread_id = 500
     assert db.one("SELECT thread_id FROM workers WHERE id=?", w.id)["thread_id"] == 500
+
+
+def test_resume_uses_the_saved_thread_id_and_unarchives_it_never_a_name_lookup():
+    """Tonight: the paused thread was renamed and the project key changed; resume must still land in the saved
+    canonical thread (by id), unarchived, with the '(paused)' label stripped."""
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    assert db.kv_get("paused_projects")["proj-x"]["thread_id"] == 500
+    t.archived = True
+    db.kv_set("project_threads", {})                      # the name mapping is gone
+    fetched = []
+
+    async def fetch_thread(tid):
+        fetched.append(tid)
+        t.archived = False
+        return (t if tid == 500 else None), tid != 500
+    b.fetch_thread = fetch_thread
+    calls, fake_send = _resume_spy(b, m)
+    orig = Worker.send
+    Worker.send = fake_send
+    try:
+        run(Manager(), b.resume_project("proj-x", "go"))
+    finally:
+        Worker.send = orig
+    assert fetched == [500] and not t.archived and t.name == "proj-x"
+    assert calls[0][1] == 500 and db.kv_get("project_threads")["proj-x"] == 500
+
+
+def test_resume_adopts_an_open_worker_in_the_repo_instead_of_reopening_a_second():
+    """Tonight (a third project): a fresh worker had already been started in the repo; the resume then reopened the
+    saved one too, leaving two workers on one repo and thread."""
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    newer = "w" + uuid.uuid4().hex[:4]
+    db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
+          "VALUES(?,?,?,?,?,?,?,?,?,?)", newer, "proj-x", "/tmp/proj-x", "builder", str(uuid.uuid4()), 500,
+          "suspended", time.time(), "t", 0)
+    calls, fake_send = _resume_spy(b, m)
+    orig = Worker.send
+    Worker.send = fake_send
+    try:
+        run(Manager(), b.resume_project("proj-x", "go"))
+    finally:
+        Worker.send = orig
+    assert [c[0] for c in calls] == [newer]
+    assert db.one("SELECT status FROM workers WHERE id=?", w.id)["status"] == "stopped"   # not reopened
+    assert db.one("SELECT COUNT(*) c FROM workers WHERE status NOT IN ('stopped','gone')")["c"] == 1

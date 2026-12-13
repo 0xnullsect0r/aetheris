@@ -5,13 +5,17 @@ import shlex
 from . import config
 
 
-async def sh(cmd: str, timeout: int = 60) -> tuple[int, str]:
+def argv(cmd: str) -> list[str]:
+    """argv that runs cmd on the worker host (for long-running streams, e.g. tail -F)."""
     if config.WORKER_HOST:
-        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", config.WORKER_HOST,
-                "cd ~ && bash -lc " + shlex.quote(cmd)]
-    else:
-        argv = ["bash", "-lc", cmd]
-    proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
+                config.WORKER_HOST, "cd ~ && bash -lc " + shlex.quote(cmd)]
+    return ["bash", "-lc", cmd]
+
+
+async def sh(cmd: str, timeout: int = 60) -> tuple[int, str]:
+    argv_ = argv(cmd)
+    proc = await asyncio.create_subprocess_exec(*argv_, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL,
                                                 cwd=str(config.HOME))
     try:

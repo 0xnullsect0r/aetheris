@@ -567,6 +567,26 @@ class AetherisBot(discord.Client, Sink):
             for part in chunks(text):
                 await c.send(part, silent=True, **QUIET)
 
+    async def fetch_thread(self, tid: int):
+        """-> (thread or None, gone). gone=True only when Discord says it does not exist (404); a transient
+        failure returns (None, False) and must never lead to creating a replacement thread. Archived threads are
+        unarchived (the canonical thread is reused, never duplicated)."""
+        t = self.get_channel(tid)
+        if t is None:
+            try:
+                t = await self.fetch_channel(tid)
+            except discord.NotFound:
+                return None, True
+            except Exception as e:
+                log.warning("fetching thread %s failed (transient, not recreating): %s", tid, e)
+                return None, False
+        if isinstance(t, discord.Thread) and t.archived:
+            try:
+                await t.edit(archived=False)
+            except Exception:
+                pass
+        return t, False
+
     async def get_thread(self, tid: int):
         t = self.get_channel(tid)
         if t is None:
@@ -994,7 +1014,7 @@ class AetherisBot(discord.Client, Sink):
         t = await self.get_thread(w.thread_id) if thread_is_open(w.thread_id) else None
         if t:
             for part in chunks(text):
-                await t.send(part)
+                await t.send(part, silent=True, **QUIET)   # the owner is a member of every thread: never ping
         if w.kind == "planner" and "PLAN READY:" in text:
             path = text.split("PLAN READY:", 1)[1].strip().split()[0]
             if t:
@@ -1009,6 +1029,14 @@ class AetherisBot(discord.Client, Sink):
         if t:
             shown = lines[:10] + ([f"…and {len(lines) - 10} more"] if len(lines) > 10 else [])
             await t.send("\n".join(f"-# {ln}" for ln in shown), silent=True, **QUIET)
+
+    async def worker_note(self, w: Worker, text: str):
+        """A system line in the agent's thread (e.g. the catch-up after re-attaching an orphaned worker). Always
+        posted, silently: the thread must show that the agent is alive."""
+        t = await self.get_thread(w.thread_id) if w.thread_id else None
+        if t:
+            for part in chunks(text):
+                await t.send("-# " + part.replace("\n", "\n-# "), silent=True, **QUIET)
 
     async def worker_result(self, w: Worker, result: str, cost: float):
         t = await self.get_thread(w.thread_id) if thread_is_open(w.thread_id) else None
@@ -1071,9 +1099,10 @@ class AetherisBot(discord.Client, Sink):
     async def _project_thread(self, project: str, label: str):
         """The project's live thread, created silently (no mention) if it has none. -> (thread, created)."""
         tid = threads.thread_for(project)
-        t = await self.get_thread(tid) if tid else None
-        if t is not None:
-            return t, False
+        if tid:
+            t, gone = await self.fetch_thread(tid)
+            if t is not None or not gone:
+                return t, False     # reuse (unarchived) the recorded thread; never create on a transient error
         pc = self.chan("projects")
         if not pc:
             return None, False
@@ -1111,7 +1140,8 @@ class AetherisBot(discord.Client, Sink):
             return {}
         best = max([r for r in rows if r["turns"]] or rows, key=lambda r: r["created"] or 0)
         info = {"worker_id": best["id"], "cwd": best["cwd"], "kind": best["kind"], "session_id": best["session_id"],
-                "brief": best["task"] or "", "project": best["project"], "ts": time.time()}
+                "brief": best["task"] or "", "project": best["project"], "ts": time.time(),
+                "thread_id": threads.thread_for(key) or best["thread_id"]}
         allp = db.kv_get("paused_projects", {}) or {}
         allp[key] = info
         db.kv_set("paused_projects", allp)
@@ -1170,11 +1200,23 @@ class AetherisBot(discord.Client, Sink):
         key = threads.canonical(project)
         info = (db.kv_get("paused_projects", {}) or {}).get(key) or self.save_resume_info(key)
         proactive.mark_project(key, "active", "resumed")
-        t = thread or (await self._project_thread(key, "resumed project"))[0]
+        t = thread
+        if t is None:   # ALWAYS the saved canonical thread, by id (unarchived), never a lookup by name
+            tid = info.get("thread_id") or threads.thread_for(key)
+            if tid:
+                t, gone = await self.fetch_thread(int(tid))
+                if t is not None:
+                    threads.set_thread(key, t.id)
+            if t is None:
+                t = (await self._project_thread(key, "resumed project"))[0]
         await self._paused_marker(t, False)
         msg = text or "(the owner resumed this paused project) Continue where you left off."
         w = None
-        if info.get("worker_id") and db.one("SELECT 1 FROM workers WHERE id=?", info["worker_id"]):
+        if info.get("cwd"):   # a worker already open in this repo is adopted: never a second one
+            open_ = manager.in_repo(info["cwd"], info.get("kind") or "builder")
+            if open_:
+                w = manager.canonical(info["cwd"], info.get("kind") or "builder") or open_[-1]
+        if w is None and info.get("worker_id") and db.one("SELECT 1 FROM workers WHERE id=?", info["worker_id"]):
             # the pause stopped it on purpose: reopen the record so its session is resumed (get_or_load skips
             # stopped workers, which made a resume fall through to a fresh builder)
             db.ex("UPDATE workers SET status='suspended' WHERE id=? AND status IN ('stopped','gone')",
@@ -1183,9 +1225,13 @@ class AetherisBot(discord.Client, Sink):
         if w is not None:
             if t is not None and w.thread_id != t.id:
                 w.thread_id = t.id
-                db.ex("UPDATE workers SET thread_id=? WHERE id=?", t.id, w.id)
-            await w.send(msg)
-            out = f"resumed {threads.title(key)}: its worker picked up the message (session resumed)"
+            from . import proactive as _pa
+            if w.live_state(_pa.recent_sessions()) == "orphaned":
+                manager.queue_task(w.id, msg)   # its process still runs (cut off by a restart): never a 2nd one
+                out = f"resumed {threads.title(key)}: its running agent gets the message when its turn ends"
+            else:
+                await w.send(msg)
+                out = f"resumed {threads.title(key)}: its worker picked up the message (session resumed)"
         elif info.get("cwd"):
             if t is not None:
                 threads.set_thread(key, t.id)
@@ -1231,7 +1277,9 @@ class AetherisBot(discord.Client, Sink):
             w = manager.get_or_load(r["id"])
             if w is None:
                 continue
-            t = await self.get_thread(w.thread_id) if w.thread_id else None
+            t, gone = (await self.fetch_thread(w.thread_id)) if w.thread_id else (None, True)
+            if t is None and not gone:
+                continue          # Discord unreachable right now: never create a duplicate because of it
             if t is None:     # missing: join the project's thread, else (re)create it
                 try:
                     t, made = await self._project_thread(w.project, f"worker {w.id}")
@@ -1924,7 +1972,10 @@ class AetherisBot(discord.Client, Sink):
             if any((ps.get(p) or {}).get("state") in ("waiting", "active", "paused") for p in projects):
                 continue   # paused, waiting or explicitly active: keep it exactly as it is
             open_ = [r for r in rows if r["status"] not in ("stopped", "gone")]
-            if any((ps.get(threads.canonical(r["project"])) or {}).get("state") != "done" for r in open_):
+            if open_:
+                # an agent still exists behind it (even if its project is marked done): the thread stays. Root
+                # cause of threads re-appearing every 30 min: this closed a done project's thread while its worker
+                # was open, and the agent-thread check reopened it on the next tick, forever.
                 continue
             states, live, pend = self._thread_live(t.id)
             last = discord.utils.snowflake_time(t.last_message_id).timestamp() if t.last_message_id \

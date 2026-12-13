@@ -55,6 +55,11 @@ def setup_bot(existing):
         return next((t for t in g.ts if t.id == tid), None)
     b.get_thread = get_thread
 
+    async def fetch_thread(tid):
+        t = next((t for t in g.ts if t.id == tid), None)
+        return t, t is None
+    b.fetch_thread = fetch_thread
+
     async def owner_in(t):
         return False
     b.ensure_owner_in_thread = owner_in
@@ -162,3 +167,64 @@ def test_audit_reports_by_thread_name_once():
 def test_rule_is_in_the_built_in_prompt():
     p = prompts.system_prompt()
     assert "every agent" in p.lower() and "THREAD NAME" in p and "never deleted automatically" in p.replace("\n  ", " ")
+
+
+def test_thread_with_an_open_worker_is_never_auto_archived_even_if_project_done():
+    """Live loop: 'aetheris' and 'loose-ends-audit' were marked done but had open workers; auto_archive closed
+    their threads every 30 min and the agent-thread check reopened them each tick (threads kept re-appearing)."""
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_state", {"done-proj": {"state": "done"}, "gone-proj": {"state": "done"}})
+    live_t, gone_t = T(41, "done-proj"), T(42, "gone-proj")
+    worker("done-proj", 41, status="idle")
+    worker("gone-proj", 42, status="stopped")
+    b, _, g = setup_bot([live_t, gone_t])
+    archived = []
+
+    async def arch(t, note="", delete=True):
+        archived.append(t.id)
+    b.archive_project_thread = arch
+
+    async def pts():
+        return [live_t, gone_t]
+    b.project_threads = pts
+    b._thread_live = lambda tid: (["idle"] if tid == 41 else ["stopped"], False, False)
+    orig = threads.due
+    threads.due = lambda *a: True
+    try:
+        asyncio.run(b.auto_archive())
+    finally:
+        threads.due = orig
+    assert archived == [42]          # only the thread with no agent left is closed
+
+
+def test_transient_discord_failure_never_creates_a_duplicate_thread():
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_threads", {"proj-q": 61})
+    db.kv_set("project_state", {})
+    worker("proj-q", 61)
+    b, created, g = setup_bot([])
+
+    async def flaky(tid):
+        return None, False          # Discord timed out: not a 404
+    b.fetch_thread = flaky
+    out = run(b, Manager())
+    assert created == [] and out["created"] == []
+
+
+def test_archived_canonical_thread_is_unarchived_not_replaced():
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_threads", {"proj-r": 71})
+    db.kv_set("project_state", {})
+    t = T(71, "proj-r")
+    t.archived = True
+    worker("proj-r", 71)
+    b, created, g = setup_bot([t])
+
+    async def fetch(tid):
+        if tid == 71:
+            t.archived = False
+            return t, False
+        return None, True
+    b.fetch_thread = fetch
+    run(b, Manager())
+    assert created == [] and t.archived is False
