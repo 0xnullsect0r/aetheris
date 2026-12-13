@@ -216,6 +216,64 @@ def settle_linked_promises() -> tuple[list[str], list[int]]:
     return lines, expired
 
 
+DONE_NOTICE_S = 15 * 60
+
+
+def done_notices_seen(dm_text: str) -> list[str]:
+    """A DM to the owner mentioned these completed projects: they were told."""
+    dn = db.kv_get("done_notices", {}) or {}
+    low = (dm_text or "").lower()
+    seen = [k for k in list(dn) if k.lower() in low or threads.title(k).lower() in low]
+    for k in seen:
+        dn.pop(k, None)
+    if seen:
+        db.kv_set("done_notices", dn)
+    return seen
+
+
+def done_notices_due(now: float | None = None) -> list[str]:
+    """Projects marked done more than DONE_NOTICE_S ago that no DM to the owner has mentioned (alert once)."""
+    now = now or time.time()
+    dn = db.kv_get("done_notices", {}) or {}
+    due = [k for k, ts in dn.items() if now - ts >= DONE_NOTICE_S]
+    for k in due:
+        dn.pop(k, None)
+    if due:
+        db.kv_set("done_notices", dn)
+    return due
+
+
+def pauses_ended(now: float | None = None) -> list[str]:
+    """Paused projects whose pause had an end time that has passed."""
+    now = now or time.time()
+    return [k for k, v in (db.kv_get("project_state", {}) or {}).items()
+            if (v or {}).get("state") == "paused" and (v or {}).get("until") and v["until"] <= now]
+
+
+TIME_RX = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\b\d{1,2}:\d{2}\b|\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|"
+                     r"sat(?:ur)?|sun)(?:day)?\b|\bdec(?:ember)?\s+\d{1,2}\b", re.I)
+
+
+def related_memories(text: str, limit: int = 6) -> list:
+    """Active memories that carry the same commitment as a promise (shared distinctive words, or the same
+    time phrase plus some overlap). When the promise is dropped or done they may still state it as pending: the
+    root cause of a cancelled '7 AM dispatch' surviving in memories after the owner cancelled it."""
+    pw = _pwords(text)
+    times = {t.lower().replace(" ", "") for t in TIME_RX.findall(text or "")}
+    out = []
+    for m in av.active_memories():
+        if m["kind"] == "directive":
+            continue
+        mw = _pwords(m["text"])
+        if not pw or not mw:
+            continue
+        overlap = len(pw & mw) / max(1, min(len(pw), len(mw)))
+        mt = {t.lower().replace(" ", "") for t in TIME_RX.findall(m["text"] or "")}
+        if overlap >= 0.5 or (times & mt and overlap >= 0.2):
+            out.append(m)
+    return out[:limit]
+
+
 def promise_resolve(pid: int, note: str = "", status: str = "done") -> bool:
     r = db.one("SELECT status FROM promises WHERE id=?", pid)
     if not r or r["status"] != "open":
@@ -252,12 +310,18 @@ def capture_promises(reply: str, source: str, worker_id: str | None = None) -> l
 
 
 # ---------------------------------------------------------------- project state (done / waiting / active)
-def mark_project(project: str, state: str, note: str = "") -> str:
+def mark_project(project: str, state: str, note: str = "", until: float | None = None) -> str:
     if state not in ("done", "waiting", "active", "paused"):
         raise ValueError("state must be done|waiting|active|paused")
     key = threads.canonical(project)
     ps = db.kv_get("project_state", {}) or {}
     ps[key] = {"state": state, "ts": time.time(), "note": note[:300], "sig": _sig(key)}
+    if until and state == "paused":
+        ps[key]["until"] = until      # a timed pause: the loop resumes it then (pauses used to never end)
+    if state == "done":               # the owner must hear about it (done_notices: alert if nobody told them)
+        dn = db.kv_get("done_notices", {}) or {}
+        dn[key] = time.time()
+        db.kv_set("done_notices", dn)
     db.kv_set("project_state", ps)
     db.audit("aetheris", "project_mark", f"{key}: {state} {note[:200]}")
     return key
@@ -855,6 +919,16 @@ async def tick(bot, use_llm: bool = True) -> Audit:
             thread_report(a, await bot.ensure_agent_threads(recent_sessions()))
         except Exception:
             log.exception("agent thread check failed")
+    if hasattr(bot, "resume_project"):  # timed pauses end by themselves (a paused project used to stay paused for good)
+        for key in pauses_ended():
+            try:
+                out = await bot.resume_project(key, None)
+                a.actions.append(f"the pause of '{threads.title(key)}' ended: {out}")
+            except Exception:
+                log.exception("resuming %s after its pause failed", key)
+    for key in done_notices_due():
+        a.alerts.append(f"'{threads.title(key)}' was marked done, but no message to the owner mentioned it; "
+                        "tell them (within their DM rules)")
     if hasattr(bot, "post_progress"):   # thread activity visible: a periodic one-line note per working agent
         for w in [x for x in manager.workers.values() if x.busy]:
             try:

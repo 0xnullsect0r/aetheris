@@ -65,6 +65,10 @@ def _systemd_restart(reason: str) -> None:
 
 
 RESTART_CMD = _systemd_restart
+
+# a worker note that reports a milestone or a finished piece of work (always reaches the main conversation)
+MILESTONE_RX = re.compile(r"\b(?:milestone|released?|shipped|published|live (?:on|at)|deployed|launched|"
+                          r"done|DONE|finished|completed?|ready (?:for|on|to)|v\d+\.\d+(?:\.\d+)?)\b", re.I)
 WORKER_TYPING_CAP = 120  # typing in a worker thread until it answers (tool lines show progress after)
 TYPING_CAP = 45         # the typing indicator never stays on longer than this per stretch
 TYPING_EVERY = float(config.get("discord.typing_every") or 8)  # DM: re-trigger typing this often (Discord
@@ -529,6 +533,11 @@ class AetherisBot(discord.Client, Sink):
                         sent.append(await owner.send(parts[i], **kw))
                 if getattr(owner, "dm_channel", None):
                     self.typing_poke(owner.dm_channel)  # a turn may be working in the DM right now
+                try:
+                    from . import proactive
+                    proactive.done_notices_seen(" ".join(parts))   # the owner was told about these completions
+                except Exception:
+                    log.debug("done-notice bookkeeping failed", exc_info=True)
                 return sent
             except SendBlocked as e:
                 err = e
@@ -1064,10 +1073,14 @@ class AetherisBot(discord.Client, Sink):
         if t:
             for part in chunks(f"📣 {text}"):
                 await t.send(part)
-        if urgency in ("normal", "urgent", "critical"):
-            # never the worker's raw text: the main conversation reads it and reports in its own words
-            who = f"the {w.project} worker ({w.id})" if w else f"worker {wid}"
-            await self.report_to_main(f"{who} sent a status note: {relay.sanitize(text)}", urgency)
+        # EVERY note reaches the main conversation (it applies the owner's DM rules, e.g. milestone-only while
+        # away). Root cause of milestones the owner never heard of: tell_owner defaults to 'low', and low notes
+        # were only posted in the thread. Milestone/done wording is at least 'normal'.
+        if urgency not in ("normal", "urgent", "critical") and MILESTONE_RX.search(text or ""):
+            urgency = "normal"
+        who = f"the {threads.title(w.project)} thread's agent" if w else f"worker {wid}"
+        kind = "a MILESTONE/completion note" if MILESTONE_RX.search(text or "") else "a status note"
+        await self.report_to_main(f"{who} sent {kind}: {relay.sanitize(text)}", urgency)
 
     async def worker_thread(self, w: Worker | None, recreate: bool = True):
         """The worker's project thread, or None. A thread that was deleted (or can't be fetched) is recreated
@@ -1177,7 +1190,7 @@ class AetherisBot(discord.Client, Sink):
                 return k
         return None
 
-    async def pause_project(self, project: str, note: str = "") -> str:
+    async def pause_project(self, project: str, note: str = "", until: float | None = None) -> str:
         """Paused, first class: the project's workers stop, its thread stays (marked, never archived or deleted),
         resume info is persisted, and the loop leaves it alone until the owner writes in the thread."""
         from . import proactive
@@ -1188,7 +1201,7 @@ class AetherisBot(discord.Client, Sink):
                 w = manager.get_or_load(r["id"])
                 if w:
                     await w.stop()
-        proactive.mark_project(key, "paused", note)
+        proactive.mark_project(key, "paused", note, until=until)
         t, _ = await self._project_thread(key, "paused project")
         await self._paused_marker(t, True)
         db.audit("aetheris", "project_paused", f"{key}: resume info {info.get('worker_id')} {info.get('cwd')}")

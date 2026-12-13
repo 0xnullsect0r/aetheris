@@ -142,7 +142,8 @@ TOOLS = [
         "task incl. plan path; thread_id null = the project's own thread) | send (worker_id, text) | list | stop "
         "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
-        "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|paused: done "
+        "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|paused|"
+        "'paused until <ISO time>' (resumes by itself then): done "
         "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it; paused = the "
         "owner paused it: workers stop, the thread stays (marked paused) and the owner writing there resumes it; "
         "active on a paused project resumes it) | answer (worker_id = "
@@ -355,7 +356,10 @@ def _g_workers(i):
     if a == "rename":
         return "rename_project", {"project": i.get("project") or "", "title": i.get("text") or ""}
     if a == "mark":
-        return "mark_project", {"project": i.get("project") or "", "state": (i.get("text") or "").strip().lower()}
+        st = (i.get("text") or "").strip()
+        m = re.match(r"(?i)paused\s+until\s+(.+)$", st)
+        return "mark_project", {"project": i.get("project") or "", "state": "paused" if m else st.lower(),
+                                "until": m.group(1).strip() if m else None}
     return ("list_projects" if a == "projects" else "list_workers"), {}
 
 
@@ -963,15 +967,28 @@ class Brain:
             if inp["status"] == "done" and len((inp.get("note") or "").strip()) < 12:
                 return ("ERROR: resolving as done needs evidence in text: what you checked and saw (worker result, "
                         "commit, Discord message id...). If you have not verified it, do not resolve it")
-            return "resolved" if proactive.promise_resolve(int(inp["id"]), inp.get("note") or "", inp["status"]) \
-                else "ERROR: no such open promise"
+            ptext = (db.one("SELECT text FROM promises WHERE id=?", int(inp["id"])) or {"text": ""})["text"]
+            if not proactive.promise_resolve(int(inp["id"]), inp.get("note") or "", inp["status"]):
+                return "ERROR: no such open promise"
+            rel = proactive.related_memories(ptext)
+            if not rel:
+                return "resolved"
+            db.audit("aetheris", "promise_related_memories", f"P{inp['id']} {inp['status']}: "
+                     + ", ".join(f"#{m['id']}" for m in rel))
+            return ("resolved. These active memories carry the same commitment and may now be stale (e.g. a "
+                    "time that no longer applies): update them now (memory action=remember a corrected one, then "
+                    "forget the old id) or forget them, so they don't keep resurfacing:\n"
+                    + "\n".join(f"#{m['id']} [{m['kind']}] {m['text'][:200]}" for m in rel))
         if name == "proactive_audit":
             a = await proactive.audit(manager, bookkeeping=False)  # restarts yes; the loop's review state untouched
             return a.report()
         if name == "mark_project":
             from . import threads as _th
             if inp["state"] == "paused":
-                return await self.bot.pause_project(inp["project"])
+                until = av.parse_time(inp["until"]) if inp.get("until") else None
+                if inp.get("until") and not until:
+                    return f"ERROR: can't read the end time {inp['until']!r}; use an ISO date/time"
+                return await self.bot.pause_project(inp["project"], until=until)
             was = ((db.kv_get("project_state", {}) or {}).get(_th.canonical(inp["project"])) or {}).get("state")
             if inp["state"] == "active" and was == "paused":
                 return await self.bot.resume_project(inp["project"])
