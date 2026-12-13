@@ -253,6 +253,7 @@ brain:                             # long conversations: compaction (the full hi
                                    # `claude setup-token`) or a `claude` login for the brain's user
   fallback_to_api: true            # when the subscription can't serve a turn (usage limit, auth): use the API
   subscription_model: ""           # "" = models.brain
+  claude_cli: ""                   # Claude Code CLI to use if the SDK's bundled one is missing ("" = claude on PATH)
 
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
