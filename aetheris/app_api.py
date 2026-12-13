@@ -92,9 +92,14 @@ def _paused() -> dict:
     return db.kv_get("paused_projects", {}) or {}
 
 
-def is_paused(project: str) -> bool:
+def project_state(project: str) -> str:
+    """The brain's project state (proactive.mark_project): active · waiting · paused · done; active when unset."""
     key = threads.canonical(project)
-    return ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state") == "paused"
+    return ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state") or "active"
+
+
+def is_paused(project: str) -> bool:
+    return project_state(project) == "paused"
 
 
 def _pending_by_project() -> dict[str, int]:
@@ -123,6 +128,8 @@ def known_projects() -> list[str]:
     for r in db.q("SELECT project FROM workers WHERE status NOT IN ('stopped','gone')"):
         add(r["project"])
     for k in _paused():
+        add(k)
+    for k in db.kv_get("project_state", {}) or {}:   # done (archived) projects too
         add(k)
     for t in hub.threads_with_events():
         if t.startswith("project:"):
@@ -153,9 +160,11 @@ def thread_obj(thread: str, pending: dict | None = None) -> dict:
         wo, cwd = _row_worker_obj(rows[-1]), rows[-1]["cwd"]
     else:
         wo, cwd = None, (_paused().get(p) or {}).get("cwd")
+    st = project_state(p)
     return {"id": "project:" + p, "kind": "project", "title": title(p), "project": p,
-            "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": is_paused(p),
-            "pending_questions": pending.get(p, 0), "last": _last("project:" + p)}
+            "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": st == "paused",
+            "state": st, "archived": st == "done", "pending_questions": pending.get(p, 0),
+            "last": _last("project:" + p)}
 
 
 def thread_list() -> list[dict]:
@@ -166,6 +175,7 @@ def thread_list() -> list[dict]:
         w = project_worker(t["project"])
         return max(hub.last_ts(t["id"]), (getattr(w, "last_activity", 0) or 0) if w else 0)
     projects.sort(key=activity, reverse=True)
+    projects.sort(key=lambda t: t["archived"])   # stable: archived ones after the rest, each by activity
     return [thread_obj("main", pending)] + projects
 
 
@@ -231,6 +241,32 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
         else:
             await w.send(text)
         return "sent"
+
+
+async def archive(bot, p: str) -> tuple[int, str]:
+    """The app's archive: Aetheris's mark done (proactive state done; its Discord thread archived, not deleted,
+    while Discord is on) and the idle worker suspended. A running turn is never cut off. -> (status, text)."""
+    from . import proactive
+    w = project_worker(p)
+    if w is not None and w.busy:
+        return 409, "worker is running; interrupt or wait"
+    pkey = proactive.mark_project(p, "done", "archived from the app")
+    dn = db.kv_get("done_notices", {}) or {}
+    if dn.pop(pkey, None) is not None:   # the owner did it: nobody needs to tell them it is done
+        db.kv_set("done_notices", dn)
+    out = f"{title(pkey)} archived"
+    tid = threads.thread_for(pkey)
+    if tid and config.DISCORD_ENABLED and hasattr(bot, "archive_project_thread"):
+        try:
+            t = await bot.get_thread(tid)
+            if t:
+                out += "; thread archived to " + await bot.archive_project_thread(t, "project done", delete=False)
+        except Exception as e:
+            log.warning("archiving the Discord thread of %s failed: %r", pkey, e)
+    if w is not None and w.proc_alive():
+        await w.suspend()
+        out += f"; {w.id} suspended"
+    return 200, out
 
 
 # ---------------------------------------------------------------- routes
@@ -327,10 +363,24 @@ def add_routes(app: web.Application, bot) -> None:
             return err(409, "no controls for main")
         d = await body(req)
         action = (d or {}).get("action")
-        if action not in ("interrupt", "stop", "pause", "resume"):
-            return err(422, "action must be interrupt, stop, pause or resume")
+        if action not in ("interrupt", "stop", "pause", "resume", "archive", "unarchive"):
+            return err(422, "action must be interrupt, stop, pause, resume, archive or unarchive")
         p = t[8:]
-        if action == "pause":
+        if action == "archive":
+            if project_state(p) == "done":
+                return err(409, "already archived")
+            code, out = await archive(bot, p)
+            if code != 200:
+                return err(code, out)
+            hub.emit(t, "notice", {"text": "Archived.", "level": "info"})
+        elif action == "unarchive":
+            from . import proactive
+            if project_state(p) != "done":
+                return err(409, "not archived")
+            proactive.mark_project(p, "active", "unarchived from the app")
+            out = f"{title(p)} restored"
+            hub.emit(t, "notice", {"text": "Restored from the archive.", "level": "info"})
+        elif action == "pause":
             if is_paused(p):
                 return err(409, "already paused")
             out = await bot.pause_project(p)
