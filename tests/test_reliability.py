@@ -400,3 +400,25 @@ def test_restart_waits_for_worker_turns_up_to_the_cap():
         bot_mod.manager.workers.clear()
         bot_mod.manager.workers.update(orig_workers)
         bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS, bot_mod.config.get = orig_cmd, orig_idle, orig_get
+
+
+def test_worker_wait_never_uses_the_whole_restart_window():
+    """Live 00:33: a restart requested with max_wait 1800 s gave up ('never idle for 3s in 1800s') because the
+    worker cap was also 1800 s and workers were busy the whole time."""
+    calls = []
+    orig_cmd, orig_idle, orig_get = bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS, bot_mod.config.get
+    bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS = (lambda reason: calls.append(1)), 0.1
+    bot_mod.config.get = lambda k, d=None: 60 if k == "deploy.wait_for_workers_minutes" else orig_get(k, d)
+    b, _ = make_bot(HistChan(1, []))
+    orig_workers = dict(bot_mod.manager.workers)
+    bot_mod.manager.workers["wbusy"] = types.SimpleNamespace(id="wbusy", busy=True)   # busy forever
+    try:
+        async def go():
+            b.request_restart("test", max_wait=1.0)          # cap would be 60 min; window is 1 s
+            await asyncio.wait_for(b._restart_task, 5)
+        asyncio.run(go())
+        assert calls == [1]
+    finally:
+        bot_mod.manager.workers.clear()
+        bot_mod.manager.workers.update(orig_workers)
+        bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS, bot_mod.config.get = orig_cmd, orig_idle, orig_get

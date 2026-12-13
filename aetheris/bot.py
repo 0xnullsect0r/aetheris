@@ -735,7 +735,9 @@ class AetherisBot(discord.Client, Sink):
 
     async def _restart_when_idle(self, reason: str, max_wait: float):
         start, idle_since = time.time(), None
-        worker_cap = float(config.get("deploy.wait_for_workers_minutes") or 0) * 60
+        # worker turns may hold the restart for at most HALF of this request's window: a request whose max_wait
+        # was <= the worker cap never got a chance to restart at all (live: 'never idle for 3s in 1800s')
+        worker_cap = min(float(config.get("deploy.wait_for_workers_minutes") or 0) * 60, max_wait / 2)
         db.audit("aetheris", "restart_requested", reason[:300])
         while True:
             # worker turns are waited for up to deploy.wait_for_workers_minutes; after that only the brain's own
