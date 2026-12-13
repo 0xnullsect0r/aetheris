@@ -765,8 +765,7 @@ class Brain:
             self.__dict__.setdefault("app_turns", {})[key] = em
             try:
                 try:
-                    reply = await (self._turn(key, text, where, on_progress, auto_ack, images) if images
-                                   else self._turn(key, text, where, on_progress, auto_ack))
+                    reply = await self._dispatch_turn(key, text, where, on_progress, auto_ack, images)
                 except BaseException:
                     if em:
                         em.end("interrupted")
@@ -783,6 +782,25 @@ class Brain:
                 self.__dict__.get("app_turns", {}).pop(key, None)
                 if self.needs_compact(self._load(key)):
                     self.schedule_compact(key)  # background; never delays this or the next reply
+
+    async def _dispatch_turn(self, key, text, where, on_progress, auto_ack, images):
+        """brain.backend: subscription runs the turn on the owner's Claude subscription (sub_brain); if it can't
+        (usage limit, auth, CLI) the API path takes over (brain.fallback_to_api), within the API spend cap."""
+        from . import sub_brain
+        if sub_brain.enabled() and not images:
+            self.failed[key] = False
+            try:
+                return await sub_brain.turn(self, key, text, where, on_progress, auto_ack)
+            except sub_brain.Unavailable as e:
+                db.audit("aetheris", "sub_fallback", f"{key}: {e}"[:400])
+                log.warning("subscription turn unavailable for %s (%s); %s", key, e,
+                            "using the API" if config.get("brain.fallback_to_api", True) else "no fallback")
+                if not config.get("brain.fallback_to_api", True):
+                    self.failed[key] = True
+                    return f"I can't think right now: my Claude subscription is unavailable ({str(e)[:160]})."
+        if images:
+            return await self._turn(key, text, where, on_progress, auto_ack, images)
+        return await self._turn(key, text, where, on_progress, auto_ack)
 
     async def _checked_tool(self, u, key: str, evidence: list[str], checked: set[str]) -> str:
         """Run a tool, except that a message to a worker or the owner asserting state nothing checked this turn

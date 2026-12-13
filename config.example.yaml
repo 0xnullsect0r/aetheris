@@ -248,6 +248,11 @@ brain:                             # long conversations: compaction (the full hi
   compact_chars: 250000
   compact_keep: 16                 # newest messages kept verbatim (cut at a clean user turn)
   compact_model: ""                # summarizer model ("" = models.brain)
+  backend: api                     # subscription: run the brain on your Claude subscription (Claude Agent SDK /
+                                   # Claude Code) instead of the API. Auth: CLAUDE_CODE_OAUTH_TOKEN in .env (from
+                                   # `claude setup-token`) or a `claude` login for the brain's user
+  fallback_to_api: true            # when the subscription can't serve a turn (usage limit, auth): use the API
+  subscription_model: ""           # "" = models.brain
 
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
