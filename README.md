@@ -53,7 +53,7 @@ Creating the Discord bot: in the Developer Portal, create an application and add
 | File | Holds | Default location |
 |---|---|---|
 | `config.yaml` | persona, owner name and timezone, a free-text description of your environment, standing rules, machines, feature switches, loop tuning | `$AETHERIS_CONFIG`, else `~/.config/aetheris/config.yaml`, else `./config.yaml` |
-| `.env` | `ANTHROPIC_API_KEY`, `DISCORD_*`, `AETHERIS_API_TOKEN`, optional `PROXMOX_*` | `$AETHERIS_ENV`, else `~/.config/aetheris/aetheris.env`, else `./.env` |
+| `.env` | `ANTHROPIC_API_KEY`, `DISCORD_*`, `AETHERIS_API_TOKEN`, `AETHERIS_APP_TOKEN` (the app), optional `PROXMOX_*` | `$AETHERIS_ENV`, else `~/.config/aetheris/aetheris.env`, else `./.env` |
 
 [`config.example.yaml`](config.example.yaml) documents every key, and [docs/configuration.md](docs/configuration.md) explains the important ones. Precedence is built-in defaults, then `config.yaml`, then environment variables. `python -m aetheris.config show` prints the merged result.
 
@@ -77,6 +77,22 @@ Discord ⇄ bot.py ─┬─ brain.py      Claude API tool loop (capped), prompt
 ```
 
 More in [docs/architecture.md](docs/architecture.md). The built-in behaviour rules, and which of them are enforced in code, are listed in [docs/behaviour.md](docs/behaviour.md).
+
+## The app
+
+[Aetheris app](https://github.com/0xnullsect0r/aetheris-app) (Android + web) is a second surface next to Discord, or the only
+one. It shows the main conversation and every project thread with the work behind each turn: streamed thinking,
+every tool call and bash command with its input and output, worker questions with their options, and controls
+(interrupt, stop, pause, resume). Its web server talks to `/app/v1/*` on the API with `AETHERIS_APP_TOKEN`; the
+contract is the app repo's `docs/protocol.md`.
+
+- **With Discord:** set `AETHERIS_APP_TOKEN` in `.env` and point the app's web server at the API (bind `api.host` to an
+  address it can reach; that needs `AETHERIS_API_TOKEN` too). Both surfaces see the same conversation.
+- **Without Discord (headless):** `discord.enabled: false` (or `AETHERIS_DISCORD=0`). No `DISCORD_*` settings are
+  needed; replies, worker questions and deliveries reach you through the app. The [Dockerfile](Dockerfile) runs
+  this way; see [docs/deployment.md](docs/deployment.md#container).
+
+Without `AETHERIS_APP_TOKEN` the app routes do not exist and nothing is recorded for it.
 
 ## Slash commands
 
