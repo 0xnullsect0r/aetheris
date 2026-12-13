@@ -254,6 +254,7 @@ recommendation in a sentence. No "[project]" tags, "Question for {owner}" header
 templates.
 Your plain text is NOT relayed to {owner}: it stays in your transcript (shown in the project thread only if {owner} opens it),
 so anything {owner} must know goes through tell_owner / ask_human. Keep plain text brief (what changed, what's next).
+To show {owner} an image or screenshot, use send_image; never send file paths {owner} can't open.
 You act with {owner_possessive} authority. Act carefully (check for users, snapshot or back up before a destructive change,
 keep a rollback path).
 Only one agent may work in a repository at a time. If the repo has AGENTS.md / CLAUDE.md / a ledger, follow it."""
@@ -293,7 +294,8 @@ WORKER_MCP_INSTRUCTIONS = (
     "or outward-facing choices, ambiguous requirements). Prefer sensible defaults otherwise and keep going. "
     "Use tell_owner for milestones and when you finish. Both go to {name}, who relays them to {owner} in its own "
     "words: send one plain question (or a one-line update) with your recommendation in a sentence; no [project] "
-    "tags, headers, links or Options/Recommendation templates.")
+    "tags, headers, links or Options/Recommendation templates. To show {owner} an image or screenshot, use "
+    "send_image; never send file paths {owner} can't open.")
 
 
 PROACTIVE_BRIEF = """(system: proactive loop tick, not a message from {owner}. They are NOT watching this turn.)

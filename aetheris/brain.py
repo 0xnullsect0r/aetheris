@@ -231,13 +231,16 @@ TOOLS = [
         "required": ["action"]}},
     {'name': 'notify',
      'description': (f'Proactively message {OWNER}, routed by availability. urgency: low|normal|urgent|critical. '
-                     f'Only for things {OWNER} should hear outside the current conversation.'),
+                     f'Only for things {OWNER} should hear outside the current conversation. image_path: a PNG/'
+                     f'JPEG/WebP/GIF file on {WS} (e.g. a screenshot) to show with the message in the app, else '
+                     f'null; never tell {OWNER} a file path instead.'),
      'strict': True,
      'input_schema': {'type': 'object',
                       'additionalProperties': False,
                       'properties': {'text': {'type': 'string'},
-                                     'urgency': {'type': 'string', 'enum': ['low', 'normal', 'urgent', 'critical']}},
-                      'required': ['text', 'urgency']}},
+                                     'urgency': {'type': 'string', 'enum': ['low', 'normal', 'urgent', 'critical']},
+                                     'image_path': {'type': ['string', 'null']}},
+                      'required': ['text', 'urgency', 'image_path']}},
     {'name': 'proxmox',
      'description': ("Call the Proxmox VE API (/api2/json) with a scoped token. " + (config.get("proxmox.description") or "")
                      + " path like /cluster/resources or /nodes/<node>/lxc/<vmid>/status/current. params_json is a "
@@ -639,6 +642,7 @@ class Brain:
         return json.loads(r["messages"]) if r else []
 
     def _save(self, key: str, msgs: list):
+        msgs = [strip_images(m) for m in msgs]   # base64 images live for their turn only (cost, history size)
         db.ex("INSERT INTO history(key,messages,updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
               "messages=excluded.messages, updated=excluded.updated", key, json.dumps(msgs), time.time())
 
@@ -740,10 +744,11 @@ class Brain:
         return bool(t and not t.done())
 
     async def handle(self, key: str, text: str, where: str, on_progress=None, on_notice=None,
-                     auto_ack: bool = False) -> str:
+                     auto_ack: bool = False, images: list[str] | None = None) -> str:
         """on_progress(text): awaited with the acknowledgement/what-I'm-doing text the model writes alongside
         tool calls, so the owner sees it before the tools run. If the final text was already sent that way, the
-        return value is "" (nothing more to send)."""
+        return value is "" (nothing more to send). images: attachment ids the owner sent with text (image blocks
+        of this turn's user message; history keeps a text stand-in)."""
         app_thread = app_stream.brain_input(key, text, where)   # the app's view of this turn (None: app off)
         lock = self.locks.setdefault(key, asyncio.Lock())
         self.activity[key] = "waiting for the previous message to finish" if lock.locked() else "thinking"
@@ -760,7 +765,8 @@ class Brain:
             self.__dict__.setdefault("app_turns", {})[key] = em
             try:
                 try:
-                    reply = await self._turn(key, text, where, on_progress, auto_ack)
+                    reply = await (self._turn(key, text, where, on_progress, auto_ack, images) if images
+                                   else self._turn(key, text, where, on_progress, auto_ack))
                 except BaseException:
                     if em:
                         em.end("interrupted")
@@ -807,12 +813,23 @@ class Brain:
                 self.__dict__.setdefault("_turn_worker", {})[key] = wid
         return out
 
-    async def _turn(self, key: str, text: str, where: str, on_progress, auto_ack: bool = False) -> str:
+    async def _turn(self, key: str, text: str, where: str, on_progress, auto_ack: bool = False,
+                    images: list[str] | None = None) -> str:
         em = self.__dict__.get("app_turns", {}).get(key)   # the app's view of this turn (app_stream.BrainTurn) or None; it only observes
         msgs = self._load(key)
-        msgs.append({"role": "user", "content": [
-            {"type": "text", "text": self.context_block(where)},
-            {"type": "text", "text": text}]})
+        content = [{"type": "text", "text": self.context_block(where)}]
+        if (text or "").strip():
+            content.append({"type": "text", "text": text})
+        if images:
+            from . import attachments
+            metas = [m for m in (attachments.get(a) for a in images) if m]
+            blocks = await asyncio.to_thread(attachments.model_blocks, [m["id"] for m in metas])
+            if blocks:
+                content.append({"type": "text", "text": attachments.note(metas, "; shown below")})
+                content += blocks
+        if len(content) == 1:
+            content.append({"type": "text", "text": text or "(empty message)"})
+        msgs.append({"role": "user", "content": content})
         final = ""
         sent: set[str] = set()
         acked = False
@@ -1179,11 +1196,22 @@ class Brain:
             res = await asyncio.to_thread(selfcheck.run, since, True)
             return selfcheck.report(res)
         if name == "notify":
+            img = (inp.get("image_path") or "").strip()
             if key != "main":  # only the main conversation writes to the owner: hand it over as input
-                await self.bot.report_to_main(f"the {key} conversation wants {OWNER} told: {inp['text']}",
+                await self.bot.report_to_main(f"the {key} conversation wants {OWNER} told: {inp['text']}"
+                                              + (f" (with the image {img}: notify image_path)" if img else ""),
                                               inp["urgency"])
                 return "handed to the main conversation (it tells the owner in its own words)"
-            sent = await self.bot.deliver(inp["text"], inp["urgency"])
+            atts = None
+            if img:
+                try:
+                    atts = [await fetch_image(img)]
+                except Exception as e:
+                    return f"ERROR: not sent: image {img!r}: {e}"
+            if atts:
+                sent = await self.bot.deliver(inp["text"], inp["urgency"], attachments=atts)
+            else:
+                sent = await self.bot.deliver(inp["text"], inp["urgency"])
             if sent and all(getattr(m, "app_event", None) is not None or type(m).__name__ == "AppSent" for m in sent):
                 return "delivered to the Aetheris app (Discord is reply-only)"
             ids = [str(m.id) for m in sent or [] if getattr(m, "id", None)]
@@ -1291,6 +1319,51 @@ async def proxmox_call(method: str, path: str, params_json: str) -> str:
     if len(text) > 8000:
         text = text[:8000] + "…[truncated]"
     return f"HTTP {status}\n{text}"
+
+
+IMAGE_STANDIN = {"type": "text", "text": "(an image was shown here; it is not kept in history)"}
+
+
+def strip_images(m: dict) -> dict:
+    """A history message without its top-level image blocks (an owner's attached images), each a text stand-in."""
+    c = m.get("content")
+    if m.get("role") != "user" or not isinstance(c, list) or not any(
+            isinstance(b, dict) and b.get("type") == "image" for b in c):
+        return m
+    return {**m, "content": [IMAGE_STANDIN if isinstance(b, dict) and b.get("type") == "image" else b for b in c]}
+
+
+async def fetch_image(path: str) -> dict:
+    """An image file on the worker host (local when there is none), stored as an attachment. -> Attachment.
+    Raises ValueError with a model-readable reason."""
+    import shlex
+    from . import attachments
+    p = path.strip()
+    arg = '"$HOME"/' + shlex.quote(p[2:]) if p.startswith("~/") else shlex.quote(p)
+    cap = attachments.MAX_BYTES
+    # the size first, so a huge file is refused without copying it; then the bytes as base64 (ssh-safe)
+    cmd = (f"f={arg}; [ -f \"$f\" ] || {{ echo 'no such file' >&2; exit 2; }}; "
+           f"s=$(stat -c %s \"$f\"); [ \"$s\" -le {cap} ] || {{ echo \"$s bytes; at most {cap}\" >&2; exit 3; }}; "
+           "base64 -w0 \"$f\"")
+    proc = await asyncio.create_subprocess_exec(*host.argv(cmd), stdout=asyncio.subprocess.PIPE,
+                                                stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL,
+                                                cwd=str(config.HOME))
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), 60)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise ValueError("timed out reading it")
+    if proc.returncode != 0:
+        raise ValueError((err.decode(errors="replace").strip().splitlines() or [f"exit {proc.returncode}"])[-1][:200])
+    import base64
+    try:
+        data = base64.b64decode(out.strip(), validate=True)
+    except Exception:
+        raise ValueError("unreadable output from the worker host")
+    try:
+        return await asyncio.to_thread(attachments.save, data, os.path.basename(p))
+    except attachments.AttachmentError as e:
+        raise ValueError(str(e))
 
 
 async def run_shell(cmd: str, timeout: int) -> str:

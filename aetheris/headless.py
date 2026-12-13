@@ -98,7 +98,7 @@ class HeadlessBot(AetherisBot):
 
     # ---------- delivery: the app ----------
     async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False,
-                      view=None) -> list:
+                      view=None, attachments: list[dict] | None = None) -> list:
         """Same routing as Discord (queue = held in the outbox for the welcome-back brief, dedupe), delivered as an
         app message. Returns [AppSent(event id)] so callers see a confirmed delivery."""
         route = av.route(urgency)
@@ -107,11 +107,14 @@ class HeadlessBot(AetherisBot):
             db.audit(NAME.lower(), "deliver:deduped", text[:500])
             return []
         if route == "queue":
+            if attachments:   # the outbox holds text: the images are named, and stay in the attachment store
+                text += "\n(with image(s): " + ", ".join(a.get("name") or a["id"] for a in attachments) + ")"
             db.audit("aetheris", "deliver:queue", "held for later (not sent): " + text[:480])
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id,
                   time.time())
             return []
-        ev = self.app_deliver(text, urgency, thread_id)
+        ev = (self.app_deliver(text, urgency, thread_id, attachments) if attachments
+              else self.app_deliver(text, urgency, thread_id))
         if not ev or not ev.get("id"):
             self._dm_forget(text)
             db.audit("aetheris", "deliver_failed", f"{route}: no app event :: {text[:450]}")

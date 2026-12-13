@@ -117,6 +117,7 @@ class Worker:
         self.turn_steps = 0
         self.started_at = 0.0
         self.last_input: str | None = None  # last message sent, re-sent if the process dies right at start
+        self.last_images: list[str] | None = None   # its attachment ids
         self._quick_retries = 0
         self._reader: asyncio.Task | None = None
         self._tool_buf: list[str] = []
@@ -282,7 +283,8 @@ class Worker:
         self.set_status("idle")
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
 
-    async def send(self, text: str):
+    async def send(self, text: str, images: list[str] | None = None):
+        """images: attachment ids, sent as image blocks of this stream-json user message (after the text)."""
         app = app_stream.worker_stream(self)
         if app:
             app.on_send(text)   # the input (unless the app echoed it already) and a turn_start
@@ -292,8 +294,18 @@ class Worker:
             text += "\n\n" + "\n\n".join(f"({config.NAME}) Additional task queued for you while you were busy, "
                                          f"do it after the above:\n{q}" for q in queued)
         await self.ensure_running()
-        msg = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
-        self.last_input = text
+        content = [{"type": "text", "text": text}] if text.strip() else []
+        if images:
+            from . import attachments
+            metas = [m for m in (attachments.get(a) for a in images) if m]
+            blocks = await asyncio.to_thread(attachments.model_blocks, [m["id"] for m in metas])
+            if blocks:
+                content.append({"type": "text", "text": attachments.note(metas)})
+                content += blocks
+        if not content:
+            content = [{"type": "text", "text": text or "(empty message)"}]
+        msg = {"type": "user", "message": {"role": "user", "content": content}}
+        self.last_input, self.last_images = text, list(images or []) or None
         self.proc.stdin.write((json.dumps(msg) + "\n").encode())
         await self.proc.stdin.drain()
         self.busy = True
@@ -498,9 +510,9 @@ class Worker:
                         time.time() - self.started_at, self._quick_retries, self.started_once)
             await asyncio.sleep(2)
             try:
-                if was_busy and self.last_input and self.status != "stopped":
+                if was_busy and (self.last_input or self.last_images) and self.status != "stopped":
                     with app_hub.origin("silent"):   # a re-send, not a new message
-                        await self.send(self.last_input)
+                        await self.send(self.last_input, images=self.last_images)
                     return
             except Exception:
                 log.exception("worker %s auto-restart failed", self.id)

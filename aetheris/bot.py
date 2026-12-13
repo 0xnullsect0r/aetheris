@@ -1239,10 +1239,12 @@ class AetherisBot(discord.Client, Sink):
         app_hub.threads_changed()
         return f"{threads.title(key)} paused; its thread stays" + (f" ('{t.name}')" if t else "")
 
-    async def resume_project(self, project: str, text: str | None = None, thread=None) -> str:
+    async def resume_project(self, project: str, text: str | None = None, thread=None,
+                             images: list[str] | None = None) -> str:
         """Unpause: flip to active, drop the marker, and bring the worker back: the saved worker (same cwd, its
         session resumed) or, if it no longer exists, a fresh builder in the saved cwd with the saved brief.
-        text (the owner's message) is delivered as its next instruction."""
+        text (the owner's message) is delivered as its next instruction; images (app attachment ids) go with it
+        to a resumed worker, and are named in text where they can't go (a queued task, a fresh builder's brief)."""
         from . import proactive
         key = threads.canonical(project)
         info = (db.kv_get("paused_projects", {}) or {}).get(key) or self.save_resume_info(key)
@@ -1258,6 +1260,11 @@ class AetherisBot(discord.Client, Sink):
                 t = (await self._project_thread(key, "resumed project"))[0]
         await self._paused_marker(t, False)
         msg = text or "(the owner resumed this paused project) Continue where you left off."
+        img_note = ""
+        if images:
+            from . import attachments
+            img_note = "\n" + attachments.note([m for m in (attachments.get(a) for a in images) if m],
+                                                ", not shown here")
         w = None
         if info.get("cwd"):   # a worker already open in this repo is adopted: never a second one
             open_ = manager.in_repo(info["cwd"], info.get("kind") or "builder")
@@ -1274,17 +1281,20 @@ class AetherisBot(discord.Client, Sink):
                 w.thread_id = t.id
             from . import proactive as _pa
             if w.live_state(_pa.recent_sessions()) == "orphaned":
-                manager.queue_task(w.id, msg)   # its process still runs (cut off by a restart): never a 2nd one
+                manager.queue_task(w.id, msg + img_note)   # its process still runs (cut off by a restart): never a 2nd one
                 out = f"resumed {threads.title(key)}: its running agent gets the message when its turn ends"
             else:
-                await w.send(msg)
+                if images:
+                    await w.send(msg, images=images)
+                else:
+                    await w.send(msg)
                 out = f"resumed {threads.title(key)}: its worker picked up the message (session resumed)"
         elif info.get("cwd"):
             if t is not None:
                 threads.set_thread(key, t.id)
             out = await self.open_worker(info.get("kind") or "builder", info.get("project") or key, info["cwd"],
                                          (info.get("brief") or "") + "\n\n(The owner resumed this paused project.) "
-                                         + msg, t.id if t is not None else None)
+                                         + msg + img_note, t.id if t is not None else None)
         else:
             out = f"ERROR: no resume info for {key} (no cwd or worker on record)"
         allp = db.kv_get("paused_projects", {}) or {}
@@ -1830,7 +1840,7 @@ class AetherisBot(discord.Client, Sink):
 
     # ---------- delivery ----------
     async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False,
-                      view=None) -> list:
+                      view=None, attachments: list[dict] | None = None) -> list:
         """Send text written by the MAIN conversation (its notify tool, its replies to reported events) to the
         owner, routed by availability. Everything else goes through report_to_main first. Returns sent DMs."""
         route = av.route(urgency)
@@ -1839,10 +1849,13 @@ class AetherisBot(discord.Client, Sink):
             db.audit(NAME.lower(), "deliver:deduped", text[:500])
             return []
         if route == "queue":
+            if attachments:   # the outbox holds text: the images are named, and stay in the attachment store
+                text += "\n(with image(s): " + ", ".join(a.get("name") or a["id"] for a in attachments) + ")"
             db.audit("aetheris", "deliver:queue", "held for later (not sent): " + text[:480])
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
             return []
-        ev = self.app_deliver(text, urgency, thread_id)
+        ev = (self.app_deliver(text, urgency, thread_id, attachments) if attachments
+              else self.app_deliver(text, urgency, thread_id))
         if reply_only():   # proactive messages go to the app only; Discord DMs only answer the owner's own DMs
             db.audit("aetheris", "deliver:app", f"{route}: {text[:470]}")
             return [AppSent(ev)]
@@ -1869,11 +1882,14 @@ class AetherisBot(discord.Client, Sink):
         return sent if route != "post" or not thread_id else []
 
     @staticmethod
-    def app_deliver(text: str, urgency: str, thread_id: int | None = None) -> dict | None:
+    def app_deliver(text: str, urgency: str, thread_id: int | None = None,
+                    attachments: list[dict] | None = None) -> dict | None:
         """The main conversation's delivery as an app message: in main, or the project thread it was posted to."""
         p = threads.project_of_thread(int(thread_id)) if thread_id else None
-        return app_hub.emit(app_hub.project_thread(p) if p else "main", "message",
-                            {"role": "assistant", "text": text, "source": "aetheris", "urgency": urgency})
+        data = {"role": "assistant", "text": text, "source": "aetheris", "urgency": urgency}
+        if attachments:
+            data["attachments"] = attachments
+        return app_hub.emit(app_hub.project_thread(p) if p else "main", "message", data)
 
     def _audit_delivery(self, route: str, text: str, sent: list):
         """Only a Discord message id proves a send: 'deliver:<route>' carries the ids; no id = 'deliver_failed'."""

@@ -12,7 +12,7 @@ import time
 
 from aiohttp import web
 
-from . import app_hub, app_stream, config, db, threads
+from . import app_hub, app_stream, attachments, config, db, threads
 from .app_hub import hub
 
 log = logging.getLogger("aetheris.app")
@@ -184,10 +184,13 @@ def _track(bot, coro) -> asyncio.Task:
     return t
 
 
-async def brain_turn(key: str, text: str, where: str) -> str:
-    """A brain turn from the app: the reply is events only (never mirrored to Discord)."""
+async def brain_turn(key: str, text: str, where: str, images: list[str] | None = None) -> str:
+    """A brain turn from the app: the reply is events only (never mirrored to Discord). images: attachment ids,
+    shown to the model as image blocks of this turn."""
     from .brain import brain
     with app_hub.origin("app"):   # the app handler echoed the message already
+        if images:
+            return await brain.handle(key, text, where, images=images)
         return await brain.handle(key, text, where)
 
 
@@ -196,9 +199,10 @@ def _addressed(text: str) -> bool:
     return addressed(text)
 
 
-async def to_project(bot, project: str, text: str, to: str) -> str:
+async def to_project(bot, project: str, text: str, to: str, images: list[str] | None = None) -> str:
     """A message in a project thread: like writing in its Discord thread (the worker gets it, a pending question
-    is answered, a paused project resumes), or to Aetheris with this project as context."""
+    is answered, a paused project resumes), or to Aetheris with this project as context. images: attachment ids
+    (image blocks for the brain or the worker; a pending question's answer can only be text, so it names them)."""
     from . import api
     from .bot import resolve_choice
     p = threads.canonical(project)
@@ -208,15 +212,24 @@ async def to_project(bot, project: str, text: str, to: str) -> str:
         key = f"thread:{tid}" if tid else f"project:{p}"
         where = (f"{MAIN_WHERE}, project thread {title(p)}" + (f" (worker {w.id})" if w else "")
                  + "; your reply is shown in that thread")
-        return await brain_turn(key, text, where)
+        return await brain_turn(key, text, where, images)
     with app_hub.origin("app"):
         if is_paused(p):
+            if images:
+                return await bot.resume_project(p, text, images=images)
             return await bot.resume_project(p, text)
         pend = db.q("SELECT id, options FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
         if pend:
-            api.answer_question(pend[-1]["id"], resolve_choice(text, json.loads(pend[-1]["options"] or "[]")))
+            ans = resolve_choice(text, json.loads(pend[-1]["options"] or "[]")) if text else ""
+            if images:
+                metas = [m for m in (attachments.get(a) for a in images) if m]
+                ans = (ans + " " + attachments.note(metas, ", not shown here")).strip()
+            api.answer_question(pend[-1]["id"], ans)
             return "answered"
-        await w.send(text)
+        if images:
+            await w.send(text, images=images)
+        else:
+            await w.send(text)
         return "sent"
 
 
@@ -272,7 +285,18 @@ def add_routes(app: web.Application, bot) -> None:
         if not t:
             return err(404, "unknown thread")
         d = await body(req)
-        if d is None or not isinstance(d.get("text"), str) or not d["text"].strip() or len(d["text"]) > MAX_TEXT:
+        if d is None:
+            return err(422, "JSON object required")
+        ids = d.get("attachments") or []
+        if not isinstance(ids, list) or len(ids) > attachments.MAX_PER_MESSAGE or not all(
+                isinstance(a, str) for a in ids):
+            return err(422, f"attachments must be a list of at most {attachments.MAX_PER_MESSAGE} ids")
+        ids = list(dict.fromkeys(ids))
+        metas = [attachments.get(a) for a in ids]
+        if not all(metas):
+            return err(422, "unknown attachment " + ", ".join(a for a, m in zip(ids, metas) if not m))
+        txt = d.get("text", "" if ids else None)
+        if not isinstance(txt, str) or not (txt.strip() or ids) or len(txt) > MAX_TEXT:
             return err(422, "text (non-empty string) required")
         to = d.get("to") or ("aetheris" if t == "main" else "worker")
         if to not in ("worker", "aetheris"):
@@ -282,15 +306,17 @@ def add_routes(app: web.Application, bot) -> None:
             return err(422, "client_id must be a string")
         if bot is None:
             return err(503, "not ready")
-        text = d["text"].strip()
+        text = txt.strip()
         data = {"role": "user", "text": text, "source": "app"}
         if cid:
             data["client_id"] = cid[:200]
+        if ids:
+            data["attachments"] = [attachments.public(m) for m in metas]
         ev = hub.emit(t, "message", data)
         if t == "main":
-            _track(bot, brain_turn("main", text, MAIN_WHERE))
+            _track(bot, brain_turn("main", text, MAIN_WHERE, ids))
         else:
-            _track(bot, to_project(bot, t[8:], text, to))
+            _track(bot, to_project(bot, t[8:], text, to, ids))
         return web.json_response({"ok": True, "event_id": ev["id"] if ev else None}, status=202)
 
     async def control(req: web.Request):
@@ -399,6 +425,26 @@ def add_routes(app: web.Application, bot) -> None:
             hub.unsubscribe(sub)
         return resp
 
+    async def upload(req: web.Request):
+        if req.content_length is not None and req.content_length > attachments.MAX_BYTES:
+            return err(413, f"image too large (at most {attachments.MAX_BYTES} bytes)")
+        data = await read_capped(req, attachments.MAX_BYTES)
+        if data is None:
+            return err(413, f"image too large (at most {attachments.MAX_BYTES} bytes)")
+        try:
+            att = await asyncio.to_thread(attachments.save, data, req.headers.get("X-Filename"))
+        except attachments.AttachmentError as e:
+            return err(e.status, str(e))
+        return web.json_response({"attachment": att}, status=201)
+
+    async def download(req: web.Request):
+        meta = attachments.get(req.match_info["aid"])
+        if meta is None:
+            return err(404, "unknown attachment")
+        data = await asyncio.to_thread(attachments.read, meta["id"])
+        return web.Response(body=data, content_type=meta["mime"], headers={
+            "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
+
     async def close_streams(_app):
         for s in list(hub.subs):   # open SSE streams end now instead of holding up shutdown
             hub.drop(s)
@@ -409,7 +455,18 @@ def add_routes(app: web.Application, bot) -> None:
         web.get(P + "/info", info), web.get(P + "/status", status), web.get(P + "/threads", threads_route),
         web.get(P + "/threads/{tid}/events", events), web.post(P + "/threads/{tid}/messages", messages),
         web.post(P + "/threads/{tid}/control", control), web.post(P + "/questions/{qid}/answer", answer),
-        web.post(P + "/tts", tts), web.get(P + "/stream", stream)])
+        web.post(P + "/tts", tts), web.get(P + "/stream", stream), web.post(P + "/attachments", upload),
+        web.get(P + "/attachments/{aid}", download)])
+
+
+async def read_capped(req: web.Request, cap: int) -> bytes | None:
+    """The raw body, read past aiohttp's client_max_size (1 MB) up to cap. None = larger than cap."""
+    buf = bytearray()
+    async for chunk in req.content.iter_chunked(256 * 1024):
+        buf += chunk
+        if len(buf) > cap:
+            return None
+    return bytes(buf)
 
 
 def sse(ev: dict) -> bytes:

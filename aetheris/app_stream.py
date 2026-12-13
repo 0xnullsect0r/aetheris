@@ -67,10 +67,32 @@ def _web_results(content) -> str:
     return str(_attr(content, "error_code") or content or "")
 
 
-def tool_result(thread: str, turn: str | None, call_id: str, output: str, is_error: bool) -> None:
+RESULT_IMAGES_MAX = 4   # images kept from one tool result (a worker that Read image files)
+
+
+def result_images(content) -> list[dict]:
+    """The base64 image blocks of a tool_result's content, stored as attachments (at most RESULT_IMAGES_MAX)."""
+    if not isinstance(content, list):
+        return []
+    from . import attachments
+    out = []
+    for b in content:
+        if len(out) >= RESULT_IMAGES_MAX:
+            break
+        if isinstance(b, dict) and b.get("type") == "image":
+            a = attachments.from_block(b)
+            if a and a["id"] not in {x["id"] for x in out}:
+                out.append(a)
+    return out
+
+
+def tool_result(thread: str, turn: str | None, call_id: str, output: str, is_error: bool,
+                images: list[dict] | None = None) -> None:
     out, truncated = cut(output or "")
-    emit(thread, "tool_result", {"call_id": call_id, "output": out, "is_error": bool(is_error),
-                                 "truncated": truncated}, turn)
+    data = {"call_id": call_id, "output": out, "is_error": bool(is_error), "truncated": truncated}
+    if images:
+        data["attachments"] = images
+    emit(thread, "tool_result", data, turn)
 
 
 # ---------------------------------------------------------------- brain
@@ -308,8 +330,13 @@ class WorkerStream:
             for b in content if isinstance(content, list) else []:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     self._ensure_turn()
+                    try:
+                        imgs = result_images(b.get("content"))
+                    except Exception:
+                        log.exception("tool-result images not stored")
+                        imgs = []
                     tool_result(self.thread, self.turn, b.get("tool_use_id"), flatten(b.get("content")),
-                                bool(b.get("is_error")))
+                                bool(b.get("is_error")), imgs)
         elif t == "result":
             self._ensure_turn()
             status = "interrupted" if self.interrupted else (

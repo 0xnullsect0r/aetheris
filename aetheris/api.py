@@ -106,6 +106,37 @@ def make_app(bot) -> web.Application:
         asyncio.create_task(bot.worker_note(d.get("worker_id"), d.get("text", ""), d.get("urgency", "low")))
         return web.json_response({"ok": True})
 
+    async def attach(req: web.Request):
+        """A worker's send_image: store the image and show it as the worker's message in its project thread (and in
+        main when also_main)."""
+        import base64
+        import binascii
+        import json as _json
+        from . import app_api, attachments
+        raw = await app_api.read_capped(req, attachments.MAX_BYTES * 4 // 3 + 64 * 1024)
+        if raw is None:
+            return web.json_response({"error": f"image too large (at most {attachments.MAX_BYTES} bytes)"},
+                                     status=413)
+        try:
+            d = _json.loads(raw)
+            data = base64.b64decode(d["data"], validate=True)
+        except (ValueError, KeyError, TypeError, binascii.Error):
+            return web.json_response({"error": "body must be JSON with base64 data"}, status=422)
+        r = db.one("SELECT project FROM workers WHERE id=?", d.get("worker_id"))
+        if not r:
+            return web.json_response({"error": "unknown worker"}, status=422)
+        try:
+            att = await asyncio.to_thread(attachments.save, data, d.get("name"))
+        except attachments.AttachmentError as e:
+            return web.json_response({"error": str(e)}, status=e.status)
+        msg = {"role": "assistant", "text": str(d.get("caption") or "")[:4000], "source": "worker",
+               "attachments": [att]}
+        shown = app_hub.emit(app_hub.project_thread(r["project"]), "message", msg)
+        if d.get("also_main"):
+            app_hub.emit("main", "message", msg)
+        db.audit(f"worker:{d.get('worker_id')}", "attach", f"{att['id']} {att['name']} {msg['text'][:200]}")
+        return web.json_response({"ok": True, "attachment": att, "shown": bool(shown)})
+
     async def ssh_route(req: web.Request):
         d = await req.json()
         t = max(5, min(int(d.get("timeout") or 120), 1800))
@@ -179,7 +210,7 @@ def make_app(bot) -> web.Application:
         return web.json_response({"ok": True, "pid": os.getpid(), "started": STARTED})
 
     app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info),
-                    web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify),
+                    web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify), web.post("/attach", attach),
                     web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
                     web.get("/busy", busy)])
     from . import app_api

@@ -3,15 +3,18 @@
 Tools:
   ask_human(question, options, urgency)  - blocks until the owner (or the brain, from memory) answers
   tell_owner(message, urgency)           - a progress note / heads-up, does not block
+  send_image(path, caption, also_main)   - show the owner an image file (screenshot, chart) in the app
   ssh / sunshine / job_status            - the owner's machines, the stream host, background ssh jobs
   aetheris_status                          - read-only proactive audit (projects, workers, hosts, promises)
   archive_search / memory_search         - the archive and long-term memory
 Owner and assistant names come from AETHERIS_OWNER / AETHERIS_NAME (set by the brain in the MCP config), so this
 process needs no config file on the worker host. ssh/sunshine are only listed when AETHERIS_MCP_FEATURES has them.
 """
+import base64
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 
 from mcp.server.mcpserver import MCPServer
@@ -33,7 +36,8 @@ server = MCPServer(
         "or outward-facing choices, ambiguous requirements). Prefer sensible defaults otherwise and keep going. "
         "Use tell_owner for milestones and when you finish. Both go to "
         f"{NAME}, who relays them to {OWNER} in its own words: send one plain question (or a one-line update) with "
-        "your recommendation in a sentence; no [project] tags, headers, links or Options/Recommendation templates."
+        "your recommendation in a sentence; no [project] tags, headers, links or Options/Recommendation templates. "
+        f"To show {OWNER} an image or screenshot, use send_image; never send file paths {OWNER} can't open."
         + (" You also have ssh to the owner's machines through the orchestrator." if "ssh" in FEATURES else "")
         + (" sunshine controls the game-stream host." if "sunshine" in FEATURES else "")
     ),
@@ -148,6 +152,57 @@ def tell_owner(message: str, urgency: str = "low") -> str:
     words. One plain sentence or two; no tags, headers or links. Does not wait. urgency: low | normal | urgent."""
     _post("/notify", {"worker_id": WORKER_ID, "text": message, "urgency": urgency})
     return "sent"
+
+
+IMAGE_MAX = 10 * 1024 * 1024
+_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF87a", "image/gif"),
+          (b"GIF89a", "image/gif"))
+
+
+def _image_mime(head: bytes) -> str | None:
+    for magic, mime in _MAGIC:
+        if head.startswith(magic):
+            return mime
+    return "image/webp" if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else None
+
+
+@server.tool()
+def send_image(path: str, caption: str = "", also_main: bool = False) -> str:
+    """Show the owner an image (a screenshot, a chart, a photo of the result) in the Aetheris app: it appears as
+    your message, with the image, in this project's thread. Use this instead of telling the owner a file path
+    they can't open.
+
+    path: a PNG, JPEG, WebP or GIF file on this machine (~ is expanded), at most 10 MB.
+    caption: one short line shown with the image (optional).
+    also_main: true to show it in the owner's main conversation too (only for something they should see now).
+    """
+    p = os.path.expanduser(path)
+    try:
+        size = os.path.getsize(p)
+        if size > IMAGE_MAX:
+            return f"ERROR: {path} is {size} bytes; at most {IMAGE_MAX} (scale it down or crop it first)"
+        with open(p, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return f"ERROR: can't read {path}: {e.strerror or e}"
+    mime = _image_mime(data[:16])
+    if mime is None:
+        return f"ERROR: {path} is not a PNG, JPEG, WebP or GIF image"
+    try:
+        r = _post("/attach", {"worker_id": WORKER_ID, "name": os.path.basename(p), "mime": mime,
+                              "data": base64.b64encode(data).decode(), "caption": caption,
+                              "also_main": bool(also_main)}, timeout=120)
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error") or str(e)
+        except Exception:
+            msg = str(e)
+        return f"ERROR: not sent: {msg}"
+    except Exception as e:
+        return f"ERROR: not sent: {e}"
+    if not r.get("shown"):
+        return "stored, but the Aetheris app is off, so the owner does not see it; describe it with tell_owner"
+    return "sent" + (" (also to the main conversation)" if also_main else "")
 
 
 def main() -> None:
