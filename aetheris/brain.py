@@ -10,8 +10,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import app_stream
 from . import availability as av
-from . import config, db, events, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
+from . import config, db, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
 log = logging.getLogger("aetheris.brain")
@@ -124,12 +125,10 @@ TOOLS = [
         "'key=' resets it to config: tts_provider kokoro|elevenlabs, stt_provider faster-whisper|deepgram|openai|elevenlabs, "
         "stt_cleanup true|false (Wispr Flow-style dictation polish), tts_voice, stt_model, elevenlabs.voice_id, "
         "elevenlabs.model, elevenlabs.stt_model, deepgram.model, openai.model, language, fallback_local) | speak (text: say it to "
-        f"{OWNER} aloud: live if in the voice channel, else a voice note in the DM) | app_pair (a one-time code "
-        f"{OWNER} types into the {config.NAME} app to pair a phone or browser; valid a few minutes). Unused fields null."),
+        f"{OWNER} aloud: live if in the voice channel, else a voice note in the DM). Unused fields null."),
      "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["remember", "list", "forget", "directive",
-                                                             "promise", "promises", "resolve", "voice", "speak",
-                                                             "app_pair"]},
+                                                             "promise", "promises", "resolve", "voice", "speak"]},
                        "kind": NSTR,
                        "text": NSTR, "expires": NSTR, "id": NINT,
                        "mode": NSTR,
@@ -299,8 +298,6 @@ TOOLS = [t for t in TOOLS if _feature_on(t["name"])]
 
 def _g_memory(i):
     a = i.get("action")
-    if a == "app_pair":
-        return "app_pair", {}
     if a == "promise":
         return "promise_add", {"text": i.get("text") or "", "due": i.get("expires")}
     if a == "promises":
@@ -467,6 +464,7 @@ class Brain:
         self.activity: dict[str, str] = {}  # key -> what the running turn is doing now (for 'still working')
         self._last_text: dict[str, str] = {}  # key -> all text the last turn said (promise capture)
         self.inflight: dict[str, float] = {}  # key -> start time of the turn being processed (deploy waits on it)
+        self.app_turns: dict[str, object] = {}  # key -> app_stream.BrainTurn of the running turn (app on)
 
     # ---------- context ----------
     def context_block(self, where: str) -> str:
@@ -601,6 +599,7 @@ class Brain:
         """on_progress(text): awaited with the acknowledgement/what-I'm-doing text the model writes alongside
         tool calls, so the owner sees it before the tools run. If the final text was already sent that way, the
         return value is "" (nothing more to send)."""
+        app_thread = app_stream.brain_input(key, text, where)   # the app's view of this turn (None: app off)
         lock = self.locks.setdefault(key, asyncio.Lock())
         self.activity[key] = "waiting for the previous message to finish" if lock.locked() else "thinking"
         # Compaction holds the lock only for its final splice (a DB read+write). If a reply would wait on it,
@@ -612,8 +611,15 @@ class Brain:
             if waited_on_compact and on_notice:
                 await _safe(on_notice, COMPACT_DONE)
             self.inflight[key] = time.time()
+            em = app_stream.BrainTurn(key, app_thread, where.startswith("background")) if app_thread else None
+            self.__dict__.setdefault("app_turns", {})[key] = em
             try:
-                reply = await self._turn(key, text, where, on_progress, auto_ack)
+                try:
+                    reply = await self._turn(key, text, where, on_progress, auto_ack)
+                except BaseException:
+                    if em:
+                        em.end("interrupted")
+                    raise
                 try:
                     proactive.capture_promises(self._last_text.get(key, ""), key,
                                                self._turn_worker.pop(key, None))
@@ -623,6 +629,7 @@ class Brain:
             finally:
                 self.inflight.pop(key, None)
                 self.activity.pop(key, None)
+                self.__dict__.get("app_turns", {}).pop(key, None)
                 if self.needs_compact(self._load(key)):
                     self.schedule_compact(key)  # background; never delays this or the next reply
 
@@ -651,6 +658,7 @@ class Brain:
         return out
 
     async def _turn(self, key: str, text: str, where: str, on_progress, auto_ack: bool = False) -> str:
+        em = self.__dict__.get("app_turns", {}).get(key)   # the app's view of this turn (app_stream.BrainTurn) or None; it only observes
         msgs = self._load(key)
         msgs.append({"role": "user", "content": [
             {"type": "text", "text": self.context_block(where)},
@@ -668,11 +676,6 @@ class Brain:
         answer_nudges = 0
         tool_checked: set[str] = set()    # outgoing texts already sent back once
         self.failed[key] = False
-        # live activity for the app: the message, then everything this turn does, then a one-line summary
-        scope, t_start, n_tools, n_bash = events.scope_for_key(key), time.time(), 0, 0
-        events.publish("message", scope, text, author="system" if text.lstrip().startswith("(") else "owner",
-                       text=text, where=where)
-        events.publish("turn_start", scope, "combobulating", key=key)
         try:
             for _ in range(int(config.get("models.max_tool_rounds") or 14)):
                 kw = dict(model=config.BRAIN_MODEL, max_tokens=8000, system=SYSTEM, tools=TOOLS,
@@ -681,6 +684,10 @@ class Brain:
                           thinking={"type": "adaptive",
                                     "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                           betas=["thinking-binding-controls-2026-08-01"])
+                if em:   # streamed for the app; summarized thinking is readable there
+                    if config.get("app.stream_thinking", True):
+                        kw["thinking"]["display"] = "summarized"
+                    kw["on_event"] = em.on_stream
                 self.activity[key] = "thinking"
                 try:
                     resp = await llm.create(**kw)
@@ -694,16 +701,12 @@ class Brain:
                                 or [{"type": "text", "text": "(ok)"}]
                     kw["messages"] = msgs
                     resp = await llm.create(**kw)
+                if em:
+                    em.on_response(resp, kw["model"])
                 content = [b.model_dump(exclude_none=True) for b in resp.content]
                 msgs.append({"role": "assistant", "content": content})
                 texts = [b.text for b in resp.content if b.type == "text"]
                 said += texts
-                for b in resp.content:
-                    if b.type == "thinking" and getattr(b, "thinking", ""):
-                        events.publish("thinking", scope, b.thinking, text=b.thinking)
-                for t_ in texts:
-                    if t_.strip():
-                        events.publish("text", scope, t_, text=t_)
                 if texts:
                     final = "\n".join(t.strip() for t in texts if t.strip())
                 if resp.stop_reason == "refusal":
@@ -736,6 +739,8 @@ class Brain:
                             db.audit("aetheris", "fact_check_labelled", f"{key}: {left!r}")
                     break
                 tools_used += len(uses)
+                if em and texts and final:
+                    em.message(final)   # what the owner is told before the tools run
                 if on_progress and texts and final and final not in sent:
                     sent.add(final)
                     try:
@@ -750,15 +755,9 @@ class Brain:
                     except Exception:
                         log.exception("auto-ack send failed")
                 self.activity[key] = "; ".join(describe_tool(u.name, u.input) for u in uses)[:200]
-                for u in uses:
-                    n_tools += 1
-                    n_bash += u.name in ("run_shell", "ssh")
-                    events.publish("tool_call", scope, describe_tool(u.name, u.input), tool=u.name,
-                                   input=u.input, call_id=u.id)
                 results = await asyncio.gather(*(self._checked_tool(u, key, evidence, tool_checked) for u in uses))
-                for u, r in zip(uses, results):
-                    events.publish("tool_result", scope, (r or "")[:300], tool=u.name, call_id=u.id,
-                                   output=(r or "")[:50000], error=(r or "").startswith("ERROR"))
+                if em:
+                    em.results(uses, results)
                 evidence += [r for r in results if not r.startswith("ERROR: not sent. (system fact-check")]
                 msgs.append({"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": u.id, "content": r[:12000],
@@ -780,11 +779,9 @@ class Brain:
             if msgs and msgs[-1]["role"] == "user":
                 msgs.pop()
         self._save(key, msgs)
+        if em:
+            em.end("error" if self.failed.get(key) else "done", final or ("" if sent else "Done."))
         self._last_text[key] = "\n".join(sent | ({final} if final else set()))
-        secs = time.time() - t_start
-        events.publish("turn_done", scope, events.turn_summary(secs, n_tools - n_bash, n_bash), reply=final,
-                       seconds=round(secs, 1), tool_calls=n_tools - n_bash, bash_scripts=n_bash,
-                       failed=bool(self.failed.get(key)))
         if final and final in sent:
             return ""
         return final or "Done."
@@ -866,7 +863,7 @@ class Brain:
             w = manager.get(inp["worker_id"])
             if not w:
                 return "ERROR: no such worker"
-            await w.send(inp["text"])
+            await w.send(inp["text"])   # shown in the project's app thread as Aetheris's message
             ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
             return f"sent to {w.id}; verified: {detail}" if ok else f"ERROR: sent to {w.id} but it is NOT running: {detail}"
         if name == "start_planner":
@@ -995,13 +992,6 @@ class Brain:
             threads.open_thread(tid, inp["on"])
             return f"thread {tid} " + ("opened: worker output is shown there" if inp["on"] else
                                        "closed: worker output stays in the transcript")
-        if name == "app_pair":
-            from . import app_api
-            if not config.get("app.enabled"):
-                return "ERROR: the app API is off (set app.enabled: true in config.yaml)"
-            mins = int(config.get("app.pair_code_minutes") or 10)
-            return (f"pairing code {app_api.new_pairing_code()} (one use, valid {mins} min): enter it in the "
-                    f"{config.NAME} app with this instance's URL")
         if name == "selfcheck":
             import datetime as _dt
             since = None

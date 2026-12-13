@@ -14,7 +14,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from . import api, availability as av, config, db, host, jobs, llm, outgoing, prompts, relay, threads, voice
+from . import api, app_hub, availability as av, config, db, host, jobs, llm, outgoing, prompts, relay, threads, voice
 from .community import CommunityWatcher
 from .guard import SendBlocked, install_guard, is_readonly_guild
 from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
@@ -702,7 +702,7 @@ class AetherisBot(discord.Client, Sink):
 
     def busy(self) -> dict:
         """What would be dropped by a restart right now (the deploy script waits until this is empty)."""
-        return {"messages": len(self._inflight),
+        return {"messages": len(self._inflight) + len(self.__dict__.get("_app_tasks", ())),  # + app turns
                 "turns": {k: round(time.time() - t) for k, t in brain.inflight.items()},
                 "compacting": [k for k, t in brain._compacting.items() if not t.done()],
                 "workers": [w.id for w in manager.workers.values() if w.busy],   # worker turns in flight
@@ -851,13 +851,15 @@ class AetherisBot(discord.Client, Sink):
                 await msg.reply(f"-# 🎙️ {heard or '(nothing heard)'}", mention_author=False)
         if not text:
             return True
+        src = "voice" if spoke else "discord"   # how the owner's words are labelled in the app
         ch = msg.channel
         if isinstance(ch, discord.Thread):
             open_thread(ch.id)
             pk = self.project_of_thread(ch.id)
             if pk and ((db.kv_get("project_state", {}) or {}).get(pk) or {}).get("state") == "paused":
                 # a paused thread is not an empty shell: the owner's message brings the worker back
-                await self.resume_project(pk, text, thread=ch)
+                with app_hub.origin(src):
+                    await self.resume_project(pk, text, thread=ch)
                 await self._ack(msg, "📨")
                 rw = manager.by_thread(ch.id)
                 if rw:
@@ -868,9 +870,12 @@ class AetherisBot(discord.Client, Sink):
                 pend = db.q("SELECT id FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
                 if pend:
                     q = db.one("SELECT options FROM questions WHERE id=?", pend[-1]["id"])
+                    app_hub.emit(app_hub.project_thread(w.project), "message",
+                                 {"role": "user", "text": text, "source": src})
                     api.answer_question(pend[-1]["id"], resolve_choice(text, json.loads(q["options"] or "[]")))
                     return True
-                await w.send(text)
+                with app_hub.origin(src):
+                    await w.send(text)
                 await self._ack(msg, "📨")  # delivered to the worker; 👀 -> ✅ when it answers
                 self._worker_pending(w, msg)
                 return False
@@ -890,8 +895,9 @@ class AetherisBot(discord.Client, Sink):
             if extra:
                 text = ("[earlier messages cut off by the same restart, answer them together with this one:]\n"
                         + "\n".join(f"- {t}" for t in extra) + "\n[latest:]\n" + text)
-        reply = await self.run_turn(ch, key, text, where, indicators=shows_indicators(ch),
-                                    quiet=self.shows_typing(ch))
+        with app_hub.origin(src):
+            reply = await self.run_turn(ch, key, text, where, indicators=shows_indicators(ch),
+                                        quiet=self.shows_typing(ch))
         if reply:
             await self.send_reply(ch, reply, speak=spoke, source=key)
         if brain.failed.get(key) and shows_indicators(ch):
@@ -1124,11 +1130,7 @@ class AetherisBot(discord.Client, Sink):
 
     @staticmethod
     def project_of_thread(tid: int) -> str | None:
-        m = {int(v): k for k, v in (db.kv_get("project_threads", {}) or {}).items() if v}
-        if tid in m:
-            return m[tid]
-        r = db.one("SELECT project FROM workers WHERE thread_id=? ORDER BY created DESC LIMIT 1", tid)
-        return threads.canonical(r["project"]) if r else None
+        return threads.project_of_thread(tid)
 
     @staticmethod
     def save_resume_info(project: str) -> dict:
@@ -1190,6 +1192,9 @@ class AetherisBot(discord.Client, Sink):
         t, _ = await self._project_thread(key, "paused project")
         await self._paused_marker(t, True)
         db.audit("aetheris", "project_paused", f"{key}: resume info {info.get('worker_id')} {info.get('cwd')}")
+        app_hub.emit(app_hub.project_thread(key), "notice", {"text": "Paused. Write here to resume it.",
+                                                             "level": "info"})
+        app_hub.threads_changed()
         return f"{threads.title(key)} paused; its thread stays" + (f" ('{t.name}')" if t else "")
 
     async def resume_project(self, project: str, text: str | None = None, thread=None) -> str:
@@ -1244,6 +1249,8 @@ class AetherisBot(discord.Client, Sink):
         allp.pop(key, None)
         db.kv_set("paused_projects", allp)
         db.audit("aetheris", "project_resumed", f"{key}: {out[:200]}")
+        app_hub.emit(app_hub.project_thread(key), "notice", {"text": "Resumed.", "level": "info"})
+        app_hub.threads_changed()
         return out
 
     async def post_progress(self, w: Worker) -> bool:
@@ -1622,22 +1629,28 @@ class AetherisBot(discord.Client, Sink):
         t = await self.get_thread(thread_id) if thread_id else None
         if not t:
             pc = self.chan("projects")
-            t = await pc.create_thread(name=threads.title(project)[:90],
-                                       type=discord.ChannelType.public_thread, auto_archive_duration=10080)
-        threads.set_thread(project, t.id)
-        await self.ensure_owner_in_thread(t)
-        if kind == "planner":
-            open_thread(t.id)  # the owner chats with planners in their thread
+            # no #projects (headless: no Discord): the worker runs without a Discord thread, the app shows it
+            t = await pc.create_thread(name=threads.title(project)[:90], type=discord.ChannelType.public_thread,
+                                       auto_archive_duration=10080) if pc else None
+        if t is not None:
+            threads.set_thread(project, t.id)
+            await self.ensure_owner_in_thread(t)
+            if kind == "planner":
+                open_thread(t.id)  # the owner chats with planners in their thread
         retired = []  # nothing is superseded at start any more: an existing canonical worker is resumed above
-        w = manager.create(project, cwd, kind, t.id, brief[:500])
+        w = manager.create(project, cwd, kind, t.id if t is not None else None, brief[:500])
         role = "Planner" if kind == "planner" else "Builder"
         # the thread-start notice never pings the owner (no mention, suppressed notification)
-        await t.send(thread_start_text(role, w.id, project, config.tilde(cwd)), silent=True, **QUIET)
+        if t is not None:
+            await t.send(thread_start_text(role, w.id, project, config.tilde(cwd)), silent=True, **QUIET)
+        app_hub.emit(app_hub.project_thread(project), "notice",
+                     {"text": f"{role} {w.id} started for {project} in {config.tilde(cwd)}.", "level": "info"})
         await w.send(brief)
         from . import proactive
         ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
         db.audit("aetheris", "worker_start_verified" if ok else "worker_start_dead", f"{w.id}: {detail}")
-        out = (f"started {kind} {w.id} in thread {t.jump_url} (thread_id {t.id}); verified: {detail}" if ok else
+        where = f" in thread {t.jump_url} (thread_id {t.id})" if t is not None else " (no Discord thread)"
+        out = (f"started {kind} {w.id}{where}; verified: {detail}" if ok else
                f"ERROR: {kind} {w.id} was launched but is NOT running: {detail}")
         return out + (f"; retired superseded {', '.join(retired)}" if retired else "")
 
@@ -1723,6 +1736,7 @@ class AetherisBot(discord.Client, Sink):
             db.audit("aetheris", "deliver:queue", "held for later (not sent): " + text[:480])
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
             return []
+        self.app_deliver(text, urgency, thread_id)
         sent: list = []
         if route == "post":  # no ping: the project thread, else a silent DM
             if skip_post:
@@ -1744,6 +1758,13 @@ class AetherisBot(discord.Client, Sink):
         if not sent and not (route == "post" and thread_id):
             self._dm_forget(text)   # nothing reached the owner: the same text may be sent again right away
         return sent if route != "post" or not thread_id else []
+
+    @staticmethod
+    def app_deliver(text: str, urgency: str, thread_id: int | None = None) -> dict | None:
+        """The main conversation's delivery as an app message: in main, or the project thread it was posted to."""
+        p = threads.project_of_thread(int(thread_id)) if thread_id else None
+        return app_hub.emit(app_hub.project_thread(p) if p else "main", "message",
+                            {"role": "assistant", "text": text, "source": "aetheris", "urgency": urgency})
 
     def _audit_delivery(self, route: str, text: str, sent: list):
         """Only a Discord message id proves a send: 'deliver:<route>' carries the ids; no id = 'deliver_failed'."""
@@ -1812,8 +1833,9 @@ class AetherisBot(discord.Client, Sink):
             log.exception("voice transcript to the DM failed")
             dm = None
         try:
-            reply = await brain.handle("main", text, f"{VOICE_CHANNEL} channel ({OWNER} is speaking live; your reply "
-                                       "is spoken aloud, keep it short)")
+            with app_hub.origin("voice"):
+                reply = await brain.handle("main", text, f"{VOICE_CHANNEL} channel ({OWNER} is speaking live; your "
+                                           "reply is spoken aloud, keep it short)")
         except BaseException:
             if dm:
                 self.typing_release(dm)

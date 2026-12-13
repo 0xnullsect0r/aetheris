@@ -26,6 +26,8 @@ environment:
     - "Never restart the database server during business hours without asking."
 
 discord:
+  enabled: true                    # false = headless: no Discord at all; the app (below) is the only surface, and
+                                   #   DISCORD_* are not needed (AETHERIS_APP_TOKEN is). Env: AETHERIS_DISCORD=0
   category: Aetheris                 # created on first start, with the channels below
   channels: {projects: projects, audit: audit}  # no general channel: the owner DM is the main chat surface
   voice_channel: "{name} Voice"
@@ -74,6 +76,11 @@ api:                               # the brain's HTTP API, used by the workers' 
   host: 127.0.0.1                  # bind address; anything but loopback requires AETHERIS_API_TOKEN in .env
   port: 8787
   worker_url: ""                   # how workers reach it when they run elsewhere, e.g. http://203.0.113.5:8787
+
+app:                               # the Aetheris app (Android + web): /app/v1/* on the API above, on only when
+                                   #   AETHERIS_APP_TOKEN is set in .env (the app's web server holds the same token)
+  retention_days: 90               # app events (messages, thinking, tool calls) are kept this long
+  stream_thinking: true            # ask the API for summarized thinking so the app can show it while it streams
 
 behaviour:                         # the generic rules, enforced in code where possible
   fact_check: true                 # hard rule: state only what a tool checked this turn; code sends an unchecked
@@ -227,15 +234,6 @@ recall:                            # long-term memory (hybrid semantic + keyword
   enabled: true
   remote_export: true              # also index Claude Code sessions and repo docs on the worker host
   threads: 4                       # embedder threads (kept low on purpose; runs at nice 19)
-
-app:                               # the Aetheris app API (Android + web), mounted under /app on the API server
-  enabled: false                   # single-user: the owner pairs devices with one-time codes (memory action=app_pair)
-  pair_code_minutes: 10            # a pairing code is valid this long, once
-  passkey_rp_id: ""                # web app sign-in with passkeys: its domain, e.g. aetheris.example.com
-  passkey_origin: ""               # and its origin, e.g. https://aetheris.example.com (both needed for passkeys)
-  voice: false                     # voice (TTS/dictation) in the app; off by default
-                                   # Reach: put the API (api.host/port) behind your HTTPS reverse proxy for the app;
-                                   # set api.host to an interface the proxy can reach and AETHERIS_API_TOKEN.
 
 verify:
   screenshot_cmd: ""               # verify_threads: command on the worker host that screenshots the live desktop

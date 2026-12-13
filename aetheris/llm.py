@@ -59,14 +59,27 @@ def record(model: str, usage) -> float:
     return usd
 
 
-async def create(**kw):
-    """messages.create with the budget gate. Returns the Message."""
+async def _call(kw: dict, on_event=None):
+    """One model call. on_event=None: messages.create, as always. Otherwise the same request streamed: every raw
+    stream event is passed to on_event (sync; its errors are logged, never raised) and the final Message returned."""
+    api = client.beta.messages if kw.get("betas") else client.messages
+    if on_event is None:
+        return await api.create(**kw)
+    async with api.stream(**kw) as stream:
+        async for ev in stream:
+            try:
+                on_event(ev)
+            except Exception:
+                log.debug("stream event callback failed", exc_info=True)
+        return await stream.get_final_message()
+
+
+async def create(on_event=None, **kw):
+    """messages.create with the budget gate. Returns the Message. on_event: stream the call (see _call); the gate
+    and the spend record are the same either way."""
     check_budget()
     model = kw.setdefault("model", config.BRAIN_MODEL)
-    if kw.get("betas"):
-        resp = await client.beta.messages.create(**kw)
-    else:
-        resp = await client.messages.create(**kw)
+    resp = await _call(kw, on_event)
     usd = record(model, resp.usage)
     log.info("llm %s in=%s out=%s cr=%s $%.4f stop=%s", model, resp.usage.input_tokens,
              resp.usage.output_tokens, getattr(resp.usage, "cache_read_input_tokens", 0), usd, resp.stop_reason)

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from aetheris import db, events, host, proactive, workers  # noqa: E402
+from aetheris import db, host, proactive, workers  # noqa: E402
 from aetheris.workers import Manager, Worker  # noqa: E402
 
 

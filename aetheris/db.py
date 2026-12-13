@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS promises (
 );  -- things the assistant told the owner it would do later; status: open | done | dropped | expired | merged
 --   auto: captured from reply text (not the promise tool); worker_id/link_turns: the worker active when it
 --   was made (resolved when that worker finishes); merged: duplicates folded in; touched: last made/merged
+CREATE TABLE IF NOT EXISTS app_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, thread TEXT NOT NULL, kind TEXT NOT NULL, turn TEXT,
+  data TEXT
+);  -- the app's persisted events (app_hub.py); pruned after app.retention_days
+CREATE INDEX IF NOT EXISTS ix_app_events_thread ON app_events(thread, id);
+CREATE INDEX IF NOT EXISTS ix_app_events_ts ON app_events(ts);
 """
 
 _conn: sqlite3.Connection | None = None

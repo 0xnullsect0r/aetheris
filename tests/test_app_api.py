@@ -1,264 +1,343 @@
-"""Offline: the app API (single-user Android/web app backend) and the activity event bus it streams."""
+"""Offline: the app's HTTP API (/app/v1) with aiohttp's test client. Auth is separate from the worker API (404
+without a token, 401 on a wrong one, neither token opens the other's routes); every endpoint; the SSE stream's
+replay, `reset` past 2000 events, live events without ids; app messages to main and project threads."""
 import asyncio
 import json
 import os
 import sys
 import time
-import types
-import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
-from aetheris import api, app_api, brain as brain_mod, config, db, events, llm, threads  # noqa: E402
+from aetheris import api, app_hub, config, db, threads  # noqa: E402
+from aetheris.app_hub import hub  # noqa: E402
+from aetheris.brain import brain  # noqa: E402
+from aetheris.workers import Worker, manager  # noqa: E402
 
-_orig_get = config.get
-
-
-def enable(on=True, **extra):
-    vals = {"app.enabled": on, **extra}
-    config.get = lambda k, d=None: vals[k] if k in vals else _orig_get(k, d)
-
-
-def teardown_function(_f):
-    config.get = _orig_get
+APP, WRK = "app-secret-token", "worker-secret-token"
+H = {"Authorization": f"Bearer {APP}"}
 
 
-class Bot:
+class FakeBot:
     def __init__(self):
-        self.resumed = []
+        self.calls = []
 
-    async def resume_project(self, key, text=None, thread=None):
-        self.resumed.append((key, text))
-        return "resumed"
+    def busy(self):
+        return {"messages": len(self.__dict__.get("_app_tasks", ())), "turns": {}, "compacting": []}
+
+    async def post_question(self, qid):
+        self.calls.append(("post_question", qid))
+
+    async def worker_note(self, wid, text, urgency):
+        self.calls.append(("note", wid, text))
+
+    async def pause_project(self, p):
+        st = db.kv_get("project_state", {}) or {}
+        st[threads.canonical(p)] = {"state": "paused"}
+        db.kv_set("project_state", st)
+        self.calls.append(("pause", p))
+        return f"{p} paused"
+
+    async def resume_project(self, p, text=None, thread=None):
+        st = db.kv_get("project_state", {}) or {}
+        st[threads.canonical(p)] = {"state": "active"}
+        db.kv_set("project_state", st)
+        self.calls.append(("resume", p, text, app_hub.ORIGIN.get()))
+        return f"resumed {p}"
 
 
-def client_run(coro_fn, bot=None):
+class FW(Worker):
+    async def send(self, text):
+        s = __import__("aetheris.app_stream", fromlist=["x"]).worker_stream(self)
+        if s:
+            s.on_send(text)
+        self.sent.append(text)
+
+    async def stop(self):
+        self.stopped = True
+        self.set_status("stopped")
+
+    async def interrupt(self):
+        self.interrupted = True
+
+
+def fresh(token=APP):
+    config.APP_TOKEN, config.API_TOKEN = token, WRK
+    for t in ("app_events", "workers", "questions"):
+        db.ex(f"DELETE FROM {t}")
+    db.kv_set("project_state", {})
+    db.kv_set("paused_projects", {})
+    manager.workers.clear()
+
+
+def add_worker(project="TestProject", status="idle"):
+    db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
+          "VALUES(?,?,?,?,?,?,?,?,?,?)", "w1a2b", project, os.path.expanduser("~/TestProject"), "builder", "sess",
+          None, status, time.time(), "build the thing", 3)
+    w = FW(db.one("SELECT * FROM workers WHERE id='w1a2b'"))
+    w.sent = []
+    manager.workers[w.id] = w
+    return w
+
+
+def with_client(fn, bot=None):
     async def go():
-        app = api.make_app(bot or Bot())
-        async with TestClient(TestServer(app)) as c:
-            return await coro_fn(c)
+        bot_ = bot or FakeBot()
+        async with TestClient(TestServer(api.make_app(bot_))) as c:
+            return await fn(c, bot_)
     return asyncio.run(go())
 
 
-def test_disabled_by_default_and_separate_from_the_worker_token():
-    config.get = _orig_get
-    async def f(c):
-        return (await c.get("/app/info")).status
-    assert client_run(f) == 404
+def test_auth_is_separate_from_the_worker_api():
+    fresh(token="")
+
+    async def off(c, _b):
+        r = await c.get("/app/v1/info", headers=H)
+        assert r.status == 404                                    # no app token configured: the routes don't exist
+    with_client(off)
+    fresh()
+
+    async def on(c, _b):
+        assert (await c.get("/app/v1/info")).status == 401
+        assert (await c.get("/app/v1/info", headers={"Authorization": "Bearer nope"})).status == 401
+        assert (await c.get("/app/v1/info", headers={"X-Aetheris-Token": WRK})).status == 401   # worker token
+        assert (await c.get("/app/v1/info", headers={"Authorization": f"Bearer {WRK}"})).status == 401
+        assert (await c.get("/health", headers=H)).status == 401                                # app token
+        assert (await c.get("/health", headers={"X-Aetheris-Token": WRK})).status == 200
+        r = await c.get("/app/v1/info", headers=H)
+        assert r.status == 200
+        d = await r.json()
+        assert d["name"] == "Aetheris" and d["owner"] == "Alex" and d["discord"] is True
+        assert set(d["voice"]) == {"tts", "provider"} and d["version"]
+    with_client(on)
 
 
-def test_pairing_flow_and_device_auth():
-    enable()
+def test_status_threads_and_events():
+    fresh()
+    add_worker()
+    app_hub.emit("project:testproject", "message", {"role": "assistant", "text": "Tests pass", "source": "worker"})
+    db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES('q1','w1a2b','Which?',"
+          "'[]','normal','pending',?)", time.time())
 
-    async def f(c):
-        assert (await c.get("/app/info")).status == 200
-        bad = await c.post("/app/pair", json={"code": "NOPE1234", "device_name": "pixel"})
-        assert bad.status == 403
-        code = app_api.new_pairing_code()
-        r = await c.post("/app/pair", json={"code": code.lower(), "device_name": "Pixel 9", "kind": "android"})
-        tok = (await r.json())["token"]
-        again = await c.post("/app/pair", json={"code": code, "device_name": "other"})
-        assert again.status == 403                                   # one use only
-        assert (await c.get("/app/me")).status == 401                # no token
-        me = await (await c.get("/app/me", headers={"Authorization": f"Bearer {tok}"})).json()
-        assert me["name"] == "Pixel 9" and "token_hash" not in me
-        assert (await c.get("/app/me", headers={"Authorization": "Bearer wrong"})).status == 401
-        return True
-    assert client_run(f)
-    assert db.one("SELECT 1 FROM app_devices WHERE name='Pixel 9'")
-    assert not db.one("SELECT 1 FROM app_devices WHERE token_hash LIKE 'ey%'")   # stored hashed
-
-
-def test_expired_code_is_rejected():
-    enable()
-    code = app_api.new_pairing_code()
-    db.ex("UPDATE app_pairing SET expires=? WHERE used IS NULL", time.time() - 1)
-    assert app_api.redeem(code, "x") is None
+    async def go(c, _b):
+        st = await (await c.get("/app/v1/status", headers=H)).json()
+        assert "API spend" in st["budget"] and st["availability"]
+        assert st["workers"][0]["id"] == "w1a2b" and st["workers"][0]["project"] == "TestProject"
+        ts = (await (await c.get("/app/v1/threads", headers=H)).json())["threads"]
+        assert [t["id"] for t in ts] == ["main", "project:testproject"]
+        assert ts[0]["pending_questions"] == 1 and ts[0]["worker"] is None
+        p = ts[1]
+        assert p["title"] == "TestProject" and p["cwd"] == "~/TestProject" and not p["paused"]
+        assert p["worker"]["state"] == "suspended" and p["worker"]["turns"] == 3 and p["pending_questions"] == 1
+        assert p["last"]["preview"] == "Tests pass"
+        r = await c.get("/app/v1/threads/project%3Atestproject/events?limit=5", headers=H)
+        d = await r.json()
+        assert [e["kind"] for e in d["events"]] == ["message"] and d["more"] is False
+        assert (await c.get("/app/v1/threads/project%3Anothing/events", headers=H)).status == 404
+        assert (await c.get("/app/v1/threads/bogus/events", headers=H)).status == 404
+        assert (await c.get("/app/v1/threads/main/events?before=x", headers=H)).status == 422
+    with_client(go)
 
 
-def _dev():
-    enable()
-    return app_api.redeem(app_api.new_pairing_code(), "test")
+def test_ask_and_answer_emit_question_events():
+    fresh()
+    add_worker()
+
+    async def go(c, b):
+        r = await c.post("/ask", json={"worker_id": "w1a2b", "question": "Ship it?", "options": ["yes", "no"]},
+                         headers={"X-Aetheris-Token": WRK})
+        qid = (await r.json())["id"]
+        await asyncio.sleep(0)
+        q = [e for e in hub.page("project:testproject")[0] if e["kind"] == "question"][0]["data"]
+        assert q == {"qid": qid, "worker_id": "w1a2b", "project": "TestProject", "question": "Ship it?",
+                     "options": ["yes", "no"], "urgency": "normal"}
+        assert [e["kind"] for e in hub.page("main")[0]] == ["question"]
+        assert (await c.post(f"/app/v1/questions/{qid}/answer", json={}, headers=H)).status == 422
+        assert (await c.post("/app/v1/questions/qnope/answer", json={"answer": "x"}, headers=H)).status == 404
+        r = await c.post(f"/app/v1/questions/{qid}/answer", json={"answer": "2"}, headers=H)
+        assert r.status == 200 and (await r.json()) == {"ok": True}
+        assert db.one("SELECT answer FROM questions WHERE id=?", qid)["answer"] == "no"   # option number
+        ans = [e for e in hub.page("main")[0] if e["kind"] == "question_answered"][0]["data"]
+        assert ans == {"qid": qid, "answer": "no", "by": "owner"}
+        assert (await c.post(f"/app/v1/questions/{qid}/answer", json={"answer": "yes"}, headers=H)).status == 409
+        await c.post("/notify", json={"worker_id": "w1a2b", "text": "milestone 1 done", "urgency": "low"},
+                     headers={"X-Aetheris-Token": WRK})
+        n = [e for e in hub.page("project:testproject")[0] if e["kind"] == "notice"][0]["data"]
+        assert n == {"text": "milestone 1 done", "level": "info"}
+    with_client(go)
 
 
-def test_threads_list_and_sending():
-    tok = _dev()
-    db.ex("DELETE FROM workers")
-    db.kv_set("project_state", {"paused-proj": {"state": "paused"}})
-    db.kv_set("project_threads", {"paused-proj": 42, "live-proj": 43})
-    db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
-          "VALUES(?,?,?,?,?,?,?,?,?,?)", "wa1b2", "live-proj", "/tmp/l", "builder", str(uuid.uuid4()), 43,
-          "suspended", time.time(), "t", 2)
-    handled = []
+def test_messages_to_main_and_projects():
+    fresh()
+    w = add_worker()
+    turns = []
+    orig = brain.handle
 
-    async def handle(key, text, where, **k):
-        handled.append((key, text))
+    async def fake_handle(key, text, where, **kw):
+        turns.append((key, text, where, app_hub.ORIGIN.get()))
         return "ok"
-    orig = brain_mod.brain.handle
-    brain_mod.brain.handle = handle
-    bot = Bot()
-    H = {"Authorization": f"Bearer {tok}"}
+    brain.handle = fake_handle
+    try:
+        async def go(c, b):
+            r = await c.post("/app/v1/threads/main/messages", json={"text": "hi there", "client_id": "c-1"},
+                             headers=H)
+            assert r.status == 202
+            d = await r.json()
+            assert d["ok"] and isinstance(d["event_id"], int)
+            ev = hub.page("main")[0][-1]
+            assert ev["id"] == d["event_id"] and ev["data"] == {"role": "user", "text": "hi there", "source": "app",
+                                                                "client_id": "c-1"}
+            for body in ({}, {"text": ""}, {"text": 5}, {"text": "x", "to": "nobody"}, {"text": "x", "client_id": 3}):
+                assert (await c.post("/app/v1/threads/main/messages", json=body, headers=H)).status == 422
+            await c.post("/app/v1/threads/project%3Atestproject/messages", json={"text": "run the tests"}, headers=H)
+            await c.post("/app/v1/threads/project%3Atestproject/messages",
+                         json={"text": "Aetheris, how is it going?"}, headers=H)
+            await c.post("/app/v1/threads/project%3Atestproject/messages", json={"text": "status?", "to": "aetheris"},
+                         headers=H)
+            for _ in range(50):
+                await asyncio.sleep(0.01)
+                if len(turns) == 3 and w.sent:
+                    break
+            return b
+        b = with_client(go)
+    finally:
+        brain.handle = orig
+    assert turns[0] == ("main", "hi there", "Aetheris app", "app")
+    assert w.sent == ["run the tests"]
+    assert [t[0] for t in turns[1:]] == ["project:testproject", "project:testproject"]
+    assert "project thread TestProject" in turns[1][2] and turns[1][3] == "app"
+    user = [e["data"] for e in hub.page("project:testproject")[0] if e["kind"] == "message"]
+    assert [u["text"] for u in user] == ["run the tests", "Aetheris, how is it going?", "status?"]   # echoed once
+    assert not b.__dict__.get("_app_tasks")        # tracked while running, gone when done
 
-    async def f(c):
-        ts = await (await c.get("/app/threads", headers=H)).json()
-        by = {t["scope"]: t for t in ts}
-        assert by["main"]["state"] == "conversation" and by["live-proj"]["state"] == "suspended"
-        assert by["paused-proj"]["state"] == "paused" and by["live-proj"]["name"] == threads.title("live-proj")
-        r = await c.post("/app/threads/main/messages", json={"text": "what's running?"}, headers=H)
-        assert (await r.json())["result"] == "accepted"
+
+def test_project_message_answers_a_pending_question_and_resumes_paused():
+    fresh()
+    w = add_worker()
+    db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES('q9','w1a2b','Which?',"
+          "'[\"red\", \"blue\"]','normal','pending',?)", time.time())
+
+    async def go(c, b):
+        await c.post("/app/v1/threads/project%3Atestproject/messages", json={"text": "1"}, headers=H)
         await asyncio.sleep(0.05)
-        r = await c.post("/app/threads/paused-proj/messages", json={"text": "carry on"}, headers=H)
-        assert (await r.json())["result"] == "resumed"
-        r = await c.post("/app/threads/main/messages", json={"text": "  "}, headers=H)
-        assert r.status == 400
-        return True
-    try:
-        assert client_run(f, bot)
-    finally:
-        brain_mod.brain.handle = orig
-    assert handled == [("main", "what's running?")] and bot.resumed == [("paused-proj", "carry on")]
+        assert db.one("SELECT answer FROM questions WHERE id='q9'")["answer"] == "red" and w.sent == []
+        await b.pause_project("TestProject")
+        await c.post("/app/v1/threads/project%3Atestproject/messages", json={"text": "carry on"}, headers=H)
+        await asyncio.sleep(0.05)
+        assert b.calls[-1] == ("resume", "testproject", "carry on", "app")
+    with_client(go)
 
 
-def test_sse_stream_resumes_after_a_disconnect_and_detail_on_tap():
-    tok = _dev()
-    H = {"Authorization": f"Bearer {tok}"}
-    first = events.publish("text", "main", "hello", text="hello")
-    second = events.publish("tool_call", "main", "run_shell: ls", tool="run_shell", input={"command": "ls -la"})
+def test_control():
+    fresh()
+    w = add_worker()
 
-    async def f(c):
-        r = await c.get(f"/app/events?since={first}", headers=H)
-        assert r.headers["Content-Type"].startswith("text/event-stream")
-        chunk = b""
-        while b"\n\n" not in chunk:
-            chunk += await r.content.read(256)
+    async def go(c, b):
+        P = "/app/v1/threads/project%3Atestproject/control"
+        assert (await c.post("/app/v1/threads/main/control", json={"action": "stop"}, headers=H)).status == 409
+        assert (await c.post(P, json={"action": "explode"}, headers=H)).status == 422
+        assert (await c.post(P, json={"action": "interrupt"}, headers=H)).status == 409   # not running
+        w.busy = True
+        r = await c.post(P, json={"action": "interrupt"}, headers=H)
+        assert r.status == 200 and w.interrupted and "interrupted" in (await r.json())["text"]
+        w.busy = False
+        assert (await c.post(P, json={"action": "resume"}, headers=H)).status == 409       # not paused
+        assert (await (await c.post(P, json={"action": "pause"}, headers=H)).json())["ok"]
+        assert (await c.post(P, json={"action": "pause"}, headers=H)).status == 409
+        assert (await (await c.post(P, json={"action": "resume"}, headers=H)).json())["text"] == "resumed testproject"
+        r = await c.post(P, json={"action": "stop"}, headers=H)
+        assert r.status == 200 and w.stopped
+    with_client(go)
+
+
+def test_tts():
+    fresh()
+    from aetheris import voice
+
+    async def go(c, _b):
+        config.VOICE_ENABLED = False
+        assert (await c.post("/app/v1/tts", json={"text": "hello"}, headers=H)).status == 404
+        config.VOICE_ENABLED = True
+        orig = voice.tts
+
+        async def fake_tts(text, fmt="ogg"):
+            p = config.WORK / "tts-test.ogg"
+            p.write_bytes(b"OggS-fake")
+            return str(p)
+        voice.tts = fake_tts
+        try:
+            r = await c.post("/app/v1/tts", json={"text": "hello"}, headers=H)
+            assert r.status == 200 and r.content_type == "audio/ogg" and await r.read() == b"OggS-fake"
+            assert not (config.WORK / "tts-test.ogg").exists()
+            assert (await c.post("/app/v1/tts", json={}, headers=H)).status == 422
+        finally:
+            voice.tts = orig
+    with_client(go)
+
+
+async def read_frames(resp, n, timeout=3.0):
+    frames = []
+    cur: dict = {}
+    end = time.time() + timeout
+    while len(frames) < n and time.time() < end:
+        line = (await asyncio.wait_for(resp.content.readline(), timeout)).decode()
+        if line == "\n":
+            if cur:
+                frames.append(cur)
+            cur = {}
+            continue
+        k, _, v = line.rstrip("\n").partition(": ")
+        if k == "":
+            cur["comment"] = v
+        else:
+            cur[k] = v
+    return frames
+
+
+def test_sse_replay_then_live():
+    fresh()
+    first = app_hub.emit("main", "message", {"role": "user", "text": "one"})
+    app_hub.emit("main", "message", {"role": "assistant", "text": "two", "source": "aetheris"})
+    app_hub.emit("project:testproject", "notice", {"text": "three", "level": "info"})
+
+    async def go(c, _b):
+        r = await c.get(f"/app/v1/stream?since={first['id']}", headers=H)
+        assert r.status == 200 and r.headers["Content-Type"].startswith("text/event-stream")
+        replay = await read_frames(r, 2)
+        assert [f["event"] for f in replay] == ["message", "notice"]
+        assert [int(f["id"]) for f in replay] == [first["id"] + 1, first["id"] + 2]
+        assert json.loads(replay[0]["data"])["data"]["text"] == "two"
+        app_hub.emit("main", "text_delta", {"block": 0, "text": "On it"}, turn="t1")
+        live = app_hub.emit("main", "turn_end", {"status": "done"}, turn="t1")
+        f = await read_frames(r, 2)
+        assert f[0]["event"] == "text_delta" and "id" not in f[0]               # live-only: no id line
+        assert f[1]["event"] == "turn_end" and int(f[1]["id"]) == live["id"]
         r.close()
-        assert f"id: {second}".encode() in chunk and b"event: tool_call" in chunk and b"ls -la" not in chunk
-        d = await (await c.get(f"/app/events/{second}", headers=H)).json()
-        assert d["data"]["input"] == {"command": "ls -la"}            # the full payload only on tap
-        page = await (await c.get("/app/threads/main/events?limit=5", headers=H)).json()
-        assert page[-1]["id"] == second
-        return True
-    assert client_run(f)
+    with_client(go)
 
 
-def test_passkeys_need_configuration():
-    tok = _dev()
+def test_sse_reset_when_too_far_behind_and_ping():
+    fresh()
+    now = time.time()
+    db.conn().executemany("INSERT INTO app_events(ts,thread,kind,turn,data) VALUES(?,?,?,?,?)",
+                          [(now, "main", "notice", None, '{"text":"x","level":"info"}')] * (app_hub.REPLAY_MAX + 1))
+    top = hub.max_id()
 
-    async def f(c):
-        r = await c.post("/app/passkey/login/options")
-        assert r.status == 501 and "passkey_rp_id" in (await r.json())["error"]
-        return True
-    assert client_run(f)
-    enable(**{"app.passkey_rp_id": "aetheris.example.com", "app.passkey_origin": "https://aetheris.example.com"})
-
-    async def g(c):
-        r = await c.post("/app/passkey/register/options", headers={"Authorization": f"Bearer {tok}"})
-        o = await r.json()
-        assert r.status == 200 and o["rp"]["id"] == "aetheris.example.com" and o["challenge"]
-        return True
-    assert client_run(g)
-
-
-def _resp(text, tool=False):
-    blocks = [types.SimpleNamespace(type="text", text=text, model_dump=lambda **k: {"type": "text", "text": text})]
-    if tool:
-        blocks.append(types.SimpleNamespace(type="tool_use", id="t1", name="run_shell", input={"command": "uptime"},
-                                            model_dump=lambda **k: {"type": "tool_use", "id": "t1",
-                                                                    "name": "run_shell", "input": {"command": "uptime"}}))
-    return types.SimpleNamespace(content=blocks, stop_reason="tool_use" if tool else "end_turn")
-
-
-def test_a_brain_turn_publishes_its_live_activity_and_summary():
-    script = [_resp("Checking the uptime.", tool=True), _resp("Up 3 days, load 0.4 per uptime.")]
-    n = [0]
-
-    async def create(**kw):
-        n[0] += 1
-        return script[n[0] - 1]
-
-    async def tool(name, inp, key):
-        return "exit 0\n up 3 days, load average 0.4"
-    orig = llm.create
-    llm.create = create
-    b = brain_mod.Brain.__new__(brain_mod.Brain)
-    brain_mod.Brain.__init__(b)
-    b._run_tool, b._load, b._save = tool, (lambda key: []), (lambda key, msgs: None)
-    b.context_block = lambda where: "<context/>"
-    start = (db.one("SELECT max(id) m FROM app_events") or {"m": 0})["m"] or 0 if _table() else 0
-    try:
-        asyncio.run(b._turn("main", "how long has it been up?", "app", None))
-    finally:
-        llm.create = orig
-    evs = events.since(start, scope="main")
-    kinds = [e["kind"] for e in evs]
-    assert kinds[:2] == ["message", "turn_start"] and kinds[-1] == "turn_done"
-    assert "tool_call" in kinds and "tool_result" in kinds and kinds.count("text") == 2
-    done = evs[-1]
-    assert done["summary"].startswith("Thought for") and done["summary"].endswith("ran 1 bash script")
-    full = events.get(done["id"])["data"]
-    assert full["bash_scripts"] == 1 and full["tool_calls"] == 0 and "Up 3 days" in full["reply"]
-
-
-def _table():
-    return db.one("SELECT name FROM sqlite_master WHERE name='app_events'")
-
-
-def test_turn_summary_wording():
-    assert events.turn_summary(4.4, 0, 0) == "Thought for 4 s"
-    assert events.turn_summary(12, 2, 1) == "Thought for 12 s, ran 2 tool calls and 1 bash script"
-
-
-def test_app_pair_is_a_memory_action_not_a_new_tool():
-    assert "app_pair" not in [t["name"] for t in brain_mod.TOOLS]
-    assert brain_mod.GROUPED["memory"]({"action": "app_pair"}) == ("app_pair", {})
-
-
-def test_worker_session_stream_publishes_tool_calls_and_results():
-    from aetheris.workers import Worker
-    db.ex("DELETE FROM workers")
-    db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
-          "VALUES(?,?,?,?,?,?,?,?,?,?)", "wf00d", "Live-Proj", "/tmp/l", "builder", str(uuid.uuid4()), 1,
-          "running", time.time(), "t", 0)
-    w = Worker(db.one("SELECT * FROM workers WHERE id='wf00d'"))
-    lines = [
-        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Running the tests."},
-                                                      {"type": "tool_use", "id": "tu1", "name": "Bash",
-                                                       "input": {"command": "pytest -q", "description": "run tests"}}]}},
-        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "12 passed"}]}},
-        {"type": "result", "result": "DONE: tests pass", "total_cost_usd": 0.1, "duration_ms": 4200, "num_turns": 2},
-    ]
-
-    class Out:
-        def __init__(self):
-            self.l = [json.dumps(x).encode() + b"\n" for x in lines] + [b""]
-
-        async def readline(self):
-            return self.l.pop(0)
-
-    class Proc:
-        stdout, stderr, returncode = Out(), None, 0
-
-        async def wait(self):
-            return 0
-    w.proc = Proc()
-
-    class Sink:
-        async def worker_text(self, *a): ...
-        async def worker_tools(self, *a): ...
-        async def worker_result(self, *a): ...
-        async def worker_exit(self, *a): ...
-    from aetheris.workers import manager
-    orig = manager.sink
-    manager.sink = Sink()
-    start = (db.one("SELECT max(id) m FROM app_events")["m"] or 0) if _table() else 0
-    try:
-        asyncio.run(w._read_loop())
-    finally:
-        manager.sink = orig
-    evs = events.since(start, scope="live-proj")
-    kinds = [e["kind"] for e in evs]
-    assert kinds == ["worker_text", "worker_tool", "worker_tool_result", "worker_result"], kinds
-    assert events.get(evs[1]["id"])["data"]["input"]["command"] == "pytest -q"
-    assert events.get(evs[2]["id"])["data"]["output"] == "12 passed"
+    async def go(c, _b):
+        from aetheris import app_api
+        app_api_ping = app_api.PING_S
+        app_api.PING_S = 0.05
+        try:
+            r = await c.get("/app/v1/stream?since=0", headers=H)
+            f = await read_frames(r, 2)
+            assert f[0]["event"] == "reset" and int(f[0]["id"]) == top
+            assert f[1] == {"comment": "ping"}
+            r.close()
+            r = await c.get(f"/app/v1/stream?since={top - 5}", headers=H)
+            assert len(await read_frames(r, 5)) == 5                              # within the limit: replayed
+            r.close()
+        finally:
+            app_api.PING_S = app_api_ping
+    with_client(go)

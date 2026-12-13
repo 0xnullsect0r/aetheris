@@ -10,6 +10,8 @@
             │ jobs.py     background jobs     threads.py  one thread per project + archive          │
             │ recall.py   long-term index     transcripts.py  verbatim history before compaction    │
             │ api.py      HTTP API for workers (127.0.0.1, or a private address + token)            │
+            │ app_api.py  /app/v1/* for the app (own token); app_hub.py events; app_stream.py turns  │
+            │ headless.py the same, without Discord (discord.enabled: false)                        │
             └───────────────┬─────────────────────────────────────────────────────────────────────┘
                             │ ssh (or local) — host.py
             ┌───────────────▼──────────── worker host (workers.host) ─────────────────────────────┐
@@ -94,3 +96,40 @@ per unique text, and searched with BM25 + cosine + reciprocal-rank fusion. `aeth
 - `bot.chunks()` scrubs secret-looking strings from everything sent (`behaviour.redact_outbound`).
 - `llm.py` checks the daily and monthly caps before every call and records spend after.
 - `main.py` refuses to start a second instance on the same host.
+
+## The app
+
+The app ([aetheris-app](https://github.com/0xnullsect0r/aetheris-app): Android + web) reads and writes the same
+conversations through `/app/v1/*` on the API (`app_api.py`), authenticated with `Authorization: Bearer
+AETHERIS_APP_TOKEN`. The worker routes keep their `X-Aetheris-Token`; neither token opens the other's routes, and
+without `AETHERIS_APP_TOKEN` the app routes return 404 and nothing below runs. The contract is that repo's
+`docs/protocol.md`.
+
+- **Threads and events** (`app_hub.py`). `main` is the main conversation; `project:<key>` is one project (its worker,
+  and the brain when addressed there). Everything is an event: messages, turn start/end, thinking, tool calls and
+  results, questions, worker state, notices. Persisted events go to `app_events` (pruned after
+  `app.retention_days`); token deltas are live only. The SSE stream replays from the client's last id (a `reset`
+  past 2000) and then sends live events; a subscriber that falls behind is dropped, never waited on.
+- **Brain turns** (`app_stream.BrainTurn`). When the conversation key has an app thread (`main`, a project's
+  Discord thread, or an app project turn), the model call is streamed (`llm.create(on_event=...)`, same budget gate
+  and spend record) with summarized thinking (`app.stream_thinking`). The turn emits what it thinks, which tools it
+  calls (`run_shell`/`ssh`/`pass run` count as bash) and their results, the texts the owner is shown, and a
+  `turn_end` summary. Background turns (event briefs, the proactive loop) show their input as a system message; what
+  they deliver arrives through `deliver()`, which emits every delivery as an app message with its urgency.
+- **Workers** (`app_stream.WorkerStream`). With the app on, workers run with `--include-partial-messages`; their
+  stream-json becomes deltas, thinking, messages, tool calls (Bash = bash, `mcp__*` = mcp, Task/Agent = agent, with
+  the sub-agent parent) and results, and `result` ends the turn with duration and cost. Status changes emit
+  `worker_state`. The Discord side gets exactly what it got before.
+- **Input.** An app message to `main` is a brain turn on key `main` whose reply stays in the app. In a project
+  thread it does what writing in the Discord thread does (answers a pending question, resumes a paused project, or
+  goes to the worker), or goes to the brain with the wake word / `to: aetheris`. App turns run in the background
+  under the brain's per-key lock and count in `busy()`, so a deploy never restarts mid-turn. The owner's Discord
+  and voice messages are labelled by `app_hub.origin()` so the app shows where they came from.
+
+## Headless
+
+`discord.enabled: false` starts `headless.HeadlessBot`: AetherisBot's logic (event briefs, questions and
+reminders, workers, pause/resume, the background tick, the proactive loop) without a Discord connection. Channels and
+threads do not exist (workers run without a Discord thread), the community watcher is off, and `deliver()` is an app
+message with the same availability routing, outbox and dedupe. `main.py` then requires `AETHERIS_APP_TOKEN`
+instead of the Discord settings.

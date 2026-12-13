@@ -10,18 +10,33 @@ def main():
     logging.getLogger("discord").setLevel(logging.WARNING)
     for noisy in ("httpx", "httpx2", "aiohttp.access", "huggingface_hub", "faster_whisper"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
-    if not (config.DISCORD_TOKEN and config.ANTHROPIC_API_KEY and config.DISCORD_GUILD_ID and config.DISCORD_OWNER_ID):
-        sys.exit(f"missing settings in {config.ENV_FILE}; run `python -m aetheris.config check`")
+    missing = missing_settings()
+    if missing:
+        sys.exit(f"missing settings in {config.ENV_FILE}: {', '.join(missing)}; run `python -m aetheris.config check`")
     _single_instance()
-    from .bot import run
+    if config.DISCORD_ENABLED:
+        from .bot import run
+    else:   # headless: the app is the only surface
+        from .headless import run
     run()
+
+
+def missing_settings() -> list[str]:
+    """Settings this mode cannot start without: Discord's ids and token, or (headless) the app token."""
+    need = {"ANTHROPIC_API_KEY": config.ANTHROPIC_API_KEY}
+    if config.DISCORD_ENABLED:
+        need.update(DISCORD_TOKEN=config.DISCORD_TOKEN, DISCORD_GUILD_ID=config.DISCORD_GUILD_ID,
+                    DISCORD_OWNER_ID=config.DISCORD_OWNER_ID)
+    else:
+        need["AETHERIS_APP_TOKEN"] = config.APP_TOKEN
+    return [k for k, v in need.items() if not v]
 
 
 _LOCK = None
 
 
 def _single_instance() -> None:
-    """Refuse to start a second Aetheris on this host: two would both answer every Discord message."""
+    """Refuse to start a second Aetheris on this host: two would both answer every message."""
     global _LOCK
     import fcntl
     config.WORK.mkdir(parents=True, exist_ok=True)

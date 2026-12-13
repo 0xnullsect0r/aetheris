@@ -42,6 +42,7 @@ DEFAULTS: dict = {
     # system prompt verbatim ({owner}, {name}, {workstation} are substituted).
     "environment": {"description": "", "standing_rules": []},
     "discord": {
+        "enabled": True,               # false = headless: no Discord at all, the app is the only surface
         "category": "Aetheris",
         "channels": {"projects": "projects", "audit": "audit"},  # the owner DM is the main chat surface
         "voice_channel": "Aetheris Voice",
@@ -72,6 +73,10 @@ DEFAULTS: dict = {
         "desktop_mcp": {"enabled": False, "name": "desktop", "command": "", "args": [], "notes": ""},
     },
     "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
+    # The app (Android + web, github.com/0xnullsect0r/aetheris-app): /app/v1/* on the API above, enabled by
+    # AETHERIS_APP_TOKEN in .env. Events are kept retention_days; stream_thinking asks the API for summarized
+    # thinking so the app can show it.
+    "app": {"retention_days": 90, "stream_thinking": True},
     "behaviour": {
         "fact_check": True,            # hard rule in the prompt + code: unchecked status claims are sent back to verify
         "fact_check_rule": "",         # optional replacement text for that rule (empty = the built-in one)
@@ -169,7 +174,6 @@ DEFAULTS: dict = {
     "selfcheck": {"enabled": True, "hour": 3},
     "verify": {"screenshot_cmd": ""},   # verify_threads: a command on the worker host that screenshots the live
                                         # desktop showing Discord and prints the image path ("" = API check only)
-    "app": {"enabled": False, "pair_code_minutes": 10, "passkey_rp_id": "", "passkey_origin": "", "voice": False},
     "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 30},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
@@ -199,6 +203,7 @@ ENV_OVERRIDES = {
     "AETHERIS_THREAD_STOPPED_HOURS": ("threads.stopped_hours", float),
     "AETHERIS_RECALL_THREADS": ("recall.threads", int),
     "AETHERIS_DEPLOY_TARGET": ("deploy.target", str),
+    "AETHERIS_DISCORD": ("discord.enabled", lambda v: v == "1" or v.lower() == "true"),
 }
 
 
@@ -338,6 +343,8 @@ API_HOST = get("api.host")
 API_PORT = int(get("api.port"))
 API_TOKEN = os.environ.get("AETHERIS_API_TOKEN", "")            # required when API_HOST is not loopback
 WORKER_API_URL = get("api.worker_url") or ""                  # how workers reach this API
+APP_TOKEN = os.environ.get("AETHERIS_APP_TOKEN", "")            # the app's backend token; unset = app routes 404
+DISCORD_ENABLED = bool(get("discord.enabled", True))
 
 
 def _remote_home(remote_dir: str) -> str:
@@ -402,9 +409,13 @@ def main(argv: list[str] | None = None) -> int:
 def check() -> int:
     """Validate the settings a running instance needs; prints problems, returns nonzero if any."""
     problems = []
-    for k in ("ANTHROPIC_API_KEY", "DISCORD_TOKEN", "DISCORD_GUILD_ID", "DISCORD_OWNER_ID"):
+    need = ["ANTHROPIC_API_KEY"] + (["DISCORD_TOKEN", "DISCORD_GUILD_ID", "DISCORD_OWNER_ID"] if DISCORD_ENABLED
+                                    else ["AETHERIS_APP_TOKEN"])
+    for k in need:
         if not os.environ.get(k):
-            problems.append(f"{k} is not set (in {ENV_FILE})")
+            problems.append(f"{k} is not set (in {ENV_FILE})" + ("" if DISCORD_ENABLED or k != "AETHERIS_APP_TOKEN"
+                                                                  else ": discord.enabled is false, the app is "
+                                                                       "the only way in"))
     try:
         ZoneInfo(get("owner.timezone"))
     except Exception:
