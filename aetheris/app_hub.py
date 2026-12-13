@@ -1,0 +1,242 @@
+"""The app's event hub (docs: the aetheris-app repo's docs/protocol.md).
+
+Everything the app shows is an event in a thread: `main` (the main conversation) or `project:<project>` (one
+project: its worker and, when addressed, the brain). `emit()` stores persisted events in `app_events` (SQLite, on
+the asyncio thread like every other write: keep events small) and hands every event to the live subscribers (the
+SSE streams). A slow subscriber is dropped, never waited on. Live-only kinds (deltas) are never stored.
+
+The hub is off (emit is a no-op, nothing is stored) unless the app is configured (AETHERIS_APP_TOKEN), so an
+installation without the app behaves exactly as before. emit() never raises: the app must never break a turn.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+import json
+import logging
+import time
+
+from . import config, db
+
+log = logging.getLogger("aetheris.app")
+
+MAX_STR = 64 * 1024          # strings in tool inputs/outputs are cut here
+REPLAY_MAX = 2000            # SSE replay: more than this since the client's id = one `reset` instead
+SUB_QUEUE = 2000             # events buffered per subscriber before it is dropped as too slow
+PRUNE_EVERY = 3600           # seconds between retention prunes
+LIVE_KINDS = frozenset({"thinking_delta", "text_delta", "threads_changed"})
+CUT_MARK = "\n…[cut]"
+
+# Who wrote the input that is about to reach a brain turn or a worker: "discord", "voice", "app" (already echoed
+# by the app handler, so not echoed again), "silent" (a re-send: never echoed), or "" (Aetheris itself / the
+# system). Set narrowly around the call with origin(); readers reset it so tasks they spawn don't inherit it.
+ORIGIN: contextvars.ContextVar[str] = contextvars.ContextVar("aetheris_app_origin", default="")
+
+
+@contextlib.contextmanager
+def origin(name: str):
+    tok = ORIGIN.set(name)
+    try:
+        yield
+    finally:
+        ORIGIN.reset(tok)
+
+
+def take_origin() -> str:
+    """The current origin, cleared for everything the caller runs from here on (the caller's own `with origin()`
+    restores the outer value when it exits)."""
+    o = ORIGIN.get()
+    if o:
+        ORIGIN.set("")
+    return o
+
+
+def cut(v, limit: int = MAX_STR):
+    """Copy of v with every string longer than limit cut. -> (value, truncated?)."""
+    hit = [False]
+
+    def walk(x):
+        if isinstance(x, str):
+            if len(x) > limit:
+                hit[0] = True
+                return x[:limit] + CUT_MARK
+            return x
+        if isinstance(x, dict):
+            return {str(k): walk(val) for k, val in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [walk(i) for i in x]
+        if x is None or isinstance(x, (int, float, bool)):
+            return x
+        return walk(str(x))
+    out = walk(v)
+    return out, hit[0]
+
+
+def project_thread(project: str) -> str:
+    from . import threads
+    return "project:" + threads.canonical(project)
+
+
+def thread_for_key(key: str) -> str | None:
+    """The app thread of a brain conversation key: main -> main; thread:<discord id> -> its project's thread;
+    project:<p> (app-originated project turns) -> itself; anything else (channels) -> None."""
+    if key == "main":
+        return "main"
+    if key.startswith("project:"):
+        return project_thread(key.split(":", 1)[1])
+    if key.startswith("thread:"):
+        from . import threads
+        try:
+            p = threads.project_of_thread(int(key.split(":", 1)[1]))
+        except (ValueError, TypeError):
+            return None
+        return project_thread(p) if p else None
+    return None
+
+
+class Subscriber:
+    def __init__(self, maxsize: int = SUB_QUEUE):
+        self.q: asyncio.Queue = asyncio.Queue(maxsize)
+        self.dropped = False
+
+    async def get(self, timeout: float):
+        """Next event, or None on timeout / when dropped."""
+        if self.dropped:
+            return None
+        try:
+            return await asyncio.wait_for(self.q.get(), timeout)
+        except asyncio.TimeoutError:
+            return None
+
+
+class Hub:
+    def __init__(self):
+        self.subs: set[Subscriber] = set()
+        self._pruned = 0.0
+        self.force = False   # tests: on without a token
+
+    def enabled(self) -> bool:
+        return bool(self.force or config.APP_TOKEN)
+
+    # ---------- write ----------
+    def emit(self, thread: str | None, kind: str, data: dict | None = None, turn: str | None = None,
+             persist: bool | None = None) -> dict | None:
+        """Store (unless live-only) and publish one event. Returns the event (with `id` when stored) or None.
+        Never raises."""
+        if not thread or not self.enabled():
+            return None
+        try:
+            persist = kind not in LIVE_KINDS if persist is None else persist
+            payload, _ = cut(data or {})
+            ev: dict = {"ts": time.time(), "thread": thread, "kind": kind}
+            if turn:
+                ev["turn"] = turn
+            ev["data"] = payload
+            if persist:
+                eid = db.ex("INSERT INTO app_events(ts,thread,kind,turn,data) VALUES(?,?,?,?,?)", ev["ts"], thread,
+                            kind, turn, json.dumps(payload, separators=(",", ":")))
+                ev = {"id": eid, **ev}
+                self._maybe_prune()
+            self.publish(ev)
+            return ev
+        except Exception:
+            log.exception("app event %s/%s failed", thread, kind)
+            return None
+
+    def publish(self, ev: dict) -> None:
+        for s in list(self.subs):
+            try:
+                s.q.put_nowait(ev)
+            except asyncio.QueueFull:
+                self.drop(s)
+
+    def drop(self, s: Subscriber) -> None:
+        """A subscriber that can't keep up is cut off (its client reconnects and replays from its last id)."""
+        s.dropped = True
+        self.subs.discard(s)
+        while not s.q.empty():
+            s.q.get_nowait()
+        s.q.put_nowait(None)   # wake the reader
+        log.warning("app stream subscriber dropped (too slow)")
+
+    def subscribe(self) -> Subscriber:
+        s = Subscriber()
+        self.subs.add(s)
+        return s
+
+    def unsubscribe(self, s: Subscriber) -> None:
+        self.subs.discard(s)
+
+    # ---------- retention ----------
+    def _maybe_prune(self) -> None:
+        if time.time() - self._pruned > PRUNE_EVERY:
+            self._pruned = time.time()
+            self.prune()
+
+    def prune(self, days: float | None = None) -> int:
+        days = float(config.get("app.retention_days") or 90) if days is None else days
+        if days <= 0:
+            return 0
+        cutoff = time.time() - days * 86400
+        before = db.one("SELECT COUNT(*) n FROM app_events WHERE ts < ?", cutoff)["n"]
+        if before:
+            db.ex("DELETE FROM app_events WHERE ts < ?", cutoff)
+            log.info("app events: pruned %d older than %s days", before, days)
+        return before
+
+    # ---------- read ----------
+    @staticmethod
+    def row(r) -> dict:
+        ev = {"id": r["id"], "ts": r["ts"], "thread": r["thread"], "kind": r["kind"]}
+        if r["turn"]:
+            ev["turn"] = r["turn"]
+        ev["data"] = json.loads(r["data"] or "{}")
+        return ev
+
+    def page(self, thread: str, before: int | None = None, limit: int = 200) -> tuple[list[dict], bool]:
+        """The `limit` newest events of a thread with id < before, oldest first, and whether there are more."""
+        limit = max(1, min(int(limit), 500))
+        if before:
+            rows = db.q("SELECT * FROM app_events WHERE thread=? AND id<? ORDER BY id DESC LIMIT ?", thread,
+                        int(before), limit + 1)
+        else:
+            rows = db.q("SELECT * FROM app_events WHERE thread=? ORDER BY id DESC LIMIT ?", thread, limit + 1)
+        more = len(rows) > limit
+        return [self.row(r) for r in reversed(rows[:limit])], more
+
+    def since(self, since: int, limit: int = REPLAY_MAX) -> list[dict]:
+        return [self.row(r) for r in db.q("SELECT * FROM app_events WHERE id>? ORDER BY id LIMIT ?", int(since),
+                                          limit)]
+
+    def count_since(self, since: int) -> int:
+        return db.one("SELECT COUNT(*) n FROM app_events WHERE id>?", int(since))["n"]
+
+    def max_id(self) -> int:
+        return db.one("SELECT COALESCE(MAX(id),0) m FROM app_events")["m"]
+
+    def last_message(self, thread: str) -> dict | None:
+        r = db.one("SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY id DESC LIMIT 1", thread)
+        return self.row(r) if r else None
+
+    def last_ts(self, thread: str) -> float:
+        r = db.one("SELECT ts FROM app_events WHERE thread=? ORDER BY id DESC LIMIT 1", thread)
+        return r["ts"] if r else 0.0
+
+    def threads_with_events(self) -> list[str]:
+        return [r["thread"] for r in db.q("SELECT DISTINCT thread FROM app_events")]
+
+
+hub = Hub()
+
+
+def emit(thread, kind, data=None, turn=None, persist=None):
+    return hub.emit(thread, kind, data, turn, persist)
+
+
+def enabled() -> bool:
+    return hub.enabled()
+
+
+def threads_changed() -> None:
+    hub.emit("main", "threads_changed", {}, persist=False)

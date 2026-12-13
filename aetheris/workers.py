@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config, db, prompts
+from . import app_hub, app_stream, config, db, prompts
 
 log = logging.getLogger("aetheris.workers")
 QUICK_EXIT_S = 30  # a nonzero exit this soon after start is a launch failure: restart automatically
@@ -99,6 +99,12 @@ class Worker:
         self._last_flush = time.time()
         self.extra_dirs: list[str] = []
         self.last_activity = time.time()
+        self._app: app_stream.WorkerStream | None = None   # the app's view of this worker (app_stream)
+
+    def _app_state(self) -> None:
+        s = app_stream.worker_stream(self)
+        if s:
+            s.state_changed()
 
     def note_step(self, what: str, force: bool = False) -> None:
         """Real activity, visible while a turn runs ('turns' only counts finished turns, so a long turn read 0):
@@ -126,6 +132,7 @@ class Worker:
 
     def set_status(self, s: str):
         db.ex("UPDATE workers SET status=? WHERE id=?", s, self.id)
+        self._app_state()
 
     def proc_alive(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
@@ -198,6 +205,8 @@ class Worker:
                "--mcp-config", self._mcp_config(), "--append-system-prompt", sysp,
                "-n", f"{config.NAME.lower()}-{self.project}-{self.kind}"]
         cmd += ["--resume", self.session_id] if self.started_once else ["--session-id", self.session_id]
+        if app_hub.enabled():
+            cmd.append("--include-partial-messages")   # token deltas for the app (stream_event lines)
         for d in self.extra_dirs:
             cmd += ["--add-dir", d]
         return cmd
@@ -234,6 +243,9 @@ class Worker:
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
 
     async def send(self, text: str):
+        app = app_stream.worker_stream(self)
+        if app:
+            app.on_send(text)   # the input (unless the app echoed it already) and a turn_start
         self.turn_steps = 0
         queued = manager.take_queued(self.id)
         if queued:  # tasks parked while this worker was busy elsewhere (e.g. an orphaned session) ride along
@@ -279,9 +291,13 @@ class Worker:
 
     async def interrupt(self):
         """Hard stop of the current turn; the session can be resumed with the next message."""
+        app = app_stream.worker_stream(self)
+        if app:
+            app.interrupted = True
         if self.proc and self.proc.returncode is None:
             self.proc.terminate()
         self.busy = False
+        self._app_state()
 
     async def _flush_tools(self, force=False):
         if self._tool_buf and (force or time.time() - self._last_flush > 25 or len(self._tool_buf) >= 12):
@@ -306,6 +322,14 @@ class Worker:
                 continue
             t = ev.get("type")
             self.last_activity = time.time()
+            app = app_stream.worker_stream(self)
+            if app:
+                try:
+                    app.on_line(ev)
+                except Exception:
+                    log.exception("worker %s app event failed", self.id)
+            if t == "stream_event":
+                continue   # token deltas: only the app uses them
             try:
                 if t == "assistant":
                     for b in ev.get("message", {}).get("content", []):
@@ -328,6 +352,7 @@ class Worker:
                     res = ev.get("result") or ""
                     db.ex("UPDATE workers SET turns=?, last_result=?, cost_usd=?, status='idle', steps=?, "
                           "last_activity=? WHERE id=?", self.turns, res[:4000], cost, self.steps, time.time(), self.id)
+                    self._app_state()
                     await manager.sink.worker_result(self, res, cost)
             except Exception:
                 log.exception("worker %s event handling failed", self.id)
@@ -339,6 +364,9 @@ class Worker:
             except Exception:
                 pass
         was_busy, self.busy = self.busy, False
+        app = app_stream.worker_stream(self)
+        if app:
+            app.on_exit(rc)
         # the DB status must say what is true now: no process. Between turns that is 'suspended' (resumes on the
         # next message); mid-turn it is 'exited' (the proactive loop resumes it); a deliberate stop stays stopped.
         if self.status in ("idle", "suspended"):
@@ -346,6 +374,7 @@ class Worker:
         elif self.status != "stopped":
             self.set_status("exited")
         log.info("worker %s exited rc=%s", self.id, rc)
+        self._app_state()
         if rc in (0, -15, None):
             return
         log.error("worker %s exited rc=%s after %.0fs; stderr:\n%s", self.id, rc, time.time() - self.started_at,
@@ -360,10 +389,13 @@ class Worker:
             await asyncio.sleep(2)
             try:
                 if was_busy and self.last_input and self.status != "stopped":
-                    await self.send(self.last_input)
+                    with app_hub.origin("silent"):   # a re-send, not a new message
+                        await self.send(self.last_input)
                     return
             except Exception:
                 log.exception("worker %s auto-restart failed", self.id)
+        app_hub.emit(app_hub.project_thread(self.project), "notice",
+                     {"text": f"worker {self.id} exited ({rc}). Send a message to resume it.", "level": "warn"})
         await manager.sink.worker_exit(self, rc, err)
 
     def should_quick_restart(self, rc) -> bool:
@@ -414,6 +446,7 @@ class Manager:
         w = Worker(db.one("SELECT * FROM workers WHERE id=?", wid))
         w.extra_dirs = extra_dirs or []
         self.workers[wid] = w
+        w._app_state()
         db.audit("aetheris", "worker_create", f"{wid} {kind} {project} {cwd}")
         return w
 
