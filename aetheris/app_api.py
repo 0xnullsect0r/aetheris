@@ -82,6 +82,12 @@ def _row_worker_obj(r) -> dict:
             "activity": "", "task": r["task"] or ""}
 
 
+def title(project: str) -> str:
+    """Display name: the configured/stored title, else the project name as its workers spell it."""
+    rows = _worker_rows(project)
+    return threads.title(rows[-1]["project"] if rows else project)
+
+
 def _paused() -> dict:
     return db.kv_get("paused_projects", {}) or {}
 
@@ -147,7 +153,7 @@ def thread_obj(thread: str, pending: dict | None = None) -> dict:
         wo, cwd = _row_worker_obj(rows[-1]), rows[-1]["cwd"]
     else:
         wo, cwd = None, (_paused().get(p) or {}).get("cwd")
-    return {"id": "project:" + p, "kind": "project", "title": threads.title(p), "project": p,
+    return {"id": "project:" + p, "kind": "project", "title": title(p), "project": p,
             "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": is_paused(p),
             "pending_questions": pending.get(p, 0), "last": _last("project:" + p)}
 
@@ -157,9 +163,8 @@ def thread_list() -> list[dict]:
     projects = [thread_obj("project:" + p, pending) for p in known_projects()]
 
     def activity(t):
-        ts = hub.last_ts(t["id"])
         w = project_worker(t["project"])
-        return max(ts, getattr(w, "last_activity", 0) or 0 if w else 0)
+        return max(hub.last_ts(t["id"]), (getattr(w, "last_activity", 0) or 0) if w else 0)
     projects.sort(key=activity, reverse=True)
     return [thread_obj("main", pending)] + projects
 
@@ -201,7 +206,7 @@ async def to_project(bot, project: str, text: str, to: str) -> str:
     if to == "aetheris" or _addressed(text) or (w is None and not is_paused(p)):
         tid = threads.thread_for(p)
         key = f"thread:{tid}" if tid else f"project:{p}"
-        where = (f"{MAIN_WHERE}, project thread {threads.title(p)}" + (f" (worker {w.id})" if w else "")
+        where = (f"{MAIN_WHERE}, project thread {title(p)}" + (f" (worker {w.id})" if w else "")
                  + "; your reply is shown in that thread")
         return await brain_turn(key, text, where)
     with app_hub.origin("app"):
@@ -393,6 +398,11 @@ def add_routes(app: web.Application, bot) -> None:
         finally:
             hub.unsubscribe(sub)
         return resp
+
+    async def close_streams(_app):
+        for s in list(hub.subs):   # open SSE streams end now instead of holding up shutdown
+            hub.drop(s)
+    app.on_shutdown.append(close_streams)
 
     P = PREFIX
     app.add_routes([

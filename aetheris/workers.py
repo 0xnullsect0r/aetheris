@@ -297,7 +297,9 @@ class Worker:
         if self.proc and self.proc.returncode is None:
             self.proc.terminate()
         self.busy = False
-        self._app_state()
+        # suspended, not exited: a deliberate interrupt is not a crash for the proactive loop to resume
+        self.set_status("suspended")
+        db.audit("aetheris", "worker_interrupt", self.id)
 
     async def _flush_tools(self, force=False):
         if self._tool_buf and (force or time.time() - self._last_flush > 25 or len(self._tool_buf) >= 12):
