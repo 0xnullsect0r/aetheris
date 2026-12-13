@@ -65,7 +65,8 @@ DEFAULTS: dict = {
     "brain": {"compact_messages": 200, "compact_chars": 250_000, "compact_keep": 16, "compact_model": "",
               "backend": "api",          # subscription = brain turns on the owner's Claude subscription (Agent SDK)
               "fallback_to_api": True,   # subscription unavailable (usage limit, auth) -> the API, within its cap
-              "subscription_model": "", "claude_cli": ""},
+              "subscription_model": "", "claude_cli": "",
+              "subscription_host": ""},  # run the brain's Claude Code on this ssh host (its subscription login)
     "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},
     "workers": {
         "host": "",                    # ssh alias of the machine that runs Claude Code workers; "" = this one

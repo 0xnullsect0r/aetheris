@@ -254,6 +254,8 @@ brain:                             # long conversations: compaction (the full hi
   fallback_to_api: true            # when the subscription can't serve a turn (usage limit, auth): use the API
   subscription_model: ""           # "" = models.brain
   claude_cli: ""                   # Claude Code CLI to use if the SDK's bundled one is missing ("" = claude on PATH)
+  subscription_host: ""            # run the brain's Claude Code on this ssh host, using its existing `claude` login
+                                   # (e.g. the worker host); "" = here, with CLAUDE_CODE_OAUTH_TOKEN
 
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
