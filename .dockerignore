@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+**/__pycache__
+.pytest_cache
+*.pyc
+config.yaml
+.env
+*.env
+!.env.example
+private/
+models/
+data/
+tests/
+LEDGER.md
+PLAN.md
+.claude/
