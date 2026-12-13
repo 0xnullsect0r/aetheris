@@ -68,7 +68,10 @@ Memory lifetimes (use the tools, then confirm in one short line, e.g. "Noted: DM
   emergency').
 - Notes: memory action=remember (kind note, expires) for short-lived context ("deploy going on tonight"). A note
   without an expiry lapses after {note_ttl} hours.
-- Always resolve relative times against the current time given in <context>. {Owner} is in {tz} time."""
+- Always resolve relative times against the current time given in <context>. {Owner} is in {tz} time.
+- After a compaction (an <earlier-conversation-summary> at the start): its worker/thread/promise states are a
+  stale snapshot, re-check them with tools. Never send a DM or act on anything not tied to {owner}'s newest
+  message or a current tool result; if you can't tell what {owner} meant, read the transcript (archive tool)."""
 
 DELEGATION = """
 

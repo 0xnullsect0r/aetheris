@@ -59,6 +59,7 @@ DEFAULTS: dict = {
     # path or https URL. Empty = leave as is.
     "branding": {"username": "", "nickname": None, "avatar": "", "server_icon": ""},
     "models": {"brain": "claude-sonnet-5-5", "small": "claude-haiku-5-5", "effort": "low", "max_tool_rounds": 14},
+    "brain": {"compact_messages": 200, "compact_chars": 250_000, "compact_keep": 16, "compact_model": ""},
     "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},
     "workers": {
         "host": "",                    # ssh alias of the machine that runs Claude Code workers; "" = this one

@@ -414,12 +414,18 @@ _ns, _nu = tool_limits()
 assert _ns <= STRICT_TOOL_MAX and _nu <= STRICT_UNION_MAX, \
     f"strict tools {_ns}/{STRICT_TOOL_MAX}, union params in strict tools {_nu}/{STRICT_UNION_MAX}: the API will 400"
 
-COMPACT_MSGS = 50          # history limits; compaction starts at COMPACT_AT of either
-COMPACT_CHARS = 200_000
+# History limits; compaction starts at COMPACT_AT of either. Root cause of 'stupider after every compaction':
+# it fired at 30 messages (constantly) and kept nothing verbatim. Now ~120 messages / ~150k chars, and the
+# newest COMPACT_KEEP messages stay verbatim (configurable: brain.compact_messages / compact_chars / compact_keep).
+COMPACT_MSGS = int(config.get("brain.compact_messages") or 200)
+COMPACT_CHARS = int(config.get("brain.compact_chars") or 250_000)
 COMPACT_AT = 0.6
+COMPACT_KEEP = int(config.get("brain.compact_keep") or 16)
+COMPACT_SUMMARY_WORDS = 1000
+COMPACT_REFS_KEEP = 3      # earlier-transcript paths carried in the summary (older ones: archive search)
 COMPACT_SAVE_TIMEOUT = 30  # seconds: transcript write+verify
-COMPACT_SUMMARY_TIMEOUT = 60
-COMPACT_TIMEOUT = 120      # whole background compaction
+COMPACT_SUMMARY_TIMEOUT = 120
+COMPACT_TIMEOUT = 180      # whole background compaction
 COMPACT_BACKOFF = 300      # after a failed compaction, don't retry this key for 5 minutes
 
 GROUPED = {"memory": _g_memory, "workers": _g_workers, "pass": _g_pass, "archive": _g_archive}
@@ -455,6 +461,120 @@ def auto_ack_line(uses, enabled: bool) -> str:
         if u.name in slow:
             return "-# On it: " + describe_tool(u.name, u.input)
     return ""
+
+
+ECHO_MIN_CHARS = 80          # a shared run this long (or half the DM) = the DM repeats a worker verbatim
+ECHO_WINDOW_S = 12 * 3600
+
+
+def recent_worker_texts(window_s: float = ECHO_WINDOW_S) -> list[tuple[str, str]]:
+    """[(thread name, text)] that workers wrote recently: final results and status notes (never DM material)."""
+    from . import threads as _th
+    now = time.time()
+    out = []
+    for r in db.q("SELECT project, last_result, last_activity, created FROM workers WHERE last_result IS NOT NULL "
+                  "AND last_result != ''"):
+        if now - (r["last_activity"] or r["created"] or 0) <= window_s:
+            out.append((_th.title(r["project"]), r["last_result"]))
+    for r in db.q("SELECT detail FROM audit WHERE action LIKE 'event:%' AND ts > ? AND detail LIKE '%sent a %note: %'",
+                  now - window_s):
+        d = r["detail"] or ""
+        who, _, txt = d.partition(" sent a ")
+        out.append((who.replace("the ", "", 1)[:60], txt.split(": ", 1)[-1]))
+    return out
+
+
+def worker_echo(text: str) -> str | None:
+    """Which worker's own words a DM repeats verbatim, or None. Root cause of the stray DM (23:52): right after a
+    compaction the main brain copied a worker's first-person result into notify. Rule: every DM is in the main
+    context's own voice; worker text is never forwarded verbatim."""
+    import difflib
+    t = " ".join((text or "").split())
+    if len(t) < 40:
+        return None
+    for who, wt in recent_worker_texts():
+        w = " ".join((wt or "").split())
+        if len(w) < 40:
+            continue
+        m = difflib.SequenceMatcher(None, t, w, autojunk=False).find_longest_match(0, len(t), 0, len(w))
+        if m.size >= ECHO_MIN_CHARS or m.size >= 0.5 * len(t):
+            return who
+    return None
+
+
+ECHO_NUDGE = ("(system, not from the owner) This text repeats the {who} agent's own words verbatim. Every DM to "
+              "the owner is in your own voice: say what it means for the owner in one or two of your own sentences "
+              "(and only if it is tied to this event or a tool result you checked).")
+
+
+POST_COMPACT_NOTE = (
+    "(system: your older history was compacted into the summary below; the newest messages follow verbatim. "
+    "Worker, thread, promise and job states in it are a SNAPSHOT from then and may be stale: re-check them with "
+    "your tools before stating or acting on them. Do not send the owner any DM or take any action that is not "
+    "tied to the owner's newest message or to a current tool result/event; when unsure what was said, read the "
+    "transcript with the archive tool instead of guessing.)")
+
+
+def _is_user_turn(m: dict) -> bool:
+    """A user message the owner/system wrote (not a tool_result carrier): a safe place to cut the history."""
+    if m.get("role") != "user":
+        return False
+    c = m.get("content")
+    return isinstance(c, str) or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c or [])
+
+
+def compact_cut(msgs: list, keep: int) -> int:
+    """Index where the verbatim tail starts: at least `keep` messages, starting on a clean user turn (so no
+    tool_result is separated from its tool_use). 0 = keep everything (nothing to summarize)."""
+    start = max(0, len(msgs) - keep)
+    for i in range(start, 0, -1):
+        if _is_user_turn(msgs[i]):
+            return i
+    return 0
+
+
+def summary_input(msgs: list) -> str:
+    """The summarized part as plain lines for the summarizer: text, tool calls (name + key input) and tool
+    results (short), without the per-turn <context> snapshot blocks (they were copied into summaries as if
+    current: old worker lists, old promises)."""
+    out = []
+    for m in msgs:
+        c = m.get("content")
+        blocks = [{"type": "text", "text": c}] if isinstance(c, str) else (c or [])
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            t = b.get("type")
+            if t == "text":
+                txt = b.get("text") or ""
+                if txt.lstrip().startswith("<context>"):
+                    continue
+                if txt.lstrip().startswith("<earlier-conversation-summary>"):
+                    out.append(f"[previous summary]: {txt[:6000]}")
+                    continue
+                out.append(f"{m['role']}: {txt[:3000]}")
+            elif t == "tool_use":
+                out.append(f"[tool {b.get('name')}] {json.dumps(b.get('input'), default=str)[:300]}")
+            elif t == "tool_result":
+                r = b.get("content")
+                r = r if isinstance(r, str) else " ".join(x.get("text", "") for x in r or [] if isinstance(x, dict))
+                out.append(f"[result] {(r or '')[:400]}")
+    return "\n".join(out)
+
+
+def compact_prompt(conversation: str) -> str:
+    return (f"You are writing the continuity notes {config.NAME} (an AI orchestrator) will rely on after its "
+            f"older conversation with its owner {OWNER} is dropped from context. Be specific and faithful; quote "
+            f"exact wording for rules and requests. Use these sections, in this order (omit a section only if "
+            f"empty):\n"
+            f"1. Standing rules and preferences {OWNER} set (exact, with times; mark which superseded which).\n"
+            f"2. Decisions made and corrections {OWNER} gave (what was wrong, what is right now).\n"
+            f"3. Open asks from {OWNER} not yet done or not yet answered, with what is still missing.\n"
+            f"4. The last thing {OWNER} said and what {config.NAME} last answered (quote both).\n"
+            f"5. What was already sent to {OWNER} and must NEVER be sent again (announcements, apologies, reports).\n"
+            f"6. Projects/workers/promises mentioned: name and last known status, each marked '(as of then; re-check)'.\n"
+            f"Do not invent anything. Do not copy status snapshots as if current. Up to {COMPACT_SUMMARY_WORDS} words."
+            f"\n\n<conversation>\n{conversation[-150000:]}\n</conversation>")
 
 
 class Brain:
@@ -510,7 +630,10 @@ class Brain:
         return len(msgs) >= COMPACT_MSGS * COMPACT_AT or len(json.dumps(msgs)) >= COMPACT_CHARS * COMPACT_AT
 
     async def _maybe_compact(self, key: str, msgs: list) -> list:
-        """Return the compacted history (or `msgs` itself if small, or if the transcript can't be saved)."""
+        """Return the compacted history (or `msgs` itself if small, or if the transcript can't be saved).
+        The full history is saved verbatim first; the older part becomes a structured summary; the newest
+        messages (from a clean user-turn boundary, so tool_use/tool_result pairs stay intact) are kept VERBATIM,
+        with the summary placed at the start of the first kept user turn (no synthetic assistant reply)."""
         if not self.needs_compact(msgs):
             return msgs
         size = len(json.dumps(msgs))
@@ -524,32 +647,32 @@ class Brain:
             db.audit("aetheris", "compact_aborted", f"{key}: {e!r}"[:500])
             return msgs
         log.info("saved pre-compaction transcript for %s: %s (%d msgs, %d chars)", key, path, len(msgs), size)
+        cut = compact_cut(msgs, COMPACT_KEEP)
+        old, tail = msgs[:cut], msgs[cut:]
         earlier = transcripts.carried_refs(msgs)
-        transcript = []
-        for m in msgs:
-            c = m["content"]
-            if isinstance(c, str):
-                transcript.append(f"{m['role']}: {c[:1500]}")
-            else:
-                for b in c:
-                    if b.get("type") == "text":
-                        transcript.append(f"{m['role']}: {b['text'][:1500]}")
         try:
             summary = await asyncio.wait_for(llm.quick(
-                f"Summarize this conversation between {OWNER} and {config.NAME} for {config.possessive(config.NAME)} own continuity: open threads, "
-                "decisions, promises, anything pending. Max 250 words.\n\n" + "\n".join(transcript)[-60000:]),
-                COMPACT_SUMMARY_TIMEOUT)
+                compact_prompt(summary_input(old)), model=config.get("brain.compact_model") or config.BRAIN_MODEL,
+                max_tokens=4000), COMPACT_SUMMARY_TIMEOUT)
         except Exception as e:
             # the verbatim transcript is safe on disk, so compact anyway with a crude tail summary
-            log.warning("compaction summary failed for %s (%r); using the recent tail instead", key, e)
-            summary = "(automatic summary unavailable; most recent lines)\n" + "\n".join(
-                t[:300] for t in transcript[-12:])
-        db.audit("aetheris", "compact", f"{key} -> {path}")
-        refs = f"\n{transcripts.MARK}{path}" + (f"\nearlier transcripts: {' '.join(earlier)}" if earlier else "") + \
-            "\n(read with the archive tool: action read, file <name>)"
-        return [{"role": "user", "content": f"<earlier-conversation-summary>\n{summary}\n{refs}\n"
-                                            "</earlier-conversation-summary>"},
-                {"role": "assistant", "content": [{"type": "text", "text": "Understood; continuing from there."}]}]
+            log.warning("compaction summary failed for %s (%r); using the recent lines instead", key, e)
+            summary = "(automatic summary unavailable; most recent lines of the summarized part)\n" + \
+                "\n".join(t[:300] for t in summary_input(old).splitlines()[-20:])
+        db.audit("aetheris", "compact", f"{key} -> {path} (summarized {len(old)} msgs, kept {len(tail)} verbatim)")
+        keep_refs = (earlier[-COMPACT_REFS_KEEP:] if earlier else [])
+        refs = (f"\n{transcripts.MARK}{path}"
+                + (f"\nearlier transcripts (newest): {' '.join(keep_refs)}" if keep_refs else "")
+                + ("\n(older transcripts: archive action=search or ask)" if len(earlier) > COMPACT_REFS_KEEP else "")
+                + "\n(read with the archive tool: action read, file <name>)")
+        block = {"type": "text", "text": "<earlier-conversation-summary>\n" + POST_COMPACT_NOTE + "\n\n" + summary
+                 + "\n" + refs + "\n</earlier-conversation-summary>"}
+        if not tail:   # nothing safe to keep verbatim: the summary alone (no synthetic assistant turn)
+            return [{"role": "user", "content": [block]}]
+        first = dict(tail[0])
+        c = first["content"]
+        first["content"] = [block] + ([{"type": "text", "text": c}] if isinstance(c, str) else list(c))
+        return [first] + tail[1:]
 
     def schedule_compact(self, key: str) -> asyncio.Task | None:
         """Start a background compaction of `key` unless one is running or one failed recently."""
@@ -646,6 +769,11 @@ class Brain:
             txt = inp.get("text")
         elif u.name in ("notify",):
             txt = inp.get("text") or inp.get("message")
+        if u.name == "notify" and txt:
+            who = worker_echo(txt)
+            if who:   # never a worker's words as a DM, not even on resend
+                db.audit("aetheris", "dm_echo_blocked", f"{key}: notify repeats {who}: {txt[:200]!r}")
+                return "ERROR: not sent. " + ECHO_NUDGE.format(who=who)
         if txt and config.get("behaviour.fact_check", True) and txt not in checked:
             claim = unsupported_claim(txt, evidence)
             if claim:
@@ -676,6 +804,8 @@ class Brain:
         fact_checked = False
         evidence: list[str] = []          # this turn's tool results: what claims may rest on
         question = asks_question(text) if config.get("behaviour.answer_questions", True) else None
+        owner_turn = not (text or "").lstrip().startswith("(")   # events/proactive input starts with '(system'
+        echo_nudges = 0
         said: list[str] = []              # every text the model wrote this turn (progress lines included)
         answer_nudges = 0
         tool_checked: set[str] = set()    # outgoing texts already sent back once
@@ -720,6 +850,18 @@ class Brain:
                     continue
                 uses = [b for b in resp.content if b.type == "tool_use"]
                 if not uses:
+                    if key == "main" and not owner_turn and final:
+                        who = worker_echo(final)
+                        if who and echo_nudges < 1:
+                            echo_nudges += 1
+                            db.audit("aetheris", "dm_echo_nudge", f"{key}: reply repeats {who}")
+                            msgs.append({"role": "user", "content": [{"type": "text", "text": ECHO_NUDGE.format(
+                                who=who)}]})
+                            continue
+                        if who:   # still a verbatim echo: not sent at all
+                            db.audit("aetheris", "dm_echo_blocked", f"{key}: reply repeats {who}: {final[:200]!r}")
+                            final = ""
+                            break
                     if question and answer_nudges < 2 and not answered(said):
                         # answer-first, enforced: the owner's question gets a real answer before the turn ends
                         answer_nudges += 1

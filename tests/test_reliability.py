@@ -17,7 +17,7 @@ from aetheris import bot as bot_mod, brain as brain_mod, db, llm, transcripts, w
 B = brain_mod.brain
 
 
-def big_history(n=60):
+def big_history(n=200):
     msgs = []
     for i in range(n // 2):
         msgs.append({"role": "user", "content": [{"type": "text", "text": f"q{i} " + "x" * 3000}]})
@@ -69,8 +69,9 @@ def test_verify_detects_corruption():
 # ---------- compaction ----------
 def test_threshold_is_60_percent():
     assert not B.needs_compact(big_history(4))
-    assert B.needs_compact([{"role": "user", "content": "x"}] * 30)  # 60% of 50 msgs
-    assert B.needs_compact([{"role": "user", "content": "x" * 125_000}])  # 60% of 200k chars
+    assert not B.needs_compact([{"role": "user", "content": "x"}] * 30)   # used to compact here, constantly
+    assert B.needs_compact([{"role": "user", "content": "x"}] * int(brain_mod.COMPACT_MSGS * 0.6))
+    assert B.needs_compact([{"role": "user", "content": "x" * int(brain_mod.COMPACT_CHARS * 0.6 + 10)}])
 
 
 def test_reply_never_waits_for_compaction():
@@ -96,9 +97,10 @@ def test_reply_never_waits_for_compaction():
         gate.set()
         await B._compacting[key]
         h = B._load(key)
-        assert "SUMMARY" in h[0]["content"] and transcripts.MARK in h[0]["content"]
-        assert any("second" in json.dumps(m) for m in h[2:])  # the newer turn survived the splice
-        assert len(h) < 10, [str(m)[:80] for m in h]
+        head = h[0]["content"][0]["text"]
+        assert "SUMMARY" in head and transcripts.MARK in head
+        assert any("second" in json.dumps(m) for m in h[1:])  # the newer turn survived the splice
+        assert len(h) <= brain_mod.COMPACT_KEEP + 6, [str(m)[:80] for m in h]   # summary + verbatim tail
     try:
         asyncio.run(go())
     finally:
@@ -117,7 +119,7 @@ def test_compaction_time_capped_and_falls_back():
         t0 = time.time()
         assert asyncio.run(B._compact_bg(key)) is True
         assert time.time() - t0 < 5
-        assert "automatic summary unavailable" in B._load(key)[0]["content"]
+        assert "automatic summary unavailable" in B._load(key)[0]["content"][0]["text"]
     finally:
         llm.quick, brain_mod.COMPACT_SUMMARY_TIMEOUT = oq, ot
 

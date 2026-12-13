@@ -13,7 +13,7 @@ from aetheris import brain as brain_mod, llm, threads, transcripts  # noqa: E402
 PASTE = "BEGINPASTE " + ("lorem ipsum dolor sit amet " * 800) + " ENDPASTE"  # ~21 KB, one line
 
 
-def history(n=60):
+def history(n=200):
     msgs = []
     for i in range(n // 2):
         msgs.append({"role": "user", "content": [{"type": "text", "text": f"<context>x</context>"},
@@ -62,7 +62,7 @@ def test_compaction_saves_first_and_references_file():
     finally:
         llm.quick = orig
     assert seen["files_before_summary"] == 1  # written BEFORE the summary/compaction
-    body = out[0]["content"]
+    body = out[0]["content"][0]["text"]       # the summary leads the first kept (verbatim) user turn
     assert "SUMMARY TEXT" in body and transcripts.MARK in body
     path = body.split(transcripts.MARK)[1].split()[0]
     assert os.path.exists(path) and PASTE in open(path).read()
@@ -72,7 +72,7 @@ def test_compaction_saves_first_and_references_file():
         out2 = asyncio.run(brain_mod.brain._maybe_compact("thread:77", out + history()))
     finally:
         llm.quick = orig
-    assert "earlier transcripts: " + path in out2[0]["content"]
+    assert path in out2[0]["content"][0]["text"].split("earlier transcripts (newest): ")[1]
 
 
 def test_compaction_aborts_if_save_fails():

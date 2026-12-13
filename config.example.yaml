@@ -239,6 +239,12 @@ verify:
   screenshot_cmd: ""               # verify_threads: command on the worker host that screenshots the live desktop
                                    # (with Discord visible) and prints the PNG path; "" = Discord API check only
 
+brain:                             # long conversations: compaction (the full history is always saved first)
+  compact_messages: 200            # compaction starts at 60% of either limit (~120 messages / ~150k chars)
+  compact_chars: 250000
+  compact_keep: 16                 # newest messages kept verbatim (cut at a clean user turn)
+  compact_model: ""                # summarizer model ("" = models.brain)
+
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
   hour: 3                          # local hour after which the nightly run happens
