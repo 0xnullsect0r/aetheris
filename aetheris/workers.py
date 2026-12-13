@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config, db, prompts
+from . import config, db, events, prompts
 
 log = logging.getLogger("aetheris.workers")
 QUICK_EXIT_S = 30  # a nonzero exit this soon after start is a launch failure: restart automatically
@@ -99,6 +99,10 @@ class Worker:
         self._last_flush = time.time()
         self.extra_dirs: list[str] = []
         self.last_activity = time.time()
+
+    def scope(self) -> str:
+        from . import threads
+        return threads.canonical(self.project)
 
     def note_step(self, what: str, force: bool = False) -> None:
         """Real activity, visible while a turn runs ('turns' only counts finished turns, so a long turn read 0):
@@ -325,14 +329,35 @@ class Worker:
                             await self._flush_tools(force=True)
                             await manager.sink.worker_text(self, b["text"].strip())
                             self.note_step("wrote: " + " ".join(b["text"].split())[:100])
+                            events.publish("worker_text", self.scope(), b["text"].strip(), worker=self.id,
+                                           text=b["text"].strip())
                         elif b.get("type") == "tool_use":
                             ln = _tool_line(b)
                             if ln:
                                 self._tool_buf.append(ln)
                                 self.note_step(ln)
+                            events.publish("worker_tool", self.scope(), ln or b.get("name", "tool"), worker=self.id,
+                                           tool=b.get("name"), input=b.get("input"), call_id=b.get("id"),
+                                           bash=b.get("name") == "Bash")
+                        elif b.get("type") == "thinking" and b.get("thinking"):
+                            events.publish("worker_thinking", self.scope(), b["thinking"], worker=self.id,
+                                           text=b["thinking"])
                     await self._flush_tools()
+                elif t == "user":   # tool results come back as user messages in the stream
+                    for b in (ev.get("message", {}) or {}).get("content", []) or []:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            c = b.get("content")
+                            out = c if isinstance(c, str) else "\n".join(
+                                x.get("text", "") for x in (c or []) if isinstance(x, dict))
+                            events.publish("worker_tool_result", self.scope(), (out or "")[:300], worker=self.id,
+                                           call_id=b.get("tool_use_id"), output=(out or "")[:50000],
+                                           error=bool(b.get("is_error")))
                 elif t == "result":
                     await self._flush_tools(force=True)
+                    events.publish("worker_result", self.scope(), ev.get("result") or "", worker=self.id,
+                                   result=ev.get("result") or "", cost=ev.get("total_cost_usd"),
+                                   seconds=round((ev.get("duration_ms") or 0) / 1000, 1),
+                                   turns=ev.get("num_turns"))
                     self.busy = False
                     self._quick_retries = 0
                     self.turns += 1

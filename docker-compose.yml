@@ -1,0 +1,22 @@
+# Self-host Aetheris with one command:  docker compose up -d
+# 1. ./config/config.yaml  (copy config.example.yaml; set app.enabled: true for the Android/web app)
+# 2. ./config/aetheris.env (secrets: ANTHROPIC_API_KEY, DISCORD_TOKEN if you use Discord, AETHERIS_API_TOKEN)
+# 3. ./ssh/ (optional): a key + known_hosts for the worker host and the machines Aetheris may reach
+# Put the API (port 8787) behind your HTTPS reverse proxy to use the app from outside.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+services:
+  aetheris:
+    build: .
+    image: aetheris:latest
+    restart: unless-stopped
+    environment:
+      AETHERIS_API_HOST: 0.0.0.0        # inside the container; publish below decides who can reach it
+    env_file: ./config/aetheris.env
+    volumes:
+      - ./config:/config
+      - aetheris-data:/data
+      - ./ssh:/root/.ssh:ro
+    ports:
+      - "127.0.0.1:8787:8787"           # loopback on the host: expose it through your reverse proxy
+volumes:
+  aetheris-data:

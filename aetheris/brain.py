@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import availability as av
-from . import config, db, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
+from . import config, db, events, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
 log = logging.getLogger("aetheris.brain")
@@ -124,10 +124,12 @@ TOOLS = [
         "'key=' resets it to config: tts_provider kokoro|elevenlabs, stt_provider faster-whisper|deepgram|openai|elevenlabs, "
         "stt_cleanup true|false (Wispr Flow-style dictation polish), tts_voice, stt_model, elevenlabs.voice_id, "
         "elevenlabs.model, elevenlabs.stt_model, deepgram.model, openai.model, language, fallback_local) | speak (text: say it to "
-        f"{OWNER} aloud: live if in the voice channel, else a voice note in the DM). Unused fields null."),
+        f"{OWNER} aloud: live if in the voice channel, else a voice note in the DM) | app_pair (a one-time code "
+        f"{OWNER} types into the {config.NAME} app to pair a phone or browser; valid a few minutes). Unused fields null."),
      "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["remember", "list", "forget", "directive",
-                                                             "promise", "promises", "resolve", "voice", "speak"]},
+                                                             "promise", "promises", "resolve", "voice", "speak",
+                                                             "app_pair"]},
                        "kind": NSTR,
                        "text": NSTR, "expires": NSTR, "id": NINT,
                        "mode": NSTR,
@@ -294,6 +296,8 @@ TOOLS = [t for t in TOOLS if _feature_on(t["name"])]
 
 def _g_memory(i):
     a = i.get("action")
+    if a == "app_pair":
+        return "app_pair", {}
     if a == "promise":
         return "promise_add", {"text": i.get("text") or "", "due": i.get("expires")}
     if a == "promises":
@@ -657,6 +661,11 @@ class Brain:
         answer_nudges = 0
         tool_checked: set[str] = set()    # outgoing texts already sent back once
         self.failed[key] = False
+        # live activity for the app: the message, then everything this turn does, then a one-line summary
+        scope, t_start, n_tools, n_bash = events.scope_for_key(key), time.time(), 0, 0
+        events.publish("message", scope, text, author="system" if text.lstrip().startswith("(") else "owner",
+                       text=text, where=where)
+        events.publish("turn_start", scope, "combobulating", key=key)
         try:
             for _ in range(int(config.get("models.max_tool_rounds") or 14)):
                 kw = dict(model=config.BRAIN_MODEL, max_tokens=8000, system=SYSTEM, tools=TOOLS,
@@ -682,6 +691,12 @@ class Brain:
                 msgs.append({"role": "assistant", "content": content})
                 texts = [b.text for b in resp.content if b.type == "text"]
                 said += texts
+                for b in resp.content:
+                    if b.type == "thinking" and getattr(b, "thinking", ""):
+                        events.publish("thinking", scope, b.thinking, text=b.thinking)
+                for t_ in texts:
+                    if t_.strip():
+                        events.publish("text", scope, t_, text=t_)
                 if texts:
                     final = "\n".join(t.strip() for t in texts if t.strip())
                 if resp.stop_reason == "refusal":
@@ -728,7 +743,15 @@ class Brain:
                     except Exception:
                         log.exception("auto-ack send failed")
                 self.activity[key] = "; ".join(describe_tool(u.name, u.input) for u in uses)[:200]
+                for u in uses:
+                    n_tools += 1
+                    n_bash += u.name in ("run_shell", "ssh")
+                    events.publish("tool_call", scope, describe_tool(u.name, u.input), tool=u.name,
+                                   input=u.input, call_id=u.id)
                 results = await asyncio.gather(*(self._checked_tool(u, key, evidence, tool_checked) for u in uses))
+                for u, r in zip(uses, results):
+                    events.publish("tool_result", scope, (r or "")[:300], tool=u.name, call_id=u.id,
+                                   output=(r or "")[:50000], error=(r or "").startswith("ERROR"))
                 evidence += [r for r in results if not r.startswith("ERROR: not sent. (system fact-check")]
                 msgs.append({"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": u.id, "content": r[:12000],
@@ -751,6 +774,10 @@ class Brain:
                 msgs.pop()
         self._save(key, msgs)
         self._last_text[key] = "\n".join(sent | ({final} if final else set()))
+        secs = time.time() - t_start
+        events.publish("turn_done", scope, events.turn_summary(secs, n_tools - n_bash, n_bash), reply=final,
+                       seconds=round(secs, 1), tool_calls=n_tools - n_bash, bash_scripts=n_bash,
+                       failed=bool(self.failed.get(key)))
         if final and final in sent:
             return ""
         return final or "Done."
@@ -945,6 +972,13 @@ class Brain:
             threads.open_thread(tid, inp["on"])
             return f"thread {tid} " + ("opened: worker output is shown there" if inp["on"] else
                                        "closed: worker output stays in the transcript")
+        if name == "app_pair":
+            from . import app_api
+            if not config.get("app.enabled"):
+                return "ERROR: the app API is off (set app.enabled: true in config.yaml)"
+            mins = int(config.get("app.pair_code_minutes") or 10)
+            return (f"pairing code {app_api.new_pairing_code()} (one use, valid {mins} min): enter it in the "
+                    f"{config.NAME} app with this instance's URL")
         if name == "selfcheck":
             import datetime as _dt
             since = None

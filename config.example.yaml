@@ -228,6 +228,15 @@ recall:                            # long-term memory (hybrid semantic + keyword
   remote_export: true              # also index Claude Code sessions and repo docs on the worker host
   threads: 4                       # embedder threads (kept low on purpose; runs at nice 19)
 
+app:                               # the Aetheris app API (Android + web), mounted under /app on the API server
+  enabled: false                   # single-user: the owner pairs devices with one-time codes (memory action=app_pair)
+  pair_code_minutes: 10            # a pairing code is valid this long, once
+  passkey_rp_id: ""                # web app sign-in with passkeys: its domain, e.g. aetheris.example.com
+  passkey_origin: ""               # and its origin, e.g. https://aetheris.example.com (both needed for passkeys)
+  voice: false                     # voice (TTS/dictation) in the app; off by default
+                                   # Reach: put the API (api.host/port) behind your HTTPS reverse proxy for the app;
+                                   # set api.host to an interface the proxy can reach and AETHERIS_API_TOKEN.
+
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
   hour: 3                          # local hour after which the nightly run happens

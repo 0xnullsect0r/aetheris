@@ -39,6 +39,8 @@ def token_ok(headers) -> bool:
 
 @web.middleware
 async def _auth(request: web.Request, handler):
+    if request.path.startswith("/app/"):
+        return await handler(request)   # the app API has its own auth (device tokens / passkeys): app_api
     if config.API_TOKEN and not token_ok(request.headers):
         return web.json_response({"error": "unauthorized"}, status=401)
     return await handler(request)
@@ -151,6 +153,8 @@ def make_app(bot) -> web.Application:
     async def health_info(_req):
         return web.json_response({"ok": True, "pid": os.getpid(), "started": STARTED})
 
+    from . import app_api
+    app_api.add_routes(app, bot)
     app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info),
                     web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify),
                     web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
