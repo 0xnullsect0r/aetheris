@@ -149,12 +149,15 @@ TOOLS = [
         "active on a paused project resumes it) | answer (worker_id = "
         "a pending question id like q1a2b3c, text = the answer: unblocks that worker's ask_human; list shows open "
         f"questions) | watch / unwatch (project: show / stop showing that worker's output in its thread; worker text "
-        f"is never relayed to {OWNER} otherwise, writing in a thread opens it). cwd: project "
+        f"is never relayed to {OWNER} otherwise, writing in a thread opens it) | verify_threads (the LIVE Discord "
+        "thread list from the API plus a desktop screenshot: names, agents, duplicates, '(paused)' labels. Standing "
+        "rule: never state a thread's state from memory or records, run this first) | rename (project + text=new "
+        "name: renames the project and its thread). cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
                                                              "stop", "projects", "audit", "mark", "answer",
-                                                             "watch", "unwatch"]},
+                                                             "watch", "unwatch", "verify_threads", "rename"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
         "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
     {'name': 'run_shell',
@@ -350,6 +353,10 @@ def _g_workers(i):
     if a in ("watch", "unwatch"):
         return "watch_thread", {"project": i.get("project") or "", "on": a == "watch",
                                 "thread_id": i.get("thread_id")}
+    if a == "verify_threads":
+        return "verify_threads", {}
+    if a == "rename":
+        return "rename_project", {"project": i.get("project") or "", "title": i.get("text") or ""}
     if a == "mark":
         return "mark_project", {"project": i.get("project") or "", "state": (i.get("text") or "").strip().lower()}
     return ("list_projects" if a == "projects" else "list_workers"), {}
@@ -937,9 +944,25 @@ class Brain:
             return f"promise P{pid} recorded; the proactive loop checks it until you resolve it"
         if name == "promise_list":
             return "\n".join(proactive.promise_line(r) for r in proactive.open_promises()) or "(no open promises)"
+        if name == "verify_threads":
+            return (await self.bot.verify_threads())["text"]
+        if name == "rename_project":
+            if not inp.get("project") or not inp.get("title"):
+                return "ERROR: project and text (the new name) are required"
+            return await self.bot.rename_project(inp["project"], inp["title"])
         if name == "promise_resolve":
             if inp.get("id") is None:
                 return "ERROR: id required"
+            pr = db.one("SELECT text FROM promises WHERE id=?", int(inp["id"]))
+            if pr and inp["status"] == "done" and re.search(r"\bthreads?\b", pr["text"] or "", re.I) and \
+                    hasattr(self.bot, "verify_threads"):
+                # standing rule: a thread-state promise is resolved only on the LIVE Discord state
+                v = await self.bot.verify_threads()
+                stale = [x for x in v["paused_labels"] if "STALE" in x]
+                if v["duplicates"] or stale:
+                    return ("ERROR: not resolved: the live Discord state contradicts it.\n" + v["text"])
+                inp["note"] = (inp.get("note") or "") + " | verified live: " + "; ".join(
+                    f"{r['name']}" for r in v["threads"] if not r["archived"])[:300]
             if inp["status"] == "done" and len((inp.get("note") or "").strip()) < 12:
                 return ("ERROR: resolving as done needs evidence in text: what you checked and saw (worker result, "
                         "commit, Discord message id...). If you have not verified it, do not resolve it")

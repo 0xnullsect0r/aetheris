@@ -1260,6 +1260,79 @@ class AetherisBot(discord.Client, Sink):
         self._progress[w.id] = (time.time(), getattr(w, "steps", 0))
         return True
 
+    async def verify_threads(self, screenshot: bool = True) -> dict:
+        """STANDING RULE: thread state is never claimed from internal records. This reads the LIVE state from
+        the Discord API (every active thread in the server plus #projects threads archived in the last day) and,
+        if configured (verify.screenshot_cmd), takes a screenshot of the live desktop showing Discord for a
+        visual check. -> {threads: [{name, id, archived, agents, paused_label}], duplicates, paused_labels,
+        no_agent, screenshot, text}"""
+        g = self.get_guild(config.DISCORD_GUILD_ID)
+        pc = self.chan("projects")
+        found: dict[int, object] = {}
+        for t in (await g.active_threads() if g else []):
+            found[t.id] = t
+        if pc is not None:
+            cutoff = discord.utils.utcnow().timestamp() - 86400
+            async for t in pc.archived_threads(limit=100):
+                if t.archive_timestamp and t.archive_timestamp.timestamp() >= cutoff:
+                    found.setdefault(t.id, t)
+        rows, by_key = [], {}
+        inv = {int(v): k for k, v in (db.kv_get("project_threads", {}) or {}).items() if v}
+        for t in found.values():
+            agents = [r["id"] for r in db.q("SELECT id FROM workers WHERE thread_id=? AND status NOT IN "
+                                            "('stopped','gone')", t.id)]
+            key = inv.get(t.id) or threads.canonical(t.name.removesuffix(self.PAUSED_SUFFIX))
+            row = {"name": t.name, "id": t.id, "archived": bool(getattr(t, "archived", False)), "agents": agents,
+                   "project": key, "paused_label": t.name.endswith(self.PAUSED_SUFFIX)}
+            rows.append(row)
+            if not row["archived"]:
+                by_key.setdefault(key, []).append(row)
+        ps = db.kv_get("project_state", {}) or {}
+        out = {"threads": sorted(rows, key=lambda r: (r["archived"], r["name"].lower())),
+               "duplicates": [f"{k}: " + ", ".join(f"'{r['name']}' {r['id']}" for r in v)
+                              for k, v in by_key.items() if len(v) > 1],
+               "paused_labels": [f"'{r['name']}' {r['id']}" + ("" if (ps.get(r["project"]) or {}).get("state") ==
+                                 "paused" else " (STALE: the project is not paused)")
+                                 for r in rows if r["paused_label"] and not r["archived"]],
+               "no_agent": [f"'{r['name']}' {r['id']}" for r in rows if not r["archived"] and not r["agents"]
+                            and (ps.get(r["project"]) or {}).get("state") not in ("paused", "waiting")],
+               "screenshot": ""}
+        cmd = config.get("verify.screenshot_cmd") or ""
+        if screenshot and cmd:
+            rc, o = await host.sh(cmd, 60)
+            out["screenshot"] = o.strip().splitlines()[-1] if rc == 0 and o.strip() else f"(screenshot failed: {o[-200:]})"
+        lines = [f"LIVE Discord threads (API, {time.strftime('%H:%M')}):"]
+        for r in out["threads"]:
+            lines.append(f"- {r['name']} ({r['id']}) {'archived' if r['archived'] else 'live'}; agents: "
+                         f"{', '.join(r['agents']) or 'none'}")
+        lines.append("duplicates: " + ("; ".join(out["duplicates"]) or "none"))
+        lines.append("'(paused)' labels: " + ("; ".join(out["paused_labels"]) or "none"))
+        lines.append("live threads with no agent: " + ("; ".join(out["no_agent"]) or "none"))
+        if out["screenshot"]:
+            lines.append(f"screenshot of the live desktop: {out['screenshot']} (look at it before claiming anything "
+                         "visual)")
+        out["text"] = "\n".join(lines)
+        db.audit("aetheris", "verify_threads", out["text"][:900])
+        return out
+
+    async def rename_project(self, project: str, title: str) -> str:
+        """Rename a project: its title (what its thread is called) and an alias for the new name; the thread is
+        renamed now and kept in sync by every tick."""
+        key = threads.canonical(project)
+        ti = db.kv_get("project_titles", {}) or {}
+        ti[key] = title.strip()[:80]
+        db.kv_set("project_titles", ti)
+        al = db.kv_get("project_aliases", {}) or {}
+        al[title.strip().lower()] = key
+        db.kv_set("project_aliases", al)
+        tid = threads.thread_for(key)
+        t = (await self.fetch_thread(tid))[0] if tid else None
+        if t is not None:
+            paused = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state") == "paused"
+            await t.edit(name=(ti[key] + (self.PAUSED_SUFFIX if paused else ""))[:90])
+        db.audit("aetheris", "project_rename", f"{key} -> {ti[key]}")
+        return f"{key} renamed to {ti[key]}" + (f"; thread renamed" if t is not None else "; no thread yet")
+
     async def ensure_agent_threads(self, sessions: set | None = None) -> dict:
         """STANDING RULE, enforced every proactive tick: every agent that exists and is not archived has a Discord
         thread. Open workers (running / idle / suspended) and the configured external agent sessions
@@ -1310,6 +1383,19 @@ class AetherisBot(discord.Client, Sink):
                 covered[t.id] = threads.canonical(project)
                 if made:
                     out["created"].append(t.name)
+        # thread names follow project names (and the paused label) automatically
+        ps_ = db.kv_get("project_state", {}) or {}
+        for tid_, key_ in list(covered.items()):
+            t_ = (await self.fetch_thread(tid_))[0]
+            if t_ is None:
+                continue
+            want = threads.title(key_) + (self.PAUSED_SUFFIX if (ps_.get(key_) or {}).get("state") == "paused" else "")
+            if t_.name != want[:90]:
+                try:
+                    await t_.edit(name=want[:90])
+                    db.audit("aetheris", "thread_renamed", f"{tid_}: '{t_.name}' -> '{want}'")
+                except Exception as e:
+                    log.warning("renaming thread %s failed: %s", tid_, e)
         # the Discord thread list is the source of truth: every live thread in the server is checked for an agent
         try:
             g = self.get_guild(config.DISCORD_GUILD_ID)

@@ -28,6 +28,12 @@ class T:
     async def delete(self):
         self.deleted = True
 
+    async def edit(self, name=None, archived=None):
+        if name is not None:
+            self.name = name
+        if archived is not None:
+            self.archived = archived
+
 
 class Guild:
     def __init__(self, ts):
@@ -228,3 +234,51 @@ def test_archived_canonical_thread_is_unarchived_not_replaced():
     b.fetch_thread = fetch
     run(b, Manager())
     assert created == [] and t.archived is False
+
+
+class Arch:
+    def __init__(self, ts):
+        self.ts = ts
+
+    def __call__(self, limit=100):
+        async def gen():
+            for t in self.ts:
+                yield t
+        return gen()
+
+
+def test_verify_threads_reads_the_live_state_and_flags_duplicates_and_stale_labels():
+    import datetime as dt
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_state", {"pz": {"state": "paused"}})
+    db.kv_set("project_threads", {"alpha": 81, "pz": 84})
+    a1, a2, stale, paused = T(81, "alpha"), T(82, "alpha"), T(83, "beta (paused)"), T(84, "pz (paused)")
+    old = T(85, "old-thing")
+    old.archived = True
+    old.archive_timestamp = dt.datetime.now(dt.timezone.utc)
+    worker("alpha", 81)
+    b, _, g = setup_bot([a1, a2, stale, paused])
+    pc = b.chan("projects")
+    pc.archived_threads = Arch([old])
+    v = asyncio.run(b.verify_threads(screenshot=False))
+    names = [(r["name"], r["archived"]) for r in v["threads"]]
+    assert ("old-thing", True) in names and ("alpha", False) in names
+    assert v["duplicates"] == ["alpha: 'alpha' 81, 'alpha' 82"]
+    assert any("beta (paused)" in x and "STALE" in x for x in v["paused_labels"])
+    assert any("pz (paused)" in x and "STALE" not in x for x in v["paused_labels"])
+    assert "LIVE Discord threads (API" in v["text"]
+
+
+def test_rename_follows_the_project_name():
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_threads", {"route-x": 91})
+    db.kv_set("project_state", {})
+    db.kv_set("project_titles", {})
+    t = T(91, "route-x")
+    worker("route-x", 91)
+    b, _, g = setup_bot([t])
+    out = asyncio.run(b.rename_project("route-x", "Blindspot"))
+    assert "renamed to Blindspot" in out and t.name == "Blindspot" and threads.canonical("blindspot") == "route-x"
+    t.name = "route-x"                     # renamed back by hand: the tick syncs it to the project name again
+    run(b, Manager())
+    assert t.name == "Blindspot"

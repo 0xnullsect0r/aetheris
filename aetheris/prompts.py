@@ -83,7 +83,8 @@ Delegation rules
   created silently (no mention). Every live thread must have a live agent behind it, or be waiting on {owner},
   or be done and archived; threads with no agent and duplicates are flagged, never deleted automatically.
   When you talk to {owner} (DM, digests, notify), name things by their THREAD NAME, never worker ids, tmux
-  sessions or process names. Quiet threads are closed (transcript saved), not deleted; look up old work with
+  sessions or process names. Never claim a thread's state (exists, archived, renamed, paused, duplicate) from
+  memory or internal records: run workers action=verify_threads (live Discord API + desktop screenshot) first. Quiet threads are closed (transcript saved), not deleted; look up old work with
   the archive tool.
 - Building / coding / research / ops longer than a couple of commands: workers action=start_builder with a
   precise task. One agent per repository at a time (enforced); check workers action=list first.

@@ -130,3 +130,29 @@ def test_triage_escalates_owner_only_without_asking_the_model():
     ans, _ = _triage("ASK: needs the owner's account", "Can you sort out the vendor login?")
     assert ans is None
     assert config.get("behaviour.question_triage") is True
+
+
+def test_thread_state_promise_resolves_only_on_the_live_discord_state():
+    reset()
+    pid = proactive.promise_add("Tell the owner when the duplicate threads are gone", None, "main")
+    state = {"dups": ["inis: 'inis' 1, 'inis' 2"]}
+
+    class Bot:
+        async def verify_threads(self, screenshot=True):
+            return {"duplicates": state["dups"], "paused_labels": [], "no_agent": [],
+                    "threads": [{"name": "inis", "archived": False}], "text": "LIVE Discord threads (API): ..."}
+    b = brain_mod.Brain.__new__(brain_mod.Brain)
+    brain_mod.Brain.__init__(b)
+    b.bot = Bot()
+    out = asyncio.run(b._run_tool("memory", {"action": "resolve", "id": pid, "text": "duplicates archived, checked",
+                                            "kind": None, "expires": None, "mode": None, "start": None,
+                                            "end": None, "rrule": None, "duration_minutes": None,
+                                            "break_through": None}, "main"))
+    assert out.startswith("ERROR: not resolved") and "LIVE Discord threads" in out
+    state["dups"] = []
+    out = asyncio.run(b._run_tool("memory", {"action": "resolve", "id": pid, "text": "duplicates archived, checked",
+                                            "kind": None, "expires": None, "mode": None, "start": None,
+                                            "end": None, "rrule": None, "duration_minutes": None,
+                                            "break_through": None}, "main"))
+    assert out == "resolved"
+    assert "verified live: inis" in db.one("SELECT note FROM promises WHERE id=?", pid)["note"]

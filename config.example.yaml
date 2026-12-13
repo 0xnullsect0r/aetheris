@@ -237,6 +237,10 @@ app:                               # the Aetheris app API (Android + web), mount
                                    # Reach: put the API (api.host/port) behind your HTTPS reverse proxy for the app;
                                    # set api.host to an interface the proxy can reach and AETHERIS_API_TOKEN.
 
+verify:
+  screenshot_cmd: ""               # verify_threads: command on the worker host that screenshots the live desktop
+                                   # (with Discord visible) and prints the PNG path; "" = Discord API check only
+
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
   hour: 3                          # local hour after which the nightly run happens
