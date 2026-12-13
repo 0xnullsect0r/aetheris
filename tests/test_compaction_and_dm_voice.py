@@ -150,3 +150,19 @@ def test_the_owner_can_still_ask_for_a_workers_exact_words():
     _worker_with_result()
     out, calls = _turn([_resp(WORKER_TEXT)], "what exactly did the kit agent say?")
     assert calls == 1 and WORKER_TEXT in out
+
+
+def test_tail_is_capped_by_size_so_compaction_does_not_refire_every_turn():
+    """Live 01:06: the first compaction kept 16 messages totalling 114k chars (big tool results), close to the
+    150k trigger, so compaction would have re-fired after a few turns summarizing almost nothing."""
+    msgs = convo(30)
+    for m in msgs:
+        for b in m["content"]:
+            if b.get("type") == "tool_result":
+                b["content"] = "z" * 20000
+    cut = brain_mod.compact_cut(msgs, 16, max_chars=50_000)
+    tail = msgs[cut:]
+    assert sum(len(json.dumps(m)) for m in tail) <= 50_000 + 25_000      # within budget (one turn of slack)
+    assert brain_mod._is_user_turn(tail[0]) and tail[-1] is msgs[-1]
+    one = [{"role": "user", "content": [{"type": "text", "text": "y" * 90_000}]}]
+    assert brain_mod.compact_cut(convo(3) + one, 16, max_chars=10_000) == len(convo(3))   # newest turn kept

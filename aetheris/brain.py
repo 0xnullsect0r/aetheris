@@ -523,11 +523,24 @@ def _is_user_turn(m: dict) -> bool:
     return isinstance(c, str) or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c or [])
 
 
-def compact_cut(msgs: list, keep: int) -> int:
-    """Index where the verbatim tail starts: at least `keep` messages, starting on a clean user turn (so no
-    tool_result is separated from its tool_use). 0 = keep everything (nothing to summarize)."""
+def compact_cut(msgs: list, keep: int, max_chars: int | None = None) -> int:
+    """Index where the verbatim tail starts: about `keep` messages but at most `max_chars` of JSON (default: half
+    the compaction trigger, so a few big tool results in the tail can't make compaction re-fire every turn),
+    starting on a clean user turn (no tool_result separated from its tool_use). The owner's newest turn is always
+    kept. 0 = keep everything (nothing to summarize)."""
+    max_chars = max_chars or int(COMPACT_CHARS * COMPACT_AT / 2)
     start = max(0, len(msgs) - keep)
-    for i in range(start, 0, -1):
+    size, too_big = 0, False
+    for i in range(len(msgs) - 1, start - 1, -1):          # shrink the tail from the front while it is too big
+        size += len(json.dumps(msgs[i], default=str))
+        if size > max_chars:
+            start, too_big = i + 1, True
+            break
+    if too_big:                                             # size-limited: forward to a clean boundary
+        for i in range(start, len(msgs)):
+            if _is_user_turn(msgs[i]):
+                return i
+    for i in range(min(start, len(msgs) - 1), 0, -1):        # else back, so at least `keep` messages stay
         if _is_user_turn(msgs[i]):
             return i
     return 0
