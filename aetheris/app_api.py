@@ -1,0 +1,408 @@
+"""The app's HTTP API: /app/v1/* on the existing aiohttp server (api.py), for the Aetheris app's web server (the
+only client; it holds AETHERIS_APP_TOKEN and forwards the Android app and the browser). Contract: the aetheris-app
+repo's docs/protocol.md. Unset token = these routes do not exist (404)."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import time
+
+from aiohttp import web
+
+from . import app_hub, app_stream, config, db, threads
+from .app_hub import hub
+
+log = logging.getLogger("aetheris.app")
+
+PREFIX = "/app/v1"
+PING_S = 15.0
+MAX_TEXT = 100_000
+MAIN_WHERE = "Aetheris app"
+
+
+# ---------------------------------------------------------------- auth / errors
+def auth_error(request: web.Request) -> web.Response | None:
+    """None = allowed. No token configured: 404 (the app is off). Wrong/missing Bearer: 401. Constant-time."""
+    if not config.APP_TOKEN:
+        return err(404, "not found")
+    h = request.headers.get("Authorization", "")
+    tok = h[7:].strip() if h[:7].lower() == "bearer " else ""
+    if not tok or not hmac.compare_digest(tok.encode(), config.APP_TOKEN.encode()):
+        return err(401, "unauthorized")
+    return None
+
+
+def err(status: int, text: str) -> web.Response:
+    return web.json_response({"error": text}, status=status)
+
+
+async def body(req: web.Request) -> dict | None:
+    try:
+        d = await req.json()
+    except Exception:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+# ---------------------------------------------------------------- views
+def _worker_rows(project: str) -> list:
+    key = threads.canonical(project)
+    return [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
+
+
+def project_worker(project: str):
+    """The project's worker: one with a turn in flight, else its canonical open worker. -> Worker | None."""
+    from .workers import canonical_row, manager
+    key = threads.canonical(project)
+    busy = [w for w in manager.workers.values() if w.busy and threads.canonical(w.project) == key]
+    if busy:
+        return busy[-1]
+    r = canonical_row(_worker_rows(project))
+    return manager.get_or_load(r["id"]) if r else None
+
+
+def worker_obj(w, project: bool = False) -> dict:
+    r = db.one("SELECT turns, task FROM workers WHERE id=?", w.id)
+    st = app_stream.worker_state(w)
+    o = {"id": w.id, "kind": w.kind, "state": st, "turns": (r["turns"] if r else w.turns) or 0,
+         "steps": getattr(w, "steps", 0) or 0, "activity": w.activity() if st == "running" else "",
+         "task": (r["task"] if r else w.task) or ""}
+    if project:
+        o["project"] = w.project
+    return o
+
+
+def _row_worker_obj(r) -> dict:
+    st = r["status"] if r["status"] in ("exited", "new") else ("stopped" if r["status"] in ("stopped", "gone")
+                                                               else "suspended")
+    return {"id": r["id"], "kind": r["kind"], "state": st, "turns": r["turns"] or 0, "steps": r["steps"] or 0,
+            "activity": "", "task": r["task"] or ""}
+
+
+def _paused() -> dict:
+    return db.kv_get("paused_projects", {}) or {}
+
+
+def is_paused(project: str) -> bool:
+    key = threads.canonical(project)
+    return ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state") == "paused"
+
+
+def _pending_by_project() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for r in db.q("SELECT w.project FROM questions q LEFT JOIN workers w ON w.id = q.worker_id "
+                  "WHERE q.status='pending'"):
+        k = threads.canonical(r["project"] or "")
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
+def _last(thread: str) -> dict | None:
+    m = hub.last_message(thread)
+    if not m:
+        return None
+    return {"ts": m["ts"], "preview": " ".join((m["data"].get("text") or "").split())[:140], "event_id": m["id"]}
+
+
+def known_projects() -> list[str]:
+    seen: list[str] = []
+
+    def add(p):
+        k = threads.canonical(p or "")
+        if k and k not in seen:
+            seen.append(k)
+    for r in db.q("SELECT project FROM workers WHERE status NOT IN ('stopped','gone')"):
+        add(r["project"])
+    for k in _paused():
+        add(k)
+    for t in hub.threads_with_events():
+        if t.startswith("project:"):
+            add(t.split(":", 1)[1])
+    return seen
+
+
+def is_known(thread: str) -> bool:
+    if thread == "main":
+        return True
+    if not thread.startswith("project:") or not thread[8:]:
+        return False
+    p = threads.canonical(thread[8:])
+    return p in known_projects() or bool(_worker_rows(p)) or bool(threads.thread_for(p))
+
+
+def thread_obj(thread: str, pending: dict | None = None) -> dict:
+    pending = _pending_by_project() if pending is None else pending
+    if thread == "main":
+        return {"id": "main", "kind": "main", "title": config.NAME, "project": None, "cwd": None, "worker": None,
+                "paused": False, "pending_questions": sum(pending.values()), "last": _last("main")}
+    p = threads.canonical(thread.split(":", 1)[1])
+    w = project_worker(p)
+    rows = _worker_rows(p)
+    if w is not None:
+        wo, cwd = worker_obj(w), w.cwd
+    elif rows:
+        wo, cwd = _row_worker_obj(rows[-1]), rows[-1]["cwd"]
+    else:
+        wo, cwd = None, (_paused().get(p) or {}).get("cwd")
+    return {"id": "project:" + p, "kind": "project", "title": threads.title(p), "project": p,
+            "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": is_paused(p),
+            "pending_questions": pending.get(p, 0), "last": _last("project:" + p)}
+
+
+def thread_list() -> list[dict]:
+    pending = _pending_by_project()
+    projects = [thread_obj("project:" + p, pending) for p in known_projects()]
+
+    def activity(t):
+        ts = hub.last_ts(t["id"])
+        w = project_worker(t["project"])
+        return max(ts, getattr(w, "last_activity", 0) or 0 if w else 0)
+    projects.sort(key=activity, reverse=True)
+    return [thread_obj("main", pending)] + projects
+
+
+# ---------------------------------------------------------------- actions
+def _track(bot, coro) -> asyncio.Task:
+    """Run an app-originated turn in the background; bot.busy() counts it so a deploy never cuts it off."""
+    tasks = bot.__dict__.setdefault("_app_tasks", set())
+    t = asyncio.create_task(coro)
+    tasks.add(t)
+
+    def done(x):
+        tasks.discard(x)
+        if not x.cancelled() and x.exception():
+            log.error("app turn failed: %r", x.exception())
+    t.add_done_callback(done)
+    return t
+
+
+async def brain_turn(key: str, text: str, where: str) -> str:
+    """A brain turn from the app: the reply is events only (never mirrored to Discord)."""
+    from .brain import brain
+    with app_hub.origin("app"):   # the app handler echoed the message already
+        return await brain.handle(key, text, where)
+
+
+def _addressed(text: str) -> bool:
+    from .bot import addressed
+    return addressed(text)
+
+
+async def to_project(bot, project: str, text: str, to: str) -> str:
+    """A message in a project thread: like writing in its Discord thread (the worker gets it, a pending question
+    is answered, a paused project resumes), or to Aetheris with this project as context."""
+    from . import api
+    from .bot import resolve_choice
+    p = threads.canonical(project)
+    w = project_worker(p)
+    if to == "aetheris" or _addressed(text) or (w is None and not is_paused(p)):
+        tid = threads.thread_for(p)
+        key = f"thread:{tid}" if tid else f"project:{p}"
+        where = (f"{MAIN_WHERE}, project thread {threads.title(p)}" + (f" (worker {w.id})" if w else "")
+                 + "; your reply is shown in that thread")
+        return await brain_turn(key, text, where)
+    with app_hub.origin("app"):
+        if is_paused(p):
+            return await bot.resume_project(p, text)
+        pend = db.q("SELECT id, options FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
+        if pend:
+            api.answer_question(pend[-1]["id"], resolve_choice(text, json.loads(pend[-1]["options"] or "[]")))
+            return "answered"
+        await w.send(text)
+        return "sent"
+
+
+# ---------------------------------------------------------------- routes
+def add_routes(app: web.Application, bot) -> None:
+    async def info(_req):
+        from . import voice
+        try:
+            from importlib.metadata import version
+            ver = version("aetheris")
+        except Exception:
+            ver = "0"
+        return web.json_response({"name": config.NAME, "version": ver, "owner": config.OWNER,
+                                  "voice": {"tts": bool(config.VOICE_ENABLED),
+                                            "provider": voice.tts_provider() if config.VOICE_ENABLED else None},
+                                  "discord": bool(config.DISCORD_ENABLED)})
+
+    async def status(_req):
+        from . import availability as av, llm
+        from .workers import manager
+        ws = []
+        for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone') ORDER BY created"):
+            w = manager.get_or_load(r["id"])
+            if w:
+                ws.append(worker_obj(w, project=True))
+        ws += [worker_obj(w, project=True) for w in manager.workers.values() if w.busy
+               and w.id not in {x["id"] for x in ws}]
+        return web.json_response({"availability": av.current().line(), "budget": llm.budget_line(), "workers": ws})
+
+    async def threads_route(_req):
+        return web.json_response({"threads": thread_list()})
+
+    def _thread(req) -> str | None:
+        t = req.match_info["tid"]
+        if t.startswith("project:"):
+            t = "project:" + threads.canonical(t[8:])
+        return t if is_known(t) else None
+
+    async def events(req: web.Request):
+        t = _thread(req)
+        if not t:
+            return err(404, "unknown thread")
+        try:
+            before = int(req.query["before"]) if req.query.get("before") else None
+            limit = int(req.query.get("limit") or 200)
+        except ValueError:
+            return err(422, "before and limit must be integers")
+        evs, more = hub.page(t, before, max(1, min(limit, 500)))
+        return web.json_response({"events": evs, "more": more})
+
+    async def messages(req: web.Request):
+        t = _thread(req)
+        if not t:
+            return err(404, "unknown thread")
+        d = await body(req)
+        if d is None or not isinstance(d.get("text"), str) or not d["text"].strip() or len(d["text"]) > MAX_TEXT:
+            return err(422, "text (non-empty string) required")
+        to = d.get("to") or ("aetheris" if t == "main" else "worker")
+        if to not in ("worker", "aetheris"):
+            return err(422, "to must be worker or aetheris")
+        cid = d.get("client_id")
+        if cid is not None and not isinstance(cid, str):
+            return err(422, "client_id must be a string")
+        if bot is None:
+            return err(503, "not ready")
+        text = d["text"].strip()
+        data = {"role": "user", "text": text, "source": "app"}
+        if cid:
+            data["client_id"] = cid[:200]
+        ev = hub.emit(t, "message", data)
+        if t == "main":
+            _track(bot, brain_turn("main", text, MAIN_WHERE))
+        else:
+            _track(bot, to_project(bot, t[8:], text, to))
+        return web.json_response({"ok": True, "event_id": ev["id"] if ev else None}, status=202)
+
+    async def control(req: web.Request):
+        t = _thread(req)
+        if not t:
+            return err(404, "unknown thread")
+        if t == "main":
+            return err(409, "no controls for main")
+        d = await body(req)
+        action = (d or {}).get("action")
+        if action not in ("interrupt", "stop", "pause", "resume"):
+            return err(422, "action must be interrupt, stop, pause or resume")
+        p = t[8:]
+        if action == "pause":
+            if is_paused(p):
+                return err(409, "already paused")
+            out = await bot.pause_project(p)
+        elif action == "resume":
+            if not is_paused(p):
+                return err(409, "not paused")
+            with app_hub.origin("silent"):
+                out = await bot.resume_project(p)
+        else:
+            w = project_worker(p)
+            if w is None:
+                return err(409, "no worker in this project")
+            if action == "interrupt":
+                if not (w.busy or w.proc_alive()):
+                    return err(409, "the worker is not running")
+                await w.interrupt()
+                out = f"interrupted {w.id}; the session resumes with the next message"
+            else:
+                await w.stop()
+                out = f"{w.id} stopped"
+        db.audit("app", f"control:{action}", f"{p}: {str(out)[:300]}")
+        app_hub.threads_changed()
+        return web.json_response({"ok": True, "text": out})
+
+    async def answer(req: web.Request):
+        from . import api
+        from .bot import resolve_choice
+        qid = req.match_info["qid"]
+        d = await body(req)
+        if d is None or not isinstance(d.get("answer"), str) or not d["answer"].strip():
+            return err(422, "answer (non-empty string) required")
+        r = db.one("SELECT status, options FROM questions WHERE id=?", qid)
+        if not r:
+            return err(404, "unknown question")
+        if r["status"] != "pending" or not api.answer_question(
+                qid, resolve_choice(d["answer"], json.loads(r["options"] or "[]"))):
+            return err(409, "already answered")
+        return web.json_response({"ok": True})
+
+    async def tts(req: web.Request):
+        if not config.VOICE_ENABLED:
+            return err(404, "voice is off")
+        d = await body(req)
+        if d is None or not isinstance(d.get("text"), str) or not d["text"].strip():
+            return err(422, "text required")
+        from . import voice
+        path = await voice.tts(d["text"][:5000], "ogg")
+        try:
+            data = await asyncio.to_thread(lambda: open(path, "rb").read())
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return web.Response(body=data, content_type="audio/ogg")
+
+    async def stream(req: web.Request):
+        since = req.query.get("since") or req.headers.get("Last-Event-ID")
+        try:
+            since_id = int(since) if since not in (None, "") else None
+        except ValueError:
+            return err(422, "since must be an integer")
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
+                                           "X-Accel-Buffering": "no"})
+        sub = hub.subscribe()   # before the replay, so nothing falls between replay and live
+        try:
+            await resp.prepare(req)
+            last = 0
+            if since_id is not None:
+                top = hub.max_id()
+                if hub.count_since(since_id) > app_hub.REPLAY_MAX:
+                    await resp.write(sse({"id": top, "ts": time.time(), "thread": "main",
+                                          "kind": "reset", "data": {}}))
+                    last = top
+                else:
+                    for ev in hub.since(since_id, app_hub.REPLAY_MAX):
+                        await resp.write(sse(ev))
+                        last = ev["id"]
+            while True:
+                ev = await sub.get(PING_S)
+                if sub.dropped:
+                    break
+                if ev is None:
+                    await resp.write(b": ping\n\n")
+                    continue
+                if ev.get("id") is not None and ev["id"] <= last:
+                    continue   # already sent in the replay
+                await resp.write(sse(ev))
+        except ConnectionResetError:
+            pass
+        finally:
+            hub.unsubscribe(sub)
+        return resp
+
+    P = PREFIX
+    app.add_routes([
+        web.get(P + "/info", info), web.get(P + "/status", status), web.get(P + "/threads", threads_route),
+        web.get(P + "/threads/{tid}/events", events), web.post(P + "/threads/{tid}/messages", messages),
+        web.post(P + "/threads/{tid}/control", control), web.post(P + "/questions/{qid}/answer", answer),
+        web.post(P + "/tts", tts), web.get(P + "/stream", stream)])
+
+
+def sse(ev: dict) -> bytes:
+    """One SSE frame. Persisted events carry `id:` (so Last-Event-ID resumes exactly); live ones don't."""
+    head = f"id: {ev['id']}\n" if ev.get("id") is not None else ""
+    return (head + f"event: {ev['kind']}\ndata: {json.dumps(ev, separators=(',', ':'))}\n\n").encode()

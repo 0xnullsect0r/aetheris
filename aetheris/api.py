@@ -1,4 +1,5 @@
-"""Local HTTP API (127.0.0.1 only) used by the workers' MCP server: questions and notes."""
+"""Local HTTP API (127.0.0.1 only) used by the workers' MCP server: questions and notes. The app's routes
+(/app/v1/*, app_api.py) live on the same server with their own token."""
 import asyncio
 import logging
 import os
@@ -7,7 +8,7 @@ import time
 
 from aiohttp import web
 
-from . import config, db, jobs, ssh_access, sunshine as _sun
+from . import app_hub, config, db, jobs, ssh_access, sunshine as _sun
 
 STARTED = time.time()
 
@@ -24,7 +25,20 @@ def answer_question(qid: str, answer: str, by: str = "owner") -> bool:
     ev = _events.get(qid)
     if ev:
         ev.set()
+    _app_question(qid, "question_answered", {"qid": qid, "answer": answer, "by": "owner" if by == "owner" else
+                                             "aetheris"})
     return True
+
+
+def _app_question(qid: str, kind: str, data: dict) -> None:
+    """A question event in its project's app thread and in main (where pending questions are shown too)."""
+    if not app_hub.enabled():
+        return
+    r = db.one("SELECT w.project FROM questions q LEFT JOIN workers w ON w.id = q.worker_id WHERE q.id=?", qid)
+    if r and r["project"]:
+        app_hub.emit(app_hub.project_thread(r["project"]), kind, data)
+    app_hub.emit("main", kind, data)
+    app_hub.threads_changed()
 
 
 def token_ok(headers) -> bool:
@@ -39,6 +53,10 @@ def token_ok(headers) -> bool:
 
 @web.middleware
 async def _auth(request: web.Request, handler):
+    if request.path == "/app" or request.path.startswith("/app/"):
+        from . import app_api   # the app's own Bearer token; the worker token never opens these, nor vice versa
+        denied = app_api.auth_error(request)
+        return denied if denied is not None else await handler(request)
     if config.API_TOKEN and not token_ok(request.headers):
         return web.json_response({"error": "unauthorized"}, status=401)
     return await handler(request)
@@ -56,6 +74,11 @@ def make_app(bot) -> web.Application:
               qid, d.get("worker_id"), d.get("question", ""), __import__("json").dumps(d.get("options") or []),
               d.get("urgency", "normal"), "pending", time.time())
         _events[qid] = asyncio.Event()
+        r = db.one("SELECT project FROM workers WHERE id=?", d.get("worker_id"))
+        _app_question(qid, "question", {"qid": qid, "worker_id": d.get("worker_id"),
+                                        "project": r["project"] if r else None, "question": d.get("question", ""),
+                                        "options": [str(o) for o in d.get("options") or []],
+                                        "urgency": d.get("urgency", "normal")})
         asyncio.create_task(bot.post_question(qid))
         return web.json_response({"id": qid})
 
@@ -76,6 +99,10 @@ def make_app(bot) -> web.Application:
 
     async def notify(req: web.Request):
         d = await req.json()
+        r = db.one("SELECT project FROM workers WHERE id=?", d.get("worker_id"))
+        if r:
+            app_hub.emit(app_hub.project_thread(r["project"]), "notice", {
+                "text": d.get("text", ""), "level": "warn" if d.get("urgency") in ("urgent", "critical") else "info"})
         asyncio.create_task(bot.worker_note(d.get("worker_id"), d.get("text", ""), d.get("urgency", "low")))
         return web.json_response({"ok": True})
 
@@ -155,6 +182,8 @@ def make_app(bot) -> web.Application:
                     web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify),
                     web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
                     web.get("/busy", busy)])
+    from . import app_api
+    app_api.add_routes(app, bot)
     return app
 
 
