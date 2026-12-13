@@ -102,7 +102,8 @@ def make_app(bot) -> web.Application:
         r = db.one("SELECT project FROM workers WHERE id=?", d.get("worker_id"))
         if r:
             app_hub.emit(app_hub.project_thread(r["project"]), "notice", {
-                "text": d.get("text", ""), "level": "warn" if d.get("urgency") in ("urgent", "critical") else "info"})
+                "text": d.get("text", ""), "level": "warn" if d.get("urgency") in ("urgent", "critical") else "info",
+                "source": "worker_note", "urgency": d.get("urgency", "low")})
         asyncio.create_task(bot.worker_note(d.get("worker_id"), d.get("text", ""), d.get("urgency", "low")))
         return web.json_response({"ok": True})
 

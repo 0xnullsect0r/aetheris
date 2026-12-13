@@ -165,7 +165,7 @@ def test_ask_and_answer_emit_question_events():
         await c.post("/notify", json={"worker_id": "w1a2b", "text": "milestone 1 done", "urgency": "low"},
                      headers={"X-Aetheris-Token": WRK})
         n = [e for e in hub.page("project:testproject")[0] if e["kind"] == "notice"][0]["data"]
-        assert n == {"text": "milestone 1 done", "level": "info"}
+        assert n == {"text": "milestone 1 done", "level": "info", "source": "worker_note", "urgency": "low"}
     with_client(go)
 
 
