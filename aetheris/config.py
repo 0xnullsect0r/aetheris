@@ -167,7 +167,7 @@ DEFAULTS: dict = {
                     "notes": ""},
     "recall": {"enabled": True, "remote_export": True, "threads": 4},
     "selfcheck": {"enabled": True, "hour": 3},
-    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris"},
+    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 30},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 

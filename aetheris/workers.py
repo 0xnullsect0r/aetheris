@@ -79,7 +79,7 @@ class Worker:
         self.cwd: str = row["cwd"]
         self.kind: str = row["kind"]
         self.session_id: str = row["session_id"]
-        self.thread_id: int = row["thread_id"]
+        self._thread_id: int | None = row["thread_id"]
         self.task: str = row["task"] or ""
         self.turns: int = row["turns"] or 0
         self.proc: asyncio.subprocess.Process | None = None
@@ -118,6 +118,18 @@ class Worker:
         last = getattr(self, "last_step", "") or ""
         return (f"{getattr(self, 'turn_steps', 0)} steps this turn, last activity {ago} min ago"
                 + (f": {last[:100]}" if last else ""))
+
+    @property
+    def thread_id(self) -> int | None:
+        """The worker's Discord thread, read from the DB (like status), so re-attaching a running worker to another
+        thread takes effect at once, without a restart that would cut its turn off."""
+        r = db.one("SELECT thread_id FROM workers WHERE id=?", self.id)
+        return r["thread_id"] if r else self._thread_id
+
+    @thread_id.setter
+    def thread_id(self, v: int | None) -> None:
+        self._thread_id = v
+        db.ex("UPDATE workers SET thread_id=? WHERE id=?", v, self.id)
 
     @property
     def status(self) -> str:

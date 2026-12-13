@@ -239,6 +239,8 @@ deploy:                            # used by deploy/self-deploy.sh
                                    # restarts itself only when no turn/message/compaction is in flight (never
                                    # mid-turn); if it is still busy then, the restart stays queued in the brain.
   unit: aetheris                   # systemd --user unit the brain restarts itself with
+  wait_for_workers_minutes: 30     # the self-restart also waits this long for worker turns in flight (a restart
+                                   # cuts them off); after that only the brain's own turns block it
 
 storage:                           # one-time renames when upgrading an older install's database
   legacy_renames:

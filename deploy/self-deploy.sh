@@ -17,6 +17,9 @@ cfg() { (cd "$SRC" && "$PY" -m aetheris.config get "$1" 2>/dev/null); }
 VM="${AETHERIS_DEPLOY_TARGET:-$(cfg deploy.target)}"
 API="${AETHERIS_DEPLOY_API_URL:-$(cfg deploy.api_url)}"; API="${API:-http://127.0.0.1:8787}"
 WAIT="${AETHERIS_DEPLOY_WAIT:-$(cfg deploy.wait_seconds)}"; WAIT="${WAIT:-900}"
+WCAP="$(cfg deploy.wait_for_workers_minutes)"; WCAP="${WCAP:-30}"
+# the brain also waits up to WCAP minutes for worker turns: wait at least that long (plus slack) for its restart
+[ "$WAIT" -lt $((WCAP * 60 + 120)) ] && WAIT=$((WCAP * 60 + 120))
 CONF="${AETHERIS_DEPLOY_CONFIG:-$HOME/.config/aetheris/config.yaml}"
 WORKER_COPY="${AETHERIS_WORKER_COPY-$HOME/aetheris}"
 EX="--exclude .venv --exclude .git --exclude __pycache__ --exclude config.yaml --exclude .env"

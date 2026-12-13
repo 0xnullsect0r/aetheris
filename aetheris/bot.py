@@ -685,11 +685,14 @@ class AetherisBot(discord.Client, Sink):
         return {"messages": len(self._inflight),
                 "turns": {k: round(time.time() - t) for k, t in brain.inflight.items()},
                 "compacting": [k for k, t in brain._compacting.items() if not t.done()],
+                "workers": [w.id for w in manager.workers.values() if w.busy],   # worker turns in flight
                 "restart_pending": bool(getattr(self, "_restart_task", None) and not self._restart_task.done())}
 
-    def is_idle(self) -> bool:
+    def is_idle(self, workers_too: bool = False) -> bool:
+        """No brain turn, owner message or compaction in flight (and, with workers_too, no worker turn: a restart
+        cuts a worker's turn off too, its output during the restart is lost)."""
         b = self.busy()
-        return not (b["messages"] or b["turns"] or b["compacting"])
+        return not (b["messages"] or b["turns"] or b["compacting"] or (workers_too and b["workers"]))
 
     def request_restart(self, reason: str, max_wait: float = RESTART_MAX_WAIT) -> dict:
         """Restart this service once nothing is in flight. The idle check and the restart request happen in the
@@ -703,9 +706,12 @@ class AetherisBot(discord.Client, Sink):
 
     async def _restart_when_idle(self, reason: str, max_wait: float):
         start, idle_since = time.time(), None
+        worker_cap = float(config.get("deploy.wait_for_workers_minutes") or 0) * 60
         db.audit("aetheris", "restart_requested", reason[:300])
         while True:
-            if self.is_idle():
+            # worker turns are waited for up to deploy.wait_for_workers_minutes; after that only the brain's own
+            # turns block the restart (the workers are resumed afterwards by the proactive loop)
+            if self.is_idle(workers_too=time.time() - start < worker_cap):
                 idle_since = idle_since or time.time()
                 if time.time() - idle_since >= RESTART_IDLE_SECONDS:
                     # still idle at this instant, and nothing below yields to the loop before systemd stops us
@@ -1124,6 +1130,21 @@ class AetherisBot(discord.Client, Sink):
         except Exception as e:
             log.warning("paused marker on thread %s failed: %s", getattr(t, "id", "?"), e)
 
+    @staticmethod
+    def paused_project_for(project: str, cwd: str) -> str | None:
+        """The paused project this start refers to: same project key, or the same repo (cwd) under another name."""
+        from .workers import norm_cwd
+        ps = db.kv_get("project_state", {}) or {}
+        paused = {k for k, v in ps.items() if (v or {}).get("state") == "paused"}
+        key = threads.canonical(project)
+        if key in paused:
+            return key
+        c = norm_cwd(cwd)
+        for k, info in (db.kv_get("paused_projects", {}) or {}).items():
+            if k in paused and info.get("cwd") and norm_cwd(info["cwd"]) == c:
+                return k
+        return None
+
     async def pause_project(self, project: str, note: str = "") -> str:
         """Paused, first class: the project's workers stop, its thread stays (marked, never archived or deleted),
         resume info is persisted, and the loop leaves it alone until the owner writes in the thread."""
@@ -1436,6 +1457,15 @@ class AetherisBot(discord.Client, Sink):
         from . import proactive
         cwd = config.expand(cwd)
         sessions = proactive.recent_sessions()
+        pk = self.paused_project_for(project, cwd)
+        if pk:
+            # a paused project is RESUMED in its own thread with its saved session, whatever name the new start
+            # uses (root cause of duplicate threads: 'inis-online' started next to paused 'inisonline', same repo)
+            if threads.canonical(project) != pk:
+                al = db.kv_get("project_aliases", {}) or {}
+                al[(project or "").strip().lower()] = pk
+                db.kv_set("project_aliases", al)
+            return await self.resume_project(pk, brief)
         if kind == "builder":
             guard = manager.spawn_guard(cwd, sessions)
             if guard:

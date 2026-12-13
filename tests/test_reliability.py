@@ -370,3 +370,31 @@ if __name__ == "__main__":
         if k.startswith("test_"):
             v()
             print("ok", k)
+
+
+def test_restart_waits_for_worker_turns_up_to_the_cap():
+    """A deploy restart cut off workers mid-turn (their output during the restart was lost): the self-restart now
+    also waits for worker turns, up to deploy.wait_for_workers_minutes, then only for the brain's own turns."""
+    calls = []
+    orig_cmd, orig_idle, orig_get = bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS, bot_mod.config.get
+    bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS = (lambda reason: calls.append(time.time())), 0.2
+    cap = {"v": 0.05}                                  # minutes
+    bot_mod.config.get = lambda k, d=None: cap["v"] if k == "deploy.wait_for_workers_minutes" else orig_get(k, d)
+    b, _ = make_bot(HistChan(1, []))
+    busy_worker = types.SimpleNamespace(id="wbusy", busy=True)
+    orig_workers = dict(bot_mod.manager.workers)
+    bot_mod.manager.workers["wbusy"] = busy_worker
+    try:
+        assert b.busy()["workers"] == ["wbusy"] and b.is_idle() and not b.is_idle(workers_too=True)
+
+        async def go():
+            t0 = time.time()
+            b.request_restart("test", max_wait=20)
+            await asyncio.wait_for(b._restart_task, 15)
+            return time.time() - t0
+        took = asyncio.run(go())
+        assert calls and took >= cap["v"] * 60, took   # waited for the worker until the cap, then restarted
+    finally:
+        bot_mod.manager.workers.clear()
+        bot_mod.manager.workers.update(orig_workers)
+        bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS, bot_mod.config.get = orig_cmd, orig_idle, orig_get

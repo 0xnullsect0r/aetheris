@@ -198,3 +198,55 @@ def test_thread_audit_counts_paused_threads_as_paused_not_orphans():
     a = proactive.Audit()
     proactive.thread_report(a, th)
     assert a.alerts == [] and any("1 paused (Proj-B (paused))" in x for x in a.info)
+
+
+def _resume_spy(b, m):
+    calls = []
+
+    async def fake_send(self, text):
+        calls.append((self.id, self.thread_id, text))
+        self.set_status("running")
+    return calls, fake_send
+
+
+def test_start_under_another_name_for_a_paused_repo_resumes_it_in_its_own_thread():
+    """Live incident: 'inis-online' was started next to the paused 'inisonline' (same repo). It got a NEW thread and
+    a fresh agent. Now the start resumes the paused project: original thread, saved worker and session."""
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    calls, fake_send = _resume_spy(b, m)
+    orig = Worker.send
+    Worker.send = fake_send
+    n = db.one("SELECT COUNT(*) c FROM workers")["c"]
+    try:
+        out = run(Manager(), bot_mod.AetherisBot.open_worker(b, "builder", "proj-x-online", "/tmp/proj-x", "keep going", None))
+    finally:
+        Worker.send = orig
+    assert "session resumed" in out and b.opened == [], out
+    assert calls == [(w.id, 500, "keep going")]                      # the saved worker, in the original thread
+    assert db.one("SELECT COUNT(*) c FROM workers")["c"] == n          # no new agent
+    assert threads.canonical("proj-x-online") == "proj-x"             # the new name now maps to the project
+    assert db.kv_get("project_state")["proj-x"]["state"] == "active" and t.name == "proj-x"
+
+
+def test_same_name_start_of_a_paused_project_resumes_the_saved_session():
+    """Live incident (third project): same name, so the paused thread was reused, but a NEW worker started instead of
+    the saved session, and the project stayed marked paused while it ran."""
+    b, m, w, t = make()
+    run(m, b.pause_project("proj-x"))
+    calls, fake_send = _resume_spy(b, m)
+    orig = Worker.send
+    Worker.send = fake_send
+    try:
+        run(Manager(), bot_mod.AetherisBot.open_worker(b, "builder", "proj-x", "/tmp/proj-x", "resume", None))
+    finally:
+        Worker.send = orig
+    assert calls and calls[0][0] == w.id and db.kv_get("project_state")["proj-x"]["state"] == "active"
+
+
+def test_thread_id_is_read_from_the_db_so_a_live_worker_can_be_reattached():
+    b, m, w, t = make()
+    db.ex("UPDATE workers SET thread_id=777 WHERE id=?", w.id)
+    assert w.thread_id == 777                                           # no restart needed
+    w.thread_id = 500
+    assert db.one("SELECT thread_id FROM workers WHERE id=?", w.id)["thread_id"] == 500
