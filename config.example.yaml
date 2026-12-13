@@ -26,6 +26,8 @@ environment:
     - "Never restart the database server during business hours without asking."
 
 discord:
+  enabled: true                    # false = headless: no Discord at all; the app (below) is the only surface, and
+                                   #   DISCORD_* are not needed (AETHERIS_APP_TOKEN is). Env: AETHERIS_DISCORD=0
   category: Aetheris                 # created on first start, with the channels below
   channels: {projects: projects, audit: audit}  # no general channel: the owner DM is the main chat surface
   voice_channel: "{name} Voice"
@@ -74,6 +76,11 @@ api:                               # the brain's HTTP API, used by the workers' 
   host: 127.0.0.1                  # bind address; anything but loopback requires AETHERIS_API_TOKEN in .env
   port: 8787
   worker_url: ""                   # how workers reach it when they run elsewhere, e.g. http://203.0.113.5:8787
+
+app:                               # the Aetheris app (Android + web): /app/v1/* on the API above, on only when
+                                   #   AETHERIS_APP_TOKEN is set in .env (the app's web server holds the same token)
+  retention_days: 90               # app events (messages, thinking, tool calls) are kept this long
+  stream_thinking: true            # ask the API for summarized thinking so the app can show it while it streams
 
 behaviour:                         # the generic rules, enforced in code where possible
   fact_check: true                 # hard rule: state only what a tool checked this turn; code sends an unchecked

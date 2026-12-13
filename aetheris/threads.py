@@ -52,6 +52,15 @@ def thread_for(project: str) -> int | None:
     return (db.kv_get("project_threads", {}) or {}).get(canonical(project))
 
 
+def project_of_thread(tid: int) -> str | None:
+    """The project key a Discord thread belongs to (kv 'project_threads', else its newest worker's project)."""
+    m = {int(v): k for k, v in (db.kv_get("project_threads", {}) or {}).items() if v}
+    if tid in m:
+        return m[tid]
+    r = db.one("SELECT project FROM workers WHERE thread_id=? ORDER BY created DESC LIMIT 1", tid)
+    return canonical(r["project"]) if r else None
+
+
 def set_thread(project: str, tid: int | None) -> None:
     m = db.kv_get("project_threads", {}) or {}
     key = canonical(project)
