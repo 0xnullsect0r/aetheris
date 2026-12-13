@@ -15,6 +15,7 @@ import contextlib
 import contextvars
 import json
 import logging
+import re
 import time
 
 from . import config, db
@@ -183,6 +184,15 @@ class Hub:
         if before:
             db.ex("DELETE FROM app_events WHERE ts < ?", cutoff)
             log.info("app events: pruned %d older than %s days", before, days)
+        try:   # images only pruned events referred to go too (an image still shown somewhere stays)
+            from . import attachments
+            refs = {m for r in db.q("SELECT data FROM app_events WHERE data LIKE '%att_%'")
+                    for m in re.findall(r"att_[0-9a-f]{16}", r["data"] or "")}
+            gone = attachments.prune(cutoff, refs)
+            if gone:
+                log.info("attachments: pruned %d unreferenced older than %s days", gone, days)
+        except Exception:
+            log.exception("attachment pruning failed")
         return before
 
     # ---------- read ----------
