@@ -26,7 +26,7 @@ class Sink:
     async def worker_tools(self, w: "Worker", lines: list[str]): ...
     async def worker_result(self, w: "Worker", result: str, cost: float): ...
     async def worker_exit(self, w: "Worker", rc: int, err: str): ...
-    async def worker_note(self, w: "Worker", text: str): ...
+    async def worker_system_note(self, w: "Worker", text: str): ...
 
 
 def _tool_line(block: dict) -> str:
@@ -424,7 +424,7 @@ class Worker:
                 + (f"; latest: {'; '.join(x for x in last_tools if x)[:300]}" if last_tools else "")
                 + (f"\nLast message: {texts[-1][:600]}" if texts else ""))
         if new:
-            await manager.sink.worker_note(self, note)
+            await manager.sink.worker_system_note(self, note)
             self.note_step("reconnected: " + (last_tools[-1] if last_tools else "catch-up"), force=True)
         db.audit("aetheris", "orphan_relay", f"{self.id}: re-attached to {path}, catch-up {len(new)} lines")
         # live: follow the log from its current end

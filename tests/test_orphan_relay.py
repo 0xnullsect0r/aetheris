@@ -41,7 +41,7 @@ class Sink:
     async def worker_exit(self, w, rc, err):
         pass
 
-    async def worker_note(self, w, text):
+    async def worker_system_note(self, w, text):
         self.notes.append(text)
 
 
@@ -158,3 +158,14 @@ def test_tick_reattaches_orphans_and_never_resumes_a_relayed_one():
         proactive._resume = orig_resume
     assert any("re-attached the output" in x and "relay-proj" in x for x in a1.actions), a1.actions
     assert any("re-attached after a restart" in x for x in a2.info) and resumed == []
+
+
+def test_bot_has_the_relay_note_and_the_owner_note_as_separate_methods():
+    """Live bug after merging the app backend: two bot methods were both called worker_note (the owner-note one
+    takes urgency), so the relay's catch-up call raised TypeError and killed the relay task."""
+    import inspect
+    from aetheris import bot as bot_mod
+    assert list(inspect.signature(bot_mod.AetherisBot.worker_system_note).parameters) == ["self", "w", "text"]
+    assert "urgency" in inspect.signature(bot_mod.AetherisBot.worker_note).parameters
+    src = inspect.getsource(Worker.relay_orphan)
+    assert "sink.worker_system_note(" in src

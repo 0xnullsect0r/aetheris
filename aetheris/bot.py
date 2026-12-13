@@ -1036,7 +1036,7 @@ class AetherisBot(discord.Client, Sink):
             shown = lines[:10] + ([f"…and {len(lines) - 10} more"] if len(lines) > 10 else [])
             await t.send("\n".join(f"-# {ln}" for ln in shown), silent=True, **QUIET)
 
-    async def worker_note(self, w: Worker, text: str):
+    async def worker_system_note(self, w: Worker, text: str):
         """A system line in the agent's thread (e.g. the catch-up after re-attaching an orphaned worker). Always
         posted, silently: the thread must show that the agent is alive."""
         t = await self.get_thread(w.thread_id) if w.thread_id else None
