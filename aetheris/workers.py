@@ -124,6 +124,8 @@ class Worker:
         self._last_flush = time.time()
         self.extra_dirs: list[str] = []
         self.last_activity = time.time()
+        self.bg_waiting: list[str] = []   # background shells still running between turns (bgprobe)
+        self.bg_checked = 0.0
         self._app: app_stream.WorkerStream | None = None   # the app's view of this worker (app_stream)
 
     def _app_state(self) -> None:
@@ -684,6 +686,9 @@ class Manager:
                 st = w.live_state(sessions)
                 if st == "orphaned":
                     shown.append((r["created"] or 0, w.line(state="running (orphaned by a restart: output lost)")))
+                elif st == "idle" and getattr(w, "bg_waiting", None):
+                    shown.append((r["created"] or 0, w.line(
+                        state="between turns, waiting on background work: " + ", ".join(w.bg_waiting[:3]))))
                 elif st in ("running", "idle"):
                     shown.append((r["created"] or 0, w.line(state=st)))
                 elif st in ("suspended", "unknown") and r["id"] == keep["id"]:
@@ -764,6 +769,8 @@ class Manager:
     async def suspend_idle(self, after_s: int = 1800):
         for w in list(self.workers.values()):
             if w.proc and w.proc.returncode is None and not w.busy and time.time() - w.last_activity > after_s:
+                if getattr(w, "bg_waiting", None):
+                    continue   # waiting on background work (a build, a CI watch): suspending would kill it
                 await w.suspend()
 
     async def stop_all(self):

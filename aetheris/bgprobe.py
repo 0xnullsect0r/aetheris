@@ -1,0 +1,144 @@
+"""Background work of idle workers: a worker whose turn ended may still be waiting on shells it started in the
+background (a CI watch, a build, a sleep/poll loop). Those are `bash -c source ~/.claude/shell-snapshots/...`
+children of its `claude` process on the worker host. Between turns they mean "working in background", not idle;
+and an idle-suspend must not kill them.
+
+One `ps` on the worker host every PROBE_S (only while some worker is up between turns); each worker gets
+`bg_waiting` (one short name per background shell, e.g. "gh run", "cargo test") and `bg_checked`."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import time
+
+from . import config
+
+log = logging.getLogger("aetheris.bgprobe")
+
+PROBE_S = 20
+RECENT_S = 180          # activity this recent counts as "background" too (between turns of a busy agent)
+_SNAPSHOT = "/.claude/shell-snapshots/snapshot-"
+_UUID = re.compile(r"^[0-9a-fA-F-]{16,}$")
+_PS = ["ps", "-eo", "pid=,ppid=,args=", "-ww"]
+
+
+def _base(tok: str) -> str:
+    return os.path.basename(tok.strip("'\""))
+
+
+def short_name(args: str) -> str:
+    """'/usr/bin/gh run watch 123 --exit-status' -> 'gh run'; 'cargo test -q' -> 'cargo test'; 'sleep 30' -> 'sleep'."""
+    toks = args.split()
+    if not toks:
+        return "shell"
+    i = 0
+    while i < len(toks) - 1 and (toks[i] in ("env", "nice", "timeout", "nohup", "stdbuf") or "=" in toks[i]
+                                 or re.fullmatch(r"-\S+|\d+[smh]?", toks[i])):
+        i += 1
+    name = _base(toks[i])
+    if name in ("python", "python3", "node", "bash", "sh") and i + 1 < len(toks) and not toks[i + 1].startswith("-"):
+        return f"{name} {_base(toks[i + 1])}"[:40]
+    if name in ("sleep", "tail", "watch"):
+        return name
+    nxt = toks[i + 1] if i + 1 < len(toks) else ""
+    if nxt and re.fullmatch(r"[A-Za-z][A-Za-z0-9_:-]{1,24}", nxt):
+        return f"{name} {nxt}"[:40]
+    return name[:40]
+
+
+def parse_ps(text: str) -> dict[str, list[str]]:
+    """`ps -eo pid=,ppid=,args=` output -> {claude session id: [short name per background shell]} for every
+    claude process (sessions without background shells map to [])."""
+    procs: dict[int, tuple[int, str]] = {}
+    for line in text.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        procs[int(parts[0])] = (int(parts[1]), parts[2])
+    kids: dict[int, list[int]] = {}
+    for pid, (ppid, _) in procs.items():
+        kids.setdefault(ppid, []).append(pid)
+    out: dict[str, list[str]] = {}
+    for pid, (_, args) in procs.items():
+        toks = args.split()
+        if not toks or _base(toks[0]) != "claude":
+            continue
+        sid = next((toks[j + 1] for j, t in enumerate(toks[:-1]) if t in ("--resume", "--session-id", "-r")
+                    and _UUID.match(toks[j + 1])), None)
+        if not sid:
+            continue
+        names = []
+        for c in sorted(kids.get(pid, [])):
+            if _SNAPSHOT not in procs[c][1]:
+                continue
+            gk = sorted(kids.get(c, []))
+            names.append(short_name(procs[gk[0]][1]) if gk else "shell")
+        out[sid] = names
+    return out
+
+
+async def run_ps() -> str | None:
+    if config.WORKER_HOST:
+        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", config.WORKER_HOST, " ".join(_PS)]
+    else:
+        argv = _PS
+    try:
+        p = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(p.communicate(), 20)
+    except Exception as e:
+        log.debug("ps on the worker host failed: %r", e)
+        return None
+    return out.decode(errors="replace") if p.returncode == 0 else None
+
+
+def apply(workers, found: dict[str, list[str]], now: float | None = None) -> list:
+    """Store each worker's background shells -> the workers whose list changed."""
+    now = now or time.time()
+    changed = []
+    for w in workers:
+        new = list(found.get(w.session_id, [])) if not w.busy else []
+        if new != getattr(w, "bg_waiting", []):
+            changed.append(w)
+        w.bg_waiting = new
+        w.bg_checked = now
+    return changed
+
+
+async def probe_once(manager) -> None:
+    up = [w for w in list(manager.workers.values()) if w.proc_alive()]
+    if not any(not w.busy for w in up):
+        for w in apply(up, {}):
+            w._app_state()
+        return
+    text = await run_ps()
+    if text is None:
+        return
+    for w in apply(up, parse_ps(text)):
+        w._app_state()
+
+
+async def loop(manager) -> None:
+    """Forever: probe, and re-announce state when a worker's recent-activity window closes."""
+    while True:
+        try:
+            await probe_once(manager)
+            now = time.time()
+            for w in list(manager.workers.values()):
+                la = getattr(w, "last_activity", 0) or 0
+                if w.proc_alive() and not w.busy and RECENT_S <= now - la < RECENT_S + PROBE_S + 1:
+                    w._app_state()
+        except Exception:
+            log.exception("background probe failed")
+        await asyncio.sleep(PROBE_S)
+
+
+_task: asyncio.Task | None = None
+
+
+def start(manager) -> None:
+    global _task
+    if _task is None or _task.done():
+        _task = asyncio.create_task(loop(manager))

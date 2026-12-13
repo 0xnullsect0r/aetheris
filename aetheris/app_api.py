@@ -68,7 +68,8 @@ def worker_obj(w, project: bool = False) -> dict:
     r = db.one("SELECT turns, task FROM workers WHERE id=?", w.id)
     st = app_stream.worker_state(w)
     o = {"id": w.id, "kind": w.kind, "state": st, "turns": (r["turns"] if r else w.turns) or 0,
-         "steps": getattr(w, "steps", 0) or 0, "activity": w.activity() if st == "running" else "",
+         "steps": getattr(w, "steps", 0) or 0, "activity": app_stream.state_activity(w, st),
+         "background": app_stream.background_obj(w), "last_activity": getattr(w, "last_activity", 0) or 0,
          "task": (r["task"] if r else w.task) or ""}
     if project:
         o["project"] = w.project
@@ -79,7 +80,8 @@ def _row_worker_obj(r) -> dict:
     st = r["status"] if r["status"] in ("exited", "new") else ("stopped" if r["status"] in ("stopped", "gone")
                                                                else "suspended")
     return {"id": r["id"], "kind": r["kind"], "state": st, "turns": r["turns"] or 0, "steps": r["steps"] or 0,
-            "activity": "", "task": r["task"] or ""}
+            "activity": "", "background": {"jobs": 0, "waiting_on": []},
+            "last_activity": (r["last_activity"] if "last_activity" in r.keys() else 0) or 0, "task": r["task"] or ""}
 
 
 def title(project: str) -> str:

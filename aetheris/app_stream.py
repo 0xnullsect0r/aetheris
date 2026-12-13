@@ -205,10 +205,15 @@ def brain_input(key: str, text: str, where: str) -> str | None:
 
 # ---------------------------------------------------------------- workers
 def worker_state(w) -> str:
-    """running (turn in flight) · idle (process up) · suspended (no process, resumes) · exited · stopped · new."""
+    """running (turn in flight) · background (process up between turns, but background shells still run or it
+    was active in the last bgprobe.RECENT_S) · idle (process up, nothing in flight) · suspended (no process,
+    resumes) · exited · stopped · new."""
     if getattr(w, "busy", False):
         return "running"
     if w.proc_alive():
+        from . import bgprobe
+        if getattr(w, "bg_waiting", None) or time.time() - (getattr(w, "last_activity", 0) or 0) < bgprobe.RECENT_S:
+            return "background"
         return "idle"
     st = w.status
     if st in ("stopped", "gone"):
@@ -360,12 +365,42 @@ class WorkerStream:
             st = worker_state(self.w)
         except Exception:
             return
-        if st == self.state:
+        key = (st, tuple(getattr(self.w, "bg_waiting", None) or []))
+        if key == getattr(self, "_state_key", None):
             return
+        self._state_key = key
         self.state = st
         emit(self.thread, "worker_state", {"worker_id": self.w.id, "project": self.w.project, "state": st,
-                                           "activity": self.w.activity()})
+                                           "activity": state_activity(self.w, st),
+                                           "background": background_obj(self.w),
+                                           "last_activity": getattr(self.w, "last_activity", 0) or 0})
         threads_changed()
+
+
+def background_obj(w) -> dict:
+    return {"jobs": len(getattr(w, "bg_waiting", None) or []), "waiting_on": _uniq(getattr(w, "bg_waiting", None) or [])[:3]}
+
+
+def _uniq(xs: list[str]) -> list[str]:
+    out: list[str] = []
+    for x in xs:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def state_activity(w, st: str) -> str:
+    """The one-line 'what is it doing' for a state: the turn's activity while running; for background what it
+    waits on (or how recently it was active)."""
+    if st == "running":
+        return w.activity()
+    if st == "background":
+        waits = _uniq(getattr(w, "bg_waiting", None) or [])
+        if waits:
+            return "Waiting on " + ", ".join(waits[:3])
+        mins = int((time.time() - (getattr(w, "last_activity", 0) or time.time())) / 60)
+        return "Active just now" if mins < 1 else f"Active {mins} min ago"
+    return ""
 
 
 def worker_stream(w) -> WorkerStream | None:

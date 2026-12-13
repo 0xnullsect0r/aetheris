@@ -225,4 +225,7 @@ async def start(bot) -> web.AppRunner:
     site = web.TCPSite(runner, config.API_HOST, config.API_PORT)
     await site.start()
     log.info("api on %s:%s", config.API_HOST, config.API_PORT)
+    from . import bgprobe
+    from .workers import manager
+    bgprobe.start(manager)
     return runner

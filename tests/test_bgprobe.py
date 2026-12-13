@@ -1,0 +1,102 @@
+"""Background work between turns: parse the worker host's ps, worker_state 'background', no idle-suspend."""
+import asyncio
+import time
+import types
+
+from tests import _setup  # noqa: F401
+from aetheris import app_stream, bgprobe
+
+SID = "5c3974d1-7c54-4c85-a29f-13382c3e58f2"
+PS = f"""\
+  100     1 /usr/bin/claude -p --output-format stream-json --resume {SID} --mcp-config /tmp/x.json
+  101   100 /home/me/aetheris/.venv/bin/python -m aetheris.worker_mcp
+  102   100 /bin/bash -c source /home/me/.claude/shell-snapshots/snapshot-bash-1-a.sh 2>/dev/null || true && eval 'gh run watch 1'
+  103   102 /usr/bin/gh run watch 49169187919 --exit-status
+  104   100 /bin/bash -c source /home/me/.claude/shell-snapshots/snapshot-bash-1-a.sh 2>/dev/null || true && eval 'cargo test'
+  105   104 cargo test -q -p my-crate
+  106   100 /bin/bash -c source /home/me/.claude/shell-snapshots/snapshot-bash-1-a.sh && while :; do sleep 30; done
+  200     1 claude --session-id 11111111-2222-3333-4444-555555555555
+  300     1 /usr/bin/vim notes
+"""
+
+
+def test_parse_ps_finds_background_shells_per_session():
+    got = bgprobe.parse_ps(PS)
+    assert got[SID] == ["gh run", "cargo test", "shell"]
+    assert got["11111111-2222-3333-4444-555555555555"] == []
+    assert len(got) == 2
+
+
+def test_short_names():
+    assert bgprobe.short_name("sleep 30") == "sleep"
+    assert bgprobe.short_name("timeout 600 ./gradlew assembleRelease") == "gradlew assembleRelease"
+    assert bgprobe.short_name("python3 /tmp/poll.py --x") == "python3 poll.py"
+    assert bgprobe.short_name("") == "shell"
+
+
+class W:
+    def __init__(self, alive=True, busy=False, la=0.0, sid=SID):
+        self.id, self.project, self.session_id = "w1", "p", sid
+        self.busy, self._alive, self.last_activity = busy, alive, la
+        self.bg_waiting, self.status, self.steps, self.turns = [], "idle", 0, 0
+        self.announced = 0
+
+    def proc_alive(self):
+        return self._alive
+
+    def activity(self):
+        return "3 steps this turn"
+
+    def _app_state(self):
+        self.announced += 1
+
+
+def test_worker_state_background_vs_idle():
+    w = W(la=time.time() - 3600)
+    assert app_stream.worker_state(w) == "idle"
+    w.bg_waiting = ["gh run", "gh run"]
+    assert app_stream.worker_state(w) == "background"
+    assert app_stream.state_activity(w, "background") == "Waiting on gh run"
+    assert app_stream.background_obj(w) == {"jobs": 2, "waiting_on": ["gh run"]}
+    w.bg_waiting = []
+    w.last_activity = time.time() - 30
+    assert app_stream.worker_state(w) == "background"
+    assert app_stream.state_activity(w, "background") == "Active just now"
+    w.busy = True
+    assert app_stream.worker_state(w) == "running"
+    assert app_stream.worker_state(W(alive=False)) in ("suspended", "exited", "new", "stopped")
+
+
+def test_apply_and_probe_announce_changes(monkeypatch):
+    w = W(la=0)
+    mgr = types.SimpleNamespace(workers={"w1": w})
+
+    async def fake_ps():
+        return PS
+    monkeypatch.setattr(bgprobe, "run_ps", fake_ps)
+    asyncio.run(bgprobe.probe_once(mgr))
+    assert w.bg_waiting == ["gh run", "cargo test", "shell"] and w.announced == 1
+    asyncio.run(bgprobe.probe_once(mgr))
+    assert w.announced == 1          # unchanged: no event
+    w.busy = True                    # a turn runs: background list cleared without a ps
+    asyncio.run(bgprobe.probe_once(mgr))
+    assert w.bg_waiting == [] and w.announced == 2
+
+
+def test_idle_suspend_spares_background_work():
+    from aetheris.workers import Manager
+    m = Manager()
+    w = W(la=0)
+    w.proc = types.SimpleNamespace(returncode=None)
+    w.bg_waiting = ["gh run"]
+    hit = []
+
+    async def suspend():
+        hit.append(1)
+    w.suspend = suspend
+    m.workers = {"w1": w}
+    asyncio.run(m.suspend_idle(60))
+    assert hit == []
+    w.bg_waiting = []
+    asyncio.run(m.suspend_idle(60))
+    assert hit == [1]
