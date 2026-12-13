@@ -414,7 +414,7 @@ def test_worker_wait_never_uses_the_whole_restart_window():
     bot_mod.manager.workers["wbusy"] = types.SimpleNamespace(id="wbusy", busy=True)   # busy forever
     try:
         async def go():
-            b.request_restart("test", max_wait=1.0)          # cap would be 60 min; window is 1 s
+            b.request_restart("test", max_wait=3.0)          # cap would be 60 min; window is 3 s
             await asyncio.wait_for(b._restart_task, 5)
         asyncio.run(go())
         assert calls == [1]
