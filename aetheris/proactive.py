@@ -976,8 +976,8 @@ async def tick(bot, use_llm: bool = True) -> Audit:
                 out, note = "", f"brain step failed: {type(e).__name__}: {e}"[:300]
             if not judged and not note:
                 note = "brain step failed (main conversation error)"
-            if out and not out.upper().startswith("NOTHING"):
-                digest = out
+            if judged and out and not out.upper().startswith("NOTHING"):
+                digest = out   # never a failed turn's error text (live: 'budget spent' every 3 min)
     if judged:
         note_nags(a.nag_ids)
     elif a.review and use_llm and not a.deferred:
@@ -1001,7 +1001,8 @@ async def tick(bot, use_llm: bool = True) -> Audit:
         if last.get("text") != digest or time.time() - last.get("ts", 0) > DIGEST_REPEAT_S:
             sent = await bot.deliver(digest, "normal") or []
             ids = [str(getattr(m, "id", "")) for m in sent if getattr(m, "id", None)]
-            if ids:  # only a confirmed Discord message counts as sent (a failed send is retried next tick)
+            to_app = any(getattr(m, "app_event", None) is not None or type(m).__name__ == "AppSent" for m in sent)
+            if ids or to_app:  # a confirmed Discord message or app delivery counts as sent (else retried next tick)
                 db.kv_set("proactive_last_digest", {"text": digest, "ts": time.time()})
             note += f"; digest {'delivered, discord ids ' + ','.join(ids) if ids else 'NOT delivered (no message id)'}"
             try:
