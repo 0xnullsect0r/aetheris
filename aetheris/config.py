@@ -43,6 +43,9 @@ DEFAULTS: dict = {
     "environment": {"description": "", "standing_rules": []},
     "discord": {
         "enabled": True,               # false = headless: no Discord at all, the app is the only surface
+        "mode": "full",                # reply_only = the app is the main channel: Discord DMs only answer the owner's
+                                       # own DMs; no proactive DM, no project threads, no Aetheris channels
+        "cleanup_extra_channels": [],  # archive action=discord_cleanup also removes these channel names (bridges)
         "category": "Aetheris",
         "channels": {"projects": "projects", "audit": "audit"},  # the owner DM is the main chat surface
         "voice_channel": "Aetheris Voice",

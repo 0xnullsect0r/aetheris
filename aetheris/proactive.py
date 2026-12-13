@@ -914,7 +914,8 @@ async def tick(bot, use_llm: bool = True) -> Audit:
     from .workers import manager
     a = await audit(manager)
     digest, judged, note = "", False, ""
-    if hasattr(bot, "ensure_agent_threads"):  # standing rule: every active agent has its own thread
+    from .bot import reply_only as _reply_only
+    if hasattr(bot, "ensure_agent_threads") and not _reply_only():  # every active agent has its own thread
         try:
             thread_report(a, await bot.ensure_agent_threads(recent_sessions()))
         except Exception:
@@ -935,7 +936,7 @@ async def tick(bot, use_llm: bool = True) -> Audit:
                 await bot.post_progress(w)
             except Exception:
                 log.debug("progress note failed", exc_info=True)
-    if hasattr(bot, "sweep_owner_threads"):  # Discord hides threads the owner is not a member of
+    if hasattr(bot, "sweep_owner_threads") and not _reply_only():  # Discord hides non-member threads
         try:
             for name in await bot.sweep_owner_threads():
                 a.actions.append(f"added the owner to the {name} thread (it was hidden from them)")

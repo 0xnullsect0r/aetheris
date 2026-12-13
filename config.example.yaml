@@ -26,6 +26,10 @@ environment:
     - "Never restart the database server during business hours without asking."
 
 discord:
+  mode: full                       # reply_only: the Aetheris app is the main channel. Discord DMs only answer your
+                                   # own DM messages; notifications, digests and loop messages go to the app; no project
+                                   # threads or Aetheris channels (run archive action=discord_cleanup once to remove them)
+  cleanup_extra_channels: []       # extra (bridge) channel names discord_cleanup removes from the Aetheris server
   enabled: true                    # false = headless: no Discord at all; the app (below) is the only surface, and
                                    #   DISCORD_* are not needed (AETHERIS_APP_TOKEN is). Env: AETHERIS_DISCORD=0
   category: Aetheris                 # created on first start, with the channels below

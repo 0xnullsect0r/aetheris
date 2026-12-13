@@ -66,6 +66,22 @@ def _systemd_restart(reason: str) -> None:
 
 RESTART_CMD = _systemd_restart
 
+
+def reply_only() -> bool:
+    """discord.mode: reply_only = the app is the main channel: Discord is a reply-only backup (DM answers to the
+    owner's own DM messages), no proactive DM, no project threads, no Aetheris channels."""
+    return (config.get("discord.mode") or "full") == "reply_only"
+
+
+class AppSent:
+    """A delivery that went to the app (reply_only mode): what deliver() returns instead of Discord messages."""
+    def __init__(self, ev):
+        self.id = None
+        self.app_event = ev
+
+    def __bool__(self):
+        return True
+
 # a worker note that reports a milestone or a finished piece of work (always reaches the main conversation)
 MILESTONE_RX = re.compile(r"\b(?:milestone|released?|shipped|published|live (?:on|at)|deployed|launched|"
                           r"done|DONE|finished|completed?|ready (?:for|on|to)|v\d+\.\d+(?:\.\d+)?)\b", re.I)
@@ -405,6 +421,9 @@ class AetherisBot(discord.Client, Sink):
         await self.community.on_guild_join(guild)
 
     async def _ensure_channels(self):
+        if reply_only():   # no #projects / #audit / voice channel: nothing is created (or recreated)
+            self.ch = {}
+            return
         g = self.get_guild(config.DISCORD_GUILD_ID)
         if not g:
             log.error("guild %s not found", config.DISCORD_GUILD_ID)
@@ -580,6 +599,8 @@ class AetherisBot(discord.Client, Sink):
         """-> (thread or None, gone). gone=True only when Discord says it does not exist (404); a transient
         failure returns (None, False) and must never lead to creating a replacement thread. Archived threads are
         unarchived (the canonical thread is reused, never duplicated)."""
+        if reply_only():
+            return None, False
         t = self.get_channel(tid)
         if t is None:
             try:
@@ -597,6 +618,8 @@ class AetherisBot(discord.Client, Sink):
         return t, False
 
     async def get_thread(self, tid: int):
+        if reply_only():   # no Discord threads: every post that would go to one is skipped (the app shows it)
+            return None
         t = self.get_channel(tid)
         if t is None:
             try:
@@ -1087,6 +1110,8 @@ class AetherisBot(discord.Client, Sink):
     async def worker_thread(self, w: Worker | None, recreate: bool = True):
         """The worker's project thread, or None. A thread that was deleted (or can't be fetched) is recreated
         in #projects when possible, so links are never dead; on any failure the caller simply omits the link."""
+        if reply_only():   # workers run without Discord threads; their output is in the app
+            return None
         if not w:
             return None
         t = await self.get_thread(w.thread_id) if w.thread_id else None
@@ -1119,6 +1144,8 @@ class AetherisBot(discord.Client, Sink):
 
     async def _project_thread(self, project: str, label: str):
         """The project's live thread, created silently (no mention) if it has none. -> (thread, created)."""
+        if reply_only():
+            return None, False
         tid = threads.thread_for(project)
         if tid:
             t, gone = await self.fetch_thread(tid)
@@ -1365,6 +1392,8 @@ class AetherisBot(discord.Client, Sink):
         thread NAME (the owner only knows threads, not worker ids, tmux or process names)."""
         out = {"created": [], "with_agent": [], "no_agent": [], "waiting": [], "paused": [], "should_archive": [],
                "duplicates": []}
+        if reply_only():   # the thread-per-agent rule is off: agents live in the app
+            return out
         if not self.chan("projects"):
             return out
         covered: dict[int, str] = {}
@@ -1669,10 +1698,72 @@ class AetherisBot(discord.Client, Sink):
                f"ERROR: {kind} {w.id} was launched but is NOT running: {detail}")
         return out + (f"; retired superseded {', '.join(retired)}" if retired else "")
 
+    async def discord_cleanup(self, confirm: bool = False) -> str:
+        """One-time move off Discord (the app is the main channel): every thread and channel Aetheris made in its own
+        server (the Aetheris category: #projects and its threads, #audit, the voice channel) plus bridge channels
+        (topic '[bridge]' or discord.cleanup_extra_channels) is saved to the archive (full transcript) and then
+        deleted. Workers keep running, without threads. Never touches the DM, other servers (e.g. the watched
+        community), the server itself or the bot account. confirm=False lists what would go."""
+        g = self.get_guild(config.DISCORD_GUILD_ID)
+        if g is None:
+            return "ERROR: the Aetheris server is not reachable"
+        known = db.kv_get("channels", {}) or {}
+        cat = discord.utils.get(g.categories, name=CATEGORY)
+        if cat is None:
+            prev = next((c for c in (g.get_channel(int(known.get(k) or 0)) for k in ("projects", "audit"))
+                         if c is not None), None)
+            cat = getattr(prev, "category", None)
+        extra = {str(x).lower().lstrip("#") for x in config.get("discord.cleanup_extra_channels") or []}
+        chans = [c for c in g.channels if not isinstance(c, discord.CategoryChannel) and (
+            (cat is not None and c.category_id == cat.id) or c.name.lower() in extra or
+            (getattr(c, "topic", None) or "").startswith("[bridge]"))]
+        ids = {c.id for c in chans}
+        found: dict[int, object] = {}
+        for t in await g.active_threads():
+            if t.parent_id in ids:
+                found[t.id] = t
+        for c in chans:
+            if isinstance(c, discord.TextChannel):
+                async for t in c.archived_threads(limit=None):
+                    found.setdefault(t.id, t)
+        plan = ([f"thread '{t.name}' ({t.id})" for t in found.values()] +
+                [f"channel #{c.name} ({c.id}, {c.type})" for c in chans] +
+                ([f"category {cat.name} ({cat.id})"] if cat is not None else []))
+        if not confirm:
+            return ("Dry run. These would be archived (full transcript) and deleted; the DM, other servers, the "
+                    "server and the bot stay. Run again with query=confirm.\n" + "\n".join(f"- {x}" for x in plan))
+        done, failed = [], []
+        for t in list(found.values()) + [c for c in chans if isinstance(c, discord.TextChannel)]:
+            try:
+                path = await threads.archive_thread(t, project=None if t in found.values() else f"channel-{t.name}",
+                                                    delete=False, note="moved off Discord: the app is the channel")
+                await t.delete(reason="moved off Discord: the Aetheris app is the main channel")
+                db.ex("UPDATE workers SET thread_id=NULL WHERE thread_id=?", t.id)   # workers keep running
+                threads.forget_thread(t.id)
+                db.audit("aetheris", "discord_cleanup", f"archived and deleted {t.name} ({t.id}) -> {path}")
+                done.append(f"{t.name} -> {path}")
+            except Exception as e:
+                failed.append(f"{getattr(t, 'name', '?')}: {e!r}"[:200])
+        for c in [c for c in chans if not isinstance(c, discord.TextChannel)] + ([cat] if cat is not None else []):
+            try:
+                await c.delete(reason="moved off Discord: the Aetheris app is the main channel")
+                db.audit("aetheris", "discord_cleanup", f"deleted {c.name} ({c.id})")
+                done.append(f"{c.name} (deleted)")
+            except Exception as e:
+                failed.append(f"{c.name}: {e!r}"[:200])
+        db.kv_set("channels", {})
+        db.kv_set("project_threads", {})
+        db.kv_set("open_threads", [])
+        self.ch = {}
+        return (f"archived and deleted {len(done)}:\n" + "\n".join(f"- {x}" for x in done)
+                + (f"\nFAILED {len(failed)}:\n" + "\n".join(f"- {x}" for x in failed) if failed else ""))
+
     async def sweep_owner_threads(self) -> list[str]:
         """Add the owner (silently: a member add, never a mention) to every live project/worker thread: all active
         threads under #projects plus any active thread a project or worker record points at. Archived threads
         are left archived (adding a member would wake them). -> names of threads the owner was added to now."""
+        if reply_only():
+            return []
         pc = self.chan("projects")
         guild = getattr(pc, "guild", None) or next(iter(getattr(self, "guilds", []) or []), None)
         if guild is None:
@@ -1751,7 +1842,10 @@ class AetherisBot(discord.Client, Sink):
             db.audit("aetheris", "deliver:queue", "held for later (not sent): " + text[:480])
             db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)", text, urgency, thread_id, time.time())
             return []
-        self.app_deliver(text, urgency, thread_id)
+        ev = self.app_deliver(text, urgency, thread_id)
+        if reply_only():   # proactive messages go to the app only; Discord DMs only answer the owner's own DMs
+            db.audit("aetheris", "deliver:app", f"{route}: {text[:470]}")
+            return [AppSent(ev)]
         sent: list = []
         if route == "post":  # no ping: the project thread, else a silent DM
             if skip_post:
@@ -2086,6 +2180,8 @@ class AetherisBot(discord.Client, Sink):
         Never touches a project that is paused or active (project state 'waiting'/'active'), or one with an open
         (not stopped) worker not marked done. Root cause of two lost project threads: pausing stopped all
         their workers, which made them look finished, and auto-archive deleted them a minute later."""
+        if reply_only():
+            return
         ps = db.kv_get("project_state", {}) or {}
         for t in await self.project_threads():
             if getattr(t, "archived", False):

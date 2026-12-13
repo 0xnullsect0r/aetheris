@@ -220,9 +220,12 @@ TOOLS = [
         "come in pages, pass offset from the hit or page footer) | thread (thread_id: save a project thread's "
         "transcript and delete it; quiet threads are archived automatically, use this when asked or a project "
         "is done) | selfcheck (self-correction audit: every time you admitted a failure since since=YYYY-MM-DD (null = "
-        "since the last run), grouped by root-cause pattern, with escalations; runs nightly by itself). Compaction summaries name their verbatim history as 'full transcript: <file>'. Unused fields null."),
+        "since the last run), grouped by root-cause pattern, with escalations; runs nightly by itself) | discord_cleanup "
+        "(one-time move off Discord: archives every Aetheris thread/channel transcript and deletes them; query=confirm "
+        "to do it, otherwise a dry-run list; never the DM, other servers, the server or the bot). Compaction summaries name their verbatim history as 'full transcript: <file>'. Unused fields null."),
      "input_schema": {"type": "object", "additionalProperties": False,
-        "properties": {"action": {"type": "string", "enum": ["ask", "search", "read", "thread", "selfcheck"]},
+        "properties": {"action": {"type": "string", "enum": ["ask", "search", "read", "thread", "selfcheck",
+                                                             "discord_cleanup"]},
                        "query": NSTR, "file": NSTR, "offset": NINT, "thread_id": NINT,
                        "source": NSTR, "since": NSTR, "until": NSTR, "agent": NSTR, "thread": NSTR, "limit": NINT},
         "required": ["action"]}},
@@ -380,6 +383,8 @@ def _g_archive(i):
         return "archive_thread", {"thread_id": i.get("thread_id")}
     if i.get("action") == "selfcheck":
         return "selfcheck", {"since": i.get("since")}
+    if i.get("action") == "discord_cleanup":
+        return "discord_cleanup", {"confirm": (i.get("query") or "").strip().lower() == "confirm"}
     if i.get("action") == "read":
         return "archive_search", {"query": "", "file": i.get("file"), "offset": i.get("offset") or 0}
     return "archive_search", {"query": i.get("query") or "", "file": None}
@@ -1164,6 +1169,8 @@ class Brain:
             threads.open_thread(tid, inp["on"])
             return f"thread {tid} " + ("opened: worker output is shown there" if inp["on"] else
                                        "closed: worker output stays in the transcript")
+        if name == "discord_cleanup":
+            return await self.bot.discord_cleanup(bool(inp.get("confirm")))
         if name == "selfcheck":
             import datetime as _dt
             since = None
@@ -1177,6 +1184,8 @@ class Brain:
                                               inp["urgency"])
                 return "handed to the main conversation (it tells the owner in its own words)"
             sent = await self.bot.deliver(inp["text"], inp["urgency"])
+            if sent and all(getattr(m, "app_event", None) is not None or type(m).__name__ == "AppSent" for m in sent):
+                return "delivered to the Aetheris app (Discord is reply-only)"
             ids = [str(m.id) for m in sent or [] if getattr(m, "id", None)]
             if ids:
                 return f"delivered: Discord message id(s) {', '.join(ids)}"

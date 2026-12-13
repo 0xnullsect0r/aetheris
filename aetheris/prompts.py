@@ -129,6 +129,15 @@ TAIL = """
 - API budget is capped and shown in <context>; be economical (workers are on the subscription, you are not)."""
 
 
+APP_CHANNEL_RULE = """
+
+Channels (this overrides anything above about Discord threads or DMs)
+- The {name} app is {owner_possessive} main channel. Everything you send proactively (notify, digests, reports,
+  worker news) goes to the app; Discord is only a reply-only backup: a Discord DM is answered there only when
+  {owner} wrote that DM.
+- There are no Discord project threads any more: agents run without threads and their activity is in the app.
+  Ignore every rule about creating, renaming, auditing or verifying threads; never create a channel or thread."""
+
 ANSWER_RULE = """
 
 Hard rule: answer {owner}'s questions first and completely
@@ -189,6 +198,8 @@ def system_prompt() -> str:
         parts.append(_r(COMMUNITY, cname=g("community_watch.name"), cdesc=_r(g("community_watch.description")),
                         cproject=g("community_watch.project") or g("community_watch.repo")))
     parts.append(_r(TAIL))
+    if (g("discord.mode") or "full") == "reply_only":
+        parts.append(_r(APP_CHANNEL_RULE))
     if g("behaviour.answer_questions") is not False:
         parts.append(_r(ANSWER_RULE))
     if g("behaviour.fact_check") is not False:
