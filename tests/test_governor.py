@@ -22,7 +22,7 @@ def setup(enabled=True, **gov):
     config.C["governor"] = {"enabled": enabled, "refresh_minutes": 10, "burst_points": 5,
                             "thresholds": {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85},
                             "policies": {}, "priority_projects": [], **gov}
-    for k in (G.KV_USAGE, G.KV_QUEUE, G.KV_OVERRIDES, G.KV_TOLD, G.KV_PRIORITY, G.KV_ASKED):
+    for k in (G.KV_USAGE, G.KV_QUEUE, G.KV_OVERRIDES, G.KV_TOLD, G.KV_PRIORITY, G.KV_ASKED, G.KV_PAUSED):
         db.kv_set(k, None)
     G.OWNER.set(False)
 
@@ -197,3 +197,54 @@ def test_priority_list_per_instance_and_the_one_time_question():
     setup()
     usage(5, now)                                           # green: never asks
     assert G.maybe_ask_priorities(Bot(), now) is False
+
+
+def test_ordered_priorities_pause_the_rest_until_green_and_resume_by_rank():
+    pause = {"non_priority": "pause"}
+    setup(priority_projects=["aetheris", "aetheris-app"],
+          throttle_order=["night-owl", "blindspot", "kite"],     # first = throttled first
+          policies={"yellow": pause, "orange": pause, "red": pause})
+    assert [G.rank(p) for p in ("aetheris", "aetheris-app")] == [0, 1]
+    assert G.by_rank(["night-owl", "other", "kite", "blindspot", "aetheris-app"]) == \
+        ["aetheris-app", "kite", "blindspot", "night-owl", "other"]
+    now = START + 15.5 * H
+    usage(25.7, now)                                            # red, cap 1
+    me, app, lap = W("w1", "aetheris", busy=True), W("w2", "aetheris-app"), W("w3", "kite")
+    m = types.SimpleNamespace(workers={x.id: x for x in (me, app, lap)})
+    assert G.may_run(app, m, now)[0]                            # priority: runs past the cap
+    ok, why = G.may_run(lap, m, now)
+    assert not ok and "paused" in why                           # the rest wait for green
+    assert G.may_start("kite", now)[0] == "queue" and not G.may_auto_resume("kite", now)
+    assert G.may_auto_resume("aetheris-app", now)
+    tok = G.OWNER.set(True)
+    try:
+        assert G.may_run(lap, m, now)[0]                        # the owner asked: it runs
+    finally:
+        G.OWNER.reset(tok)
+    # queued items drain most important first
+    usage(5, now)
+    G.enqueue({"kind": "start", "project": "night-owl", "why": "x"}, now=now)
+    G.enqueue({"kind": "start", "project": "kite", "why": "x"}, now=now + 1)
+    assert [x["project"] for x in G.due(now)] == ["kite", "night-owl"]
+    # paused for the budget: resumed at green, by rank, within the cap
+    G.add_budget_paused(["night-owl", "blindspot", "kite"])
+    resumed = []
+
+    class Bot:
+        async def resume_project(self, p, text=None):
+            resumed.append(p)
+            return "resumed"
+
+        async def report_to_main(self, text, urgency="normal"):
+            pass
+    idle = types.SimpleNamespace(workers={})
+    usage(30, now)                                              # not green: nothing resumes
+    assert asyncio.run(G.resume_at_green(Bot(), idle, now)) == [] and resumed == []
+    usage(5, now)
+
+    async def go():
+        out = await G.resume_at_green(Bot(), idle, now)
+        await asyncio.sleep(0)
+        return out
+    asyncio.run(go())
+    assert resumed == ["kite", "blindspot", "night-owl"] and G.budget_paused() == []

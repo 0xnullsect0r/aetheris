@@ -30,6 +30,7 @@ LEVELS = ("green", "yellow", "orange", "red")
 WEEK_S = 7 * 86400
 KV_USAGE, KV_QUEUE, KV_OVERRIDES, KV_TOLD = "governor_usage", "governor_queue", "governor_overrides", "governor_told"
 KV_PRIORITY, KV_ASKED = "governor_priority", "governor_priority_asked"
+KV_PAUSED = "governor_budget_paused"     # projects paused for the budget: resumed by the governor at green
 
 # set while a turn/handler runs because the owner asked for something (owner messages, owner brain turns)
 OWNER: contextvars.ContextVar[bool] = contextvars.ContextVar("aetheris_owner_request", default=False)
@@ -176,13 +177,13 @@ def level_for(used: float, budget: float) -> str:
 
 DEFAULT_POLICIES = {
     "green": {"max_running": 6, "new_projects": "allow", "auto_resume": "all", "builder_model": "",
-              "tick_factor": 1.0},
+              "tick_factor": 1.0, "non_priority": "run"},
     "yellow": {"max_running": 4, "new_projects": "owner", "auto_resume": "all", "builder_model": "",
-               "tick_factor": 1.5},
+               "tick_factor": 1.5, "non_priority": "run"},
     "orange": {"max_running": 2, "new_projects": "queue", "auto_resume": "priority", "builder_model": "sonnet",
-               "tick_factor": 2.0},
+               "tick_factor": 2.0, "non_priority": "run"},
     "red": {"max_running": 1, "new_projects": "queue", "auto_resume": "priority", "builder_model": "sonnet",
-            "tick_factor": 3.0},
+            "tick_factor": 3.0, "non_priority": "run"},
 }
 
 
@@ -222,7 +223,8 @@ def set_override(project: str, hours: float = 24, now: float | None = None) -> f
 
 
 def priorities() -> list[str]:
-    """This instance's priority projects: what the owner set (app, workers action=budget), else the config seed."""
+    """This instance's priority projects, ORDERED (first = most important, throttled last): what the owner set
+    (app, workers action=budget), else the config seed."""
     st = db.kv_get(KV_PRIORITY)
     return list(st["projects"]) if isinstance(st, dict) else list(cfg("priority_projects") or [])
 
@@ -275,6 +277,26 @@ def maybe_ask_priorities(bot, now: float | None = None) -> bool:
     return True
 
 
+def rank(project: str | None) -> int:
+    """Lower = more important, i.e. throttled last: the priority projects in their order, then
+    governor.throttle_order read last-throttled-first (its first entry is throttled first), then the rest."""
+    from . import threads
+    if not project:
+        return 10_000
+    key = threads.canonical(project)
+    pri = [threads.canonical(p) for p in priorities()]
+    if key in pri:
+        return pri.index(key)
+    order = [threads.canonical(p) for p in cfg("throttle_order") or []]   # first = throttled first
+    if key in order:
+        return 100 + (len(order) - 1 - order.index(key))
+    return 1_000
+
+
+def by_rank(projects: list[str]) -> list[str]:
+    return sorted(projects, key=rank)
+
+
 def exempt(project: str | None, now: float | None = None) -> bool:
     """Priority projects and owner overrides are never throttled."""
     if not project:
@@ -301,6 +323,9 @@ def may_run(w, manager, now: float | None = None) -> tuple[bool, str]:
     st = state(now)
     if not st["enabled"] or not st["known"] or w.busy or is_owner() or exempt(w.project, now):
         return True, ""
+    if st["policy"].get("non_priority") == "pause":
+        return False, (f"paused while the weekly usage budget is {st['level']} (only priority projects run; "
+                       "the rest resume at green)")
     cap = int(st["policy"]["max_running"])
     others = [x for x in running(manager) if x is not w]
     if len(others) < cap:
@@ -316,6 +341,8 @@ def may_start(project: str, now: float | None = None) -> tuple[str, str]:
         return "allow", ""
     rule = st["policy"]["new_projects"]
     why = f"budget {st['level']}: week {st['used']:.0f}% used vs {st['budget']:.0f}% pace"
+    if st["policy"].get("non_priority") == "pause" and not is_owner():
+        return "queue", why + " (only priority projects run until green)"
     if rule == "allow" or is_owner():
         return "allow", (why if st["level"] != "green" else "")
     return "queue", why
@@ -325,8 +352,11 @@ def may_auto_resume(project: str, now: float | None = None) -> bool:
     st = state(now)
     if not st["enabled"] or not st["known"]:
         return True
-    rule = st["policy"]["auto_resume"]
-    return rule == "all" or (rule == "priority" and exempt(project, now))
+    if exempt(project, now):
+        return st["policy"]["auto_resume"] != "none"
+    if st["policy"].get("non_priority") == "pause":
+        return False
+    return st["policy"]["auto_resume"] == "all"
 
 
 def builder_model(kind: str, project: str, now: float | None = None) -> str:
@@ -339,6 +369,45 @@ def builder_model(kind: str, project: str, now: float | None = None) -> str:
 def tick_factor(now: float | None = None) -> float:
     st = state(now)
     return float(st["policy"].get("tick_factor") or 1.0) if st["enabled"] and st["known"] else 1.0
+
+
+# ---------------------------------------------------------------- paused for the budget
+def budget_paused() -> list[str]:
+    return list(db.kv_get(KV_PAUSED, []) or [])
+
+
+def add_budget_paused(projects: list[str]) -> list[str]:
+    from . import threads
+    cur = budget_paused()
+    for p in projects:
+        k = threads.canonical(p)
+        if k and k not in cur:
+            cur.append(k)
+    db.kv_set(KV_PAUSED, cur)
+    return cur
+
+
+async def resume_at_green(bot, manager, now: float | None = None) -> list[str]:
+    """Back at green: resume the projects paused for the budget, most important first, within the agent cap."""
+    st = state(now)
+    todo = by_rank(budget_paused())
+    if not todo or not st.get("known") or st["level"] != "green":
+        return []
+    cap = int(st["policy"]["max_running"])
+    done = []
+    for p in todo:
+        if len(running(manager)) >= cap:
+            break
+        try:
+            out = await bot.resume_project(p)
+        except Exception as e:
+            out = f"ERROR: {type(e).__name__}: {e}"
+        db.kv_set(KV_PAUSED, [x for x in budget_paused() if x != p])
+        done.append(f"{p}: {out}"[:200])
+    if done:
+        tell_once(f"resumed:{int((now or time.time()) // 3600)}", "Budget is back on pace: resumed "
+                  + ", ".join(d.split(":")[0] for d in done) + ".", bot)
+    return done
 
 
 # ---------------------------------------------------------------- queue
@@ -367,6 +436,7 @@ def due(now: float | None = None) -> list:
     q = queue()
     if not q:
         return []
+    q = sorted(q, key=lambda x: (rank(x.get("project")), x.get("at", 0)))    # most important first
     if not st["enabled"] or not st["known"]:
         return q
     out = []
@@ -379,7 +449,7 @@ def due(now: float | None = None) -> list:
     if not out and st["level"] != "red":
         nxt = [x for x in q if x.get("day_index", 0) < st.get("day_index", 0)]
         if nxt:
-            out.append(min(nxt, key=lambda x: x["at"]))     # a new day: the oldest waiting item
+            out.append(nxt[0])     # a new day: the most important waiting item
     return out
 
 
@@ -445,7 +515,10 @@ def status_obj(now: float | None = None) -> dict:
     return {k: st.get(k) for k in ("enabled", "known", "level", "used", "budget", "day", "resets_at", "source",
                                    "fable")} | {"max_running": st["policy"]["max_running"],
                                                 "queued": len(queue()), "line": status_line(now),
-                                                "priority_projects": priorities(), "priority_set": priority_set()}
+                                                "priority_projects": priorities(), "priority_set": priority_set(),
+                                                "throttle_order": list(cfg("throttle_order") or []),
+                                                "non_priority": st["policy"].get("non_priority", "run"),
+                                                "budget_paused": by_rank(budget_paused())}
 
 
 async def command(text: str, project: str | None = None) -> str:
@@ -484,13 +557,18 @@ async def command(text: str, project: str | None = None) -> str:
         names = [] if arg.lower() in ("none", "-", "clear") else [x for x in re.split(r"[,;]\s*|\s+and\s+", arg) if x]
         keys = set_priorities(names)
         return "priority projects set: " + (", ".join(keys) or "(none)")
+    m = re.match(r"pause-until-green\s+(.+)$", (text or "").strip(), re.I)
+    if m:
+        cur = add_budget_paused([x for x in re.split(r"[,;]\s*|\s+and\s+", m.group(1)) if x])
+        return "paused for the budget (resumed at green, most important first): " + ", ".join(by_rank(cur))
     if t == "queue":
         return _queue_lines() or "queue empty"
     if t == "clear-queue":
         db.kv_set(KV_QUEUE, [])
         return "queue cleared"
     return ("ERROR: budget text must be status | refresh | set N% | override [hours] | clear-override | "
-            "priority [names, comma-separated | none] | queue | clear-queue")
+            "priority [names in order, most important first | none] | pause-until-green <names> | queue | "
+            "clear-queue")
 
 
 def _queue_lines() -> str:
@@ -506,6 +584,7 @@ async def loop(bot, manager) -> None:
             if enabled():
                 await refresh()
                 maybe_ask_priorities(bot)
+                await resume_at_green(bot, manager)
                 await drain(bot, manager)
         except asyncio.CancelledError:
             raise
