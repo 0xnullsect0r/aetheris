@@ -24,6 +24,7 @@ standby took over the work), the pass does nothing, so the standby's newer work 
 from __future__ import annotations
 
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -157,11 +158,16 @@ def size_mb(repo: Path) -> int:
     hit = cache.get(str(repo))
     if hit and time.time() - hit["at"] < SIZE_TTL_S:
         return hit["mb"]
-    names = set(cfg("exclude") or [])
+    pats = list(cfg("exclude") or [])
+    names = {p for p in pats if "/" not in p}
+    paths = [p.strip("/") for p in pats if "/" in p]     # e.g. .claude/worktrees: matched on the relative path
     cap = int(cfg("max_file_mb") or 0) * 1048576
     total = 0
     for dirpath, dirnames, filenames in os.walk(repo):
-        dirnames[:] = [d for d in dirnames if d not in names]
+        rel = os.path.relpath(dirpath, repo)
+        dirnames[:] = [d for d in dirnames if d not in names and not any(
+            fnmatch.fnmatch(os.path.normpath(os.path.join(rel, d)), x) or
+            fnmatch.fnmatch(os.path.normpath(os.path.join(rel, d)), "*/" + x) for x in paths)]
         for f in filenames:
             try:
                 st = os.lstat(os.path.join(dirpath, f))

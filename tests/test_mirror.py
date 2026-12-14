@@ -79,6 +79,24 @@ def test_full_copy_includes_uncommitted_and_skips_artefacts():
         config.C["mirror"] = old
 
 
+def test_path_excludes_like_agent_worktrees_are_left_out_of_size_and_copy():
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        repo = make_repo(src / "projects/app")
+        (repo / ".claude/worktrees/agent-1").mkdir(parents=True)
+        for i in range(3):    # each under max_file_mb, together over 2 MB
+            (repo / f".claude/worktrees/agent-1/big{i}.bin").write_bytes(b"0" * 900_000)
+        (repo / ".claude/skills").mkdir()
+        (repo / ".claude/skills/s.md").write_text("keep")
+        config.C["mirror"]["exclude"] = ["node_modules", ".claude/worktrees"]
+        assert mirror.size_mb(repo) == 0
+        assert mirror.run_pass()["ok"]
+        copy = Path(str(dest) + str(repo))
+        assert (copy / ".claude/skills/s.md").exists() and not (copy / ".claude/worktrees").exists()
+    finally:
+        config.C["mirror"] = old
+
+
 def test_snapshot_paths_are_sent_from_a_local_snapshot():
     src, dest, state, old = setup(full_max_mb=100)
     try:
