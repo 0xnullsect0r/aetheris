@@ -162,7 +162,7 @@ def test_stream_json_to_events():
     assert end == {"seconds": 12.35, "thinking_seconds": end["thinking_seconds"], "tool_calls": 3, "bash_calls": 1,
                    "status": "done", "cost_usd": 0.42}
     states = [e["data"]["state"] for e in by("worker_state")]
-    assert states[0] == "new" and states[-2:] == ["background", "suspended"]   # turn just done (recent activity), then the process ended
+    assert states[0] == "new" and states[-2:] == ["running", "suspended"]   # turn just done (recent activity), then the process ended
 
 
 def test_live_deltas_reach_subscribers_with_running_block_numbers():

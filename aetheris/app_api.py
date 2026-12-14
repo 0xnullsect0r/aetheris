@@ -77,8 +77,11 @@ def worker_obj(w, project: bool = False) -> dict:
 
 
 def _row_worker_obj(r) -> dict:
+    from . import bgprobe
     st = r["status"] if r["status"] in ("exited", "new") else ("stopped" if r["status"] in ("stopped", "gone")
                                                                else "suspended")
+    if st != "stopped" and bgprobe.is_live(r["session_id"] or ""):
+        st = "running"      # not loaded here, but its session runs on the worker host
     return {"id": r["id"], "kind": r["kind"], "state": st, "turns": r["turns"] or 0, "steps": r["steps"] or 0,
             "activity": "", "background": {"jobs": 0, "waiting_on": []},
             "last_activity": (r["last_activity"] if "last_activity" in r.keys() else 0) or 0, "task": r["task"] or ""}

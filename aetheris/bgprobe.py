@@ -19,7 +19,6 @@ from . import config
 log = logging.getLogger("aetheris.bgprobe")
 
 PROBE_S = 20
-RECENT_S = 180          # activity this recent counts as "background" too (between turns of a busy agent)
 _SNAPSHOT = "/.claude/shell-snapshots/snapshot-"
 _UUID = re.compile(r"^[0-9a-fA-F-]{16,}$")
 _PS = ["ps", "-eo", "pid=,ppid=,args=", "-ww"]
@@ -143,11 +142,8 @@ async def loop(manager) -> None:
     while True:
         try:
             await probe_once(manager)
-            now = time.time()
             for w in list(manager.workers.values()):
-                la = getattr(w, "last_activity", 0) or 0
-                if w.proc_alive() and not w.busy and RECENT_S <= now - la < RECENT_S + PROBE_S + 1:
-                    w._app_state()
+                w._app_state()     # re-evaluated every pass (sent only when it changed): running decays to idle
         except Exception:
             log.exception("background probe failed")
         await asyncio.sleep(PROBE_S)

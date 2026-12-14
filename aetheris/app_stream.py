@@ -250,20 +250,30 @@ def brain_input(key: str, text: str, where: str) -> str | None:
 
 
 # ---------------------------------------------------------------- workers
+ACTIVE_S = 60    # output or a tool call this recent = running, whatever else the records say
+
+
 def worker_state(w) -> str:
-    """running (turn in flight) · background (process up between turns, but background shells still run or it
-    was active in the last bgprobe.RECENT_S) · idle (process up, nothing in flight) · suspended (no process,
-    resumes) · exited · stopped · new."""
+    """What the agent is really doing, for the app (never a stale DB status):
+    running     a turn in flight here, output/tool activity in the last ACTIVE_S, or its session still running on
+                the worker host (cut off by a restart, output re-attached): it is working
+    background  process up between turns, genuinely waiting on background shells (a build, a CI watch)
+    idle        process up, nothing in flight
+    suspended   no process (resumes on the next message) · exited · stopped · new"""
     if getattr(w, "busy", False):
         return "running"
     from . import bgprobe
+    now = time.time()
+    recent = now - (getattr(w, "last_activity", 0) or 0) < ACTIVE_S
+    waiting = bool(getattr(w, "bg_waiting", None))
     if w.proc_alive():
-        if getattr(w, "bg_waiting", None) or time.time() - (getattr(w, "last_activity", 0) or 0) < bgprobe.RECENT_S:
-            return "background"
-        return "idle"
-    if bgprobe.is_live(getattr(w, "session_id", "")):
-        # cut off from us by a restart but still running on the worker host (orphaned): working, not suspended
-        return "background" if getattr(w, "bg_waiting", None) else "running"
+        if recent:
+            return "running"
+        return "background" if waiting else "idle"
+    relaying = bool(getattr(w, "relaying", None) and w.relaying())
+    if relaying or bgprobe.is_live(getattr(w, "session_id", "")):
+        # cut off from us by a restart but still running on the worker host: a live orphan is mid-turn
+        return "background" if waiting and not recent else "running"
     st = w.status
     if st in ("stopped", "gone"):
         return "stopped"

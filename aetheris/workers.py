@@ -441,6 +441,8 @@ class Worker:
             return
         t = ev.get("type")
         self.last_activity = time.time()
+        if t != "stream_event":
+            self._app_state()      # activity: the app's state follows it (sent only when it changes)
         app = app_stream.worker_stream(self)
         if app:
             try:

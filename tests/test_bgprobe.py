@@ -55,16 +55,30 @@ def test_worker_state_background_vs_idle():
     w = W(la=time.time() - 3600)
     assert app_stream.worker_state(w) == "idle"
     w.bg_waiting = ["gh run", "gh run"]
-    assert app_stream.worker_state(w) == "background"
+    assert app_stream.worker_state(w) == "background"          # quiet, genuinely waiting on a background job
     assert app_stream.state_activity(w, "background") == "Waiting on gh run"
     assert app_stream.background_obj(w) == {"jobs": 2, "waiting_on": ["gh run"]}
     w.bg_waiting = []
     w.last_activity = time.time() - 30
-    assert app_stream.worker_state(w) == "background"
-    assert app_stream.state_activity(w, "background") == "Active just now"
+    assert app_stream.worker_state(w) == "running"             # output in the last minute: working
+    w.last_activity = time.time() - 90
+    assert app_stream.worker_state(w) == "idle"                # quiet for over a minute, nothing in flight
     w.busy = True
     assert app_stream.worker_state(w) == "running"
     assert app_stream.worker_state(W(alive=False)) in ("suspended", "exited", "new", "stopped")
+
+
+def test_a_reattached_worker_typing_after_a_restart_shows_running_not_suspended():
+    """After a restart a worker still running on the host has no process of ours and a DB status of
+    'suspended'; the app showed SUSPENDED while it was visibly typing."""
+    w = W(alive=False, la=time.time() - 5)
+    w.status = "suspended"
+    w.relaying = lambda: True
+    assert app_stream.worker_state(w) == "running"
+    w.last_activity = time.time() - 600                       # its session still runs on the host: mid-turn
+    assert app_stream.worker_state(w) == "running"
+    w.relaying = lambda: False
+    assert app_stream.worker_state(w) == "suspended"          # no process anywhere
 
 
 def test_apply_and_probe_announce_changes(monkeypatch):
