@@ -275,12 +275,11 @@ async def archive(bot, p: str) -> tuple[int, str]:
 def add_routes(app: web.Application, bot) -> None:
     async def info(_req):
         from . import voice
-        try:
-            from importlib.metadata import version
-            ver = version("aetheris")
-        except Exception:
-            ver = "0"
-        return web.json_response({"name": config.NAME, "version": ver, "owner": config.OWNER,
+        from .version import info as _vinfo
+        vi = _vinfo()
+        ver = vi["version"]
+        return web.json_response({"name": config.NAME, "version": ver, "commit": vi.get("commit", ""),
+                                  "built": vi.get("built", ""), "owner": config.OWNER,
                                   "voice": {"tts": bool(config.VOICE_ENABLED),
                                             "provider": voice.tts_provider() if config.VOICE_ENABLED else None},
                                   "discord": bool(config.DISCORD_ENABLED)})

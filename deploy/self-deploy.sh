@@ -40,6 +40,10 @@ if ! bash "$SRC/scripts/test.sh" "$PY" >/tmp/aetheris-deploy-tests.log 2>&1; the
 fi
 TOK=$(R 'grep -h ^AETHERIS_API_TOKEN= ~/.config/aetheris/aetheris.env 2>/dev/null | cut -d= -f2') || true
 
+# version of what is about to run: major.minor from pyproject + build (commit count) + commit, in aetheris/BUILD
+VERSION=$(cd "$SRC" && "$PY" -m aetheris.version write "$SRC") && echo "[self-deploy] version $VERSION" \
+  || echo "[self-deploy] WARNING: could not write the build version"
+
 # snapshot code + config for rollback
 R 'rm -rf ~/aetheris.bak && cp -a ~/aetheris ~/aetheris.bak && { [ -f ~/.config/aetheris/config.yaml ] && cp -a ~/.config/aetheris/config.yaml ~/.config/aetheris/config.yaml.bak || rm -f ~/.config/aetheris/config.yaml.bak; }' \
   || { echo "[self-deploy] snapshot failed"; exit 2; }

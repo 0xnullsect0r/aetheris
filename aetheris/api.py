@@ -208,7 +208,8 @@ def make_app(bot) -> web.Application:
                                                      float(body.get("max_wait") or 6 * 3600)))
 
     async def health_info(_req):
-        return web.json_response({"ok": True, "pid": os.getpid(), "started": STARTED})
+        from .version import version as _ver
+        return web.json_response({"ok": True, "pid": os.getpid(), "started": STARTED, "version": _ver()})
 
     app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info),
                     web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify), web.post("/attach", attach),

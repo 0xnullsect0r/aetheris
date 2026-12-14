@@ -1,6 +1,6 @@
 [project]
 name = "aetheris"
-version = "0.2.0"
+version = "0.3.0"
 description = "A proactive personal orchestrator: a Discord brain on a capped Claude API key that delegates real work to Claude Code workers"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
