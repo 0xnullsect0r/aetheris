@@ -377,7 +377,8 @@ class Worker:
         try:
             if t == "assistant":
                 for b in ev.get("message", {}).get("content", []):
-                    if b.get("type") == "text" and b.get("text", "").strip():
+                    if b.get("type") == "text" and b.get("text", "").strip() and \
+                            not app_stream.is_placeholder(b["text"]):
                         await self._flush_tools(force=True)
                         await manager.sink.worker_text(self, b["text"].strip())
                         self.note_step("wrote: " + " ".join(b["text"].split())[:100])
@@ -390,6 +391,8 @@ class Worker:
                 msg = ev.get("message") or {}
                 if relayed and msg.get("stop_reason") == "end_turn":   # session logs carry no 'result' event
                     res = "\n".join(b.get("text", "") for b in msg.get("content", []) if b.get("type") == "text")
+                    if app_stream.is_placeholder(res):
+                        res = ""
                     self.turns += 1
                     db.ex("UPDATE workers SET turns=?, last_result=?, steps=?, last_activity=? WHERE id=?",
                           self.turns, res[:4000], self.steps, time.time(), self.id)
@@ -401,6 +404,8 @@ class Worker:
                 self.turns += 1
                 cost = float(ev.get("total_cost_usd") or 0)
                 res = ev.get("result") or ""
+                if app_stream.is_placeholder(res):
+                    res = ""   # Claude Code's 'No response requested.' is not a result
                 db.ex("UPDATE workers SET turns=?, last_result=?, cost_usd=?, status='idle', steps=?, "
                       "last_activity=? WHERE id=?", self.turns, res[:4000], cost, self.steps, time.time(), self.id)
                 self._app_state()

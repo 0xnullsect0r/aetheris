@@ -246,3 +246,22 @@ def test_app_owner_turn_gets_its_reply_and_turn_end():
     finally:
         sub_brain._client_factory = orig
     assert out == "Three agents have open tasks." and em.ended == [("done", "Three agents have open tasks.")]
+
+
+def test_placeholder_final_is_no_reply_in_the_app():
+    db.kv_set("sub_sessions", {})
+    em = FakeEm()
+    backend("subscription")
+    log = []
+    orig = sub_brain._client_factory
+    sub_brain._client_factory = lambda o: FakeClient(o, [[AssistantMessage(TextBlock("No response requested.")),
+                                                           ResultMessage("No response requested.")]], log)
+    b = B.Brain.__new__(B.Brain)
+    B.Brain.__init__(b)
+    b.context_block = lambda where: "<context/>"
+    b.__dict__.setdefault("app_turns", {})["k9"] = em
+    try:
+        asyncio.run(b._dispatch_turn("k9", "ok thanks", "Aetheris app", None, False, None))
+    finally:
+        sub_brain._client_factory = orig
+    assert em.ended == [("done", "")] and em.messages == []

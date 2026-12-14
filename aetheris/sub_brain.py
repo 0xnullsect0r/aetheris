@@ -192,7 +192,9 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
                     raise Unavailable(f"assistant error: {err}")
                 if em:
                     em.on_response(_shim(msg), opts.model or "")
-                texts = [b.text for b in msg.content if type(b).__name__ == "TextBlock" and b.text.strip()]
+                from .app_stream import is_placeholder
+                texts = [b.text for b in msg.content if type(b).__name__ == "TextBlock" and b.text.strip()
+                         and not is_placeholder(b.text)]
                 uses = [b for b in msg.content if type(b).__name__ == "ToolUseBlock"]
                 said.extend(texts)
                 if texts:
@@ -218,6 +220,9 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
                 if msg.result and LIMIT_RX.search(msg.result) and len(msg.result) < 300 and not last:
                     raise Unavailable(f"subscription limit: {msg.result[:200]}")
                 last = (msg.result or last).strip()
+        from .app_stream import is_placeholder
+        if is_placeholder(last):
+            last = ""                # Claude Code's 'No response requested.' is no reply
         if last and last not in said:
             said.append(last)        # the final text counts as said (answer-first guard)
         final = last
@@ -267,7 +272,7 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
     brain._last_text[key] = "\n".join(sent | ({final} if final else set()))
     db.audit("aetheris", "sub_turn", f"{key}: {tools_used[0]} tool call(s), session {(_sessions().get(key) or '')[:8]}")
     if em:   # the app shows the reply and closes the turn (as the API path does); without this, app turns
-        em.end("done", final or ("" if sent else "Done."))   # ended with no reply and no turn_end
+        em.end("done", final)   # ended with no reply and no turn_end; nothing to say = no reply (not "Done.")
     if final and final in sent:
         return ""
     return final or "Done."

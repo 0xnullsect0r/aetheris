@@ -13,6 +13,45 @@ from .app_hub import cut, emit, hub, project_thread, take_origin, thread_for_key
 
 log = logging.getLogger("aetheris.app")
 
+# Claude Code's synthetic placeholder for a turn with nothing to say. It is not an answer: never relayed or
+# stored as one (it looked like a reply to the owner's question). A turn that only produced it ends with no reply.
+PLACEHOLDERS = ("no response requested.",)
+
+
+def is_placeholder(text: str | None) -> bool:
+    t = " ".join((text or "").split()).lower().rstrip(".")
+    return bool(t) and t in {p.rstrip(".") for p in PLACEHOLDERS}
+
+
+def _may_become_placeholder(acc: str) -> bool:
+    a = " ".join(acc.split()).lower()
+    return bool(a) and any(p.startswith(a) for p in PLACEHOLDERS)
+
+
+class DeltaGate:
+    """Streamed text deltas per block: held back while the text so far could still be a placeholder, released at
+    once when it can't, dropped if the block turns out to be exactly one."""
+    def __init__(self):
+        self.held: dict[int, str] = {}
+        self.free: set[int] = set()
+
+    def feed(self, block: int, text: str) -> str:
+        if block in self.free:
+            return text
+        acc = self.held.get(block, "") + text
+        if _may_become_placeholder(acc):
+            self.held[block] = acc
+            return ""
+        self.held.pop(block, None)
+        self.free.add(block)
+        return acc
+
+    def stop(self, block: int) -> str:
+        """End of a block: what is still held and is not a placeholder goes out now."""
+        acc = self.held.pop(block, "")
+        self.free.discard(block)
+        return "" if is_placeholder(acc) else acc
+
 BASH_TOOLS = {"run_shell", "ssh"}   # the brain's own shell tools count as bash calls
 
 
@@ -113,6 +152,7 @@ class BrainTurn:
         self.cost = 0.0
         self.said: set[str] = set()
         self.ended = False
+        self._gate = DeltaGate()
         emit(thread, "turn_start", {"actor": "aetheris", "label": config.NAME}, self.turn)
 
     # raw stream events (llm._call on_event)
@@ -126,8 +166,14 @@ class BrainTurn:
             if d.type == "thinking_delta":
                 emit(self.thread, "thinking_delta", {"block": self.base + ev.index, "text": d.thinking}, self.turn)
             elif d.type == "text_delta":
-                emit(self.thread, "text_delta", {"block": self.base + ev.index, "text": d.text}, self.turn)
+                out = self._gate.feed(self.base + ev.index, d.text)
+                if out:
+                    emit(self.thread, "text_delta", {"block": self.base + ev.index, "text": out}, self.turn)
         elif t == "content_block_stop":
+            rest = self._gate.stop(self.base + getattr(ev, "index", 0))
+            if rest:
+                emit(self.thread, "text_delta", {"block": self.base + getattr(ev, "index", 0), "text": rest},
+                     self.turn)
             t0 = self._think_t0.pop(getattr(ev, "index", -1), None)
             if t0 is not None:
                 self._think_s[ev.index] = time.time() - t0
@@ -166,7 +212,7 @@ class BrainTurn:
         self._think_s.clear()
 
     def message(self, text: str) -> None:
-        if self.background or not (text or "").strip() or text in self.said:
+        if self.background or not (text or "").strip() or text in self.said or is_placeholder(text):
             return
         self.said.add(text)
         emit(self.thread, "message", {"role": "assistant", "text": text, "source": "aetheris"}, self.turn)
@@ -240,6 +286,7 @@ class WorkerStream:
     def _reset(self):
         self.t0 = time.time()
         self.base = self.nblk = 0
+        self._gate = DeltaGate()
         self._think_t0: dict[int, float] = {}
         self._think_done: deque = deque()
         self.thinking_s = 0.0
@@ -302,9 +349,14 @@ class WorkerStream:
                 if d.get("type") == "thinking_delta":
                     emit(self.thread, "thinking_delta", {"block": i, "text": d.get("thinking", "")}, self.turn)
                 elif d.get("type") == "text_delta":
-                    emit(self.thread, "text_delta", {"block": i, "text": d.get("text", "")}, self.turn)
+                    out = self._gate.feed(i, d.get("text", ""))
+                    if out:
+                        emit(self.thread, "text_delta", {"block": i, "text": out}, self.turn)
             elif et == "content_block_stop":
                 i = int(e.get("index") or 0)
+                rest = self._gate.stop(self.base + i)
+                if rest:
+                    emit(self.thread, "text_delta", {"block": self.base + i, "text": rest}, self.turn)
                 t0 = self._think_t0.pop(i, None)
                 if t0 is not None:
                     self._think_done.append((self.base + i, round(time.time() - t0, 2)))
@@ -318,7 +370,7 @@ class WorkerStream:
                     if (b.get("thinking") or "").strip():
                         emit(self.thread, "thinking", {"block": block, "text": b["thinking"], "seconds": secs},
                              self.turn)
-                elif bt == "text" and not parent and (b.get("text") or "").strip():
+                elif bt == "text" and not parent and (b.get("text") or "").strip() and not is_placeholder(b["text"]):
                     emit(self.thread, "message", {"role": "assistant", "text": b["text"].strip(),
                                                   "source": "worker"}, self.turn)
                 elif bt == "tool_use":
