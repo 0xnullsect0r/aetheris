@@ -200,7 +200,10 @@ DEFAULTS: dict = {
                "exclude": ["node_modules", ".gradle", "build", "dist", ".next", "target", ".venv", "venv",
                            "__pycache__", "Intermediate", "Binaries", "DerivedDataCache", "Saved", "obj",
                            ".cache", "*.pyc", ".DS_Store"],
-               "max_file_mb": 50, "full_repo_max_mb": 2048},
+               "max_file_mb": 50, "full_repo_max_mb": 2048,
+               # end this host's workers after this long cut off from dest (0 = never); keep it below the
+               # standby's failover delay (workers.standby: fail_after x probe_s) so two copies never run
+               "fence_after_s": 150},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 

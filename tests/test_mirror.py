@@ -163,3 +163,54 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_work():
+    import subprocess as sp
+    src, dest, state, old = setup(full_max_mb=100)
+    config.C["mirror"]["fence_after_s"] = 150
+    import socket
+    config.C["mirror"]["host_id"] = socket.gethostname()      # fencing only runs on the worker host itself
+    procs = []
+    # a unique mark: the test must never match (and kill) the real workers running on this machine
+    real_mark = mirror.WORKER_MARK
+    mark = f"--mcp-config /tmp/aetheris-fencetest-{os.getpid()}-{int(time.time())}"
+    mirror.WORKER_MARK = mark
+    stand_in = ["bash", "-c", f'exec -a claude python3 -c "import time; time.sleep(300)" {mark}-mcp.json']
+    try:
+        assert mirror.worker_pids() == []
+        # a stand-in worker: argv carries the worker mark; and an unrelated process that must survive
+        w = sp.Popen(stand_in)
+        other = sp.Popen(["sleep", "300"])
+        procs += [w, other]
+        time.sleep(0.3)
+        assert w.pid in mirror.worker_pids() and other.pid not in mirror.worker_pids()
+        t0 = time.time()
+        assert mirror.fence(t0)["fenced"] == []                       # reachable, nobody else holds it
+        orig = mirror.active_elsewhere
+
+        def down():
+            raise ConnectionError("unreachable")
+        mirror.active_elsewhere = down
+        try:
+            assert mirror.fence(t0 + 60)["fenced"] == []              # cut off, but not long enough
+            assert mirror.fence(t0 + 200)["fenced"] == [w.pid]        # cut off past fence_after_s
+        finally:
+            mirror.active_elsewhere = orig
+        w.wait(5)
+        assert other.poll() is None
+        w2 = sp.Popen(stand_in)
+        procs.append(w2)
+        time.sleep(0.3)
+        (dest / ".cache/aetheris-mirror").mkdir(parents=True, exist_ok=True)
+        (dest / ".cache/aetheris-mirror/active").write_text("standby\n")
+        res = mirror.fence(t0 + 210)
+        assert res["fenced"] == [w2.pid] and "standby holds the work" in res["why"]
+        config.C["mirror"]["host_id"] = "some-other-machine"           # e.g. the standby reading the same config
+        assert "skipped" in mirror.fence(t0 + 220)
+    finally:
+        mirror.WORKER_MARK = real_mark
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        config.C["mirror"] = old

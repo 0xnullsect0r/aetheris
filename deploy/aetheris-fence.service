@@ -1,0 +1,7 @@
+[Unit]
+Description=Aetheris fence: end this worker host's workers when the standby holds the work
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/aetheris
+ExecStart=%h/aetheris/.venv/bin/python -m aetheris.mirror fence

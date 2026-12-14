@@ -5,6 +5,7 @@ Runs on the worker host (the source), from a systemd user timer every couple of 
     python -m aetheris.mirror run        # one pass (the timer calls this)
     python -m aetheris.mirror status     # what the last pass did
     python -m aetheris.mirror pull       # failback: bring the standby's newer work back here
+    python -m aetheris.mirror fence      # every ~30 s: end local workers when the standby holds the work
 
 What it copies, over rsync+ssh to `mirror.dest`:
   * state paths (Claude Code sessions, memory, skills, CLAUDE.md, gh/git credentials, ssh keys ...), whole;
@@ -417,6 +418,62 @@ def run_locked() -> dict:
         return run_pass()
 
 
+WORKER_MARK = "--mcp-config /tmp/aetheris-"     # in the argv of every Claude Code worker Aetheris starts
+
+
+def worker_pids() -> list[int]:
+    """Claude Code processes Aetheris started on this host (its workers), never anything else."""
+    out = []
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            argv = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue
+        if WORKER_MARK in argv and "claude" in argv.split(" ", 1)[0]:
+            out.append(int(d.name))
+    return out
+
+
+def fence(now: float | None = None) -> dict:
+    """Never two copies of a session: when the standby holds the work (its takeover marker names another host),
+    or this host has been cut off from it for `fence_after_s` (shorter than the standby's failover delay, so
+    this happens first), end the workers Aetheris started here. Their sessions resume on the standby from the
+    mirror; whatever they did since the last mirror pass is the loss. Run every ~30 s on the worker host."""
+    import signal
+    now = now or time.time()
+    st = _load("fence.json")
+    after = float(cfg("fence_after_s") or 0)
+    if not cfg("dest") or after <= 0:
+        return {"ok": True, "skipped": "fencing off"}
+    if cfg("host_id") and socket.gethostname().lower() != str(cfg("host_id")).lower():
+        return {"ok": True, "skipped": "not the worker host (mirror.host_id is another machine)"}
+    why = ""
+    try:
+        other = active_elsewhere()
+        st["last_contact"] = now
+        if other:
+            why = f"{other} holds the work"
+    except ConnectionError:
+        last = st.get("last_contact") or now
+        st.setdefault("last_contact", last)
+        if now - last >= after:
+            why = f"cut off from the standby for {int(now - last)} s"
+    killed = []
+    if why:
+        for pid in worker_pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except OSError:
+                pass
+        if killed:
+            st["last_fence"] = {"at": now, "why": why, "pids": killed}
+    _save("fence.json", st)
+    return {"ok": True, "fenced": killed, "why": why}
+
+
 def main(argv: list[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "status"
     if cmd == "run":
@@ -426,6 +483,11 @@ def main(argv: list[str]) -> int:
         res = run_locked()
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
+    if cmd == "fence":
+        res = fence() if config.enabled("mirror") else {"ok": True, "skipped": "mirror.enabled is false"}
+        if res.get("fenced") or res.get("why"):
+            print(json.dumps(res))
+        return 0
     if cmd == "pull":
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         with open(STATE_DIR / "lock", "w") as lk:
@@ -442,7 +504,7 @@ def main(argv: list[str]) -> int:
             mb = size_mb(r)
             print(f"{mb:>8} MB  {'wip ' if limit and mb > limit else 'full'}  {r}")
         return 0
-    print("usage: python -m aetheris.mirror run|pull|status|repos", file=sys.stderr)
+    print("usage: python -m aetheris.mirror run|pull|fence|status|repos", file=sys.stderr)
     return 2
 
 
