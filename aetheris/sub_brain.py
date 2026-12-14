@@ -218,6 +218,8 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
                 if msg.result and LIMIT_RX.search(msg.result) and len(msg.result) < 300 and not last:
                     raise Unavailable(f"subscription limit: {msg.result[:200]}")
                 last = (msg.result or last).strip()
+        if last and last not in said:
+            said.append(last)        # the final text counts as said (answer-first guard)
         final = last
         return last
 
@@ -264,6 +266,8 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
     brain._save(key, msgs)
     brain._last_text[key] = "\n".join(sent | ({final} if final else set()))
     db.audit("aetheris", "sub_turn", f"{key}: {tools_used[0]} tool call(s), session {(_sessions().get(key) or '')[:8]}")
+    if em:   # the app shows the reply and closes the turn (as the API path does); without this, app turns
+        em.end("done", final or ("" if sent else "Done."))   # ended with no reply and no turn_end
     if final and final in sent:
         return ""
     return final or "Done."

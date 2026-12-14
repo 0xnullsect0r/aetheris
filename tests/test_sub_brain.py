@@ -209,3 +209,40 @@ def test_cli_wrapper_strips_the_api_key():
     w = sub_brain._cli_wrapper()
     body = open(w).read()
     assert "env -u ANTHROPIC_API_KEY" in body and os.access(w, os.X_OK)
+
+
+class FakeEm:
+    def __init__(self):
+        self.ended, self.messages = [], []
+
+    def end(self, status, final=None):
+        self.ended.append((status, final))
+
+    def message(self, text):
+        self.messages.append(text)
+
+    def on_response(self, *a):
+        pass
+
+    def results(self, *a):
+        pass
+
+
+def test_app_owner_turn_gets_its_reply_and_turn_end():
+    """Live 16:19-16:57: every app message from the owner got turn_start (and tool calls) but no reply and no
+    turn_end: the subscription path never closed the app turn (the API path does, in _turn)."""
+    db.kv_set("sub_sessions", {})
+    em = FakeEm()
+    backend("subscription")
+    log = []
+    orig = sub_brain._client_factory
+    sub_brain._client_factory = lambda o: FakeClient(o, [[ResultMessage("Three agents have open tasks.")]], log)
+    b = B.Brain.__new__(B.Brain)
+    B.Brain.__init__(b)
+    b.context_block = lambda where: "<context/>"
+    b.__dict__.setdefault("app_turns", {})["main"] = em
+    try:
+        out = asyncio.run(b._dispatch_turn("main", "Status?", "Aetheris app", None, False, None))
+    finally:
+        sub_brain._client_factory = orig
+    assert out == "Three agents have open tasks." and em.ended == [("done", "Three agents have open tasks.")]

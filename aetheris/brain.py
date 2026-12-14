@@ -799,7 +799,11 @@ class Brain:
                             "using the API" if config.get("brain.fallback_to_api", True) else "no fallback")
                 if not config.get("brain.fallback_to_api", True):
                     self.failed[key] = True
-                    return f"I can't think right now: my Claude subscription is unavailable ({str(e)[:160]})."
+                    msg = f"I can't think right now: my Claude subscription is unavailable ({str(e)[:160]})."
+                    em = self.__dict__.get("app_turns", {}).get(key)
+                    if em:
+                        em.end("error", msg)
+                    return msg
         if images:
             return await self._turn(key, text, where, on_progress, auto_ack, images)
         return await self._turn(key, text, where, on_progress, auto_ack)
