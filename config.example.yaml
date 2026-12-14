@@ -273,6 +273,30 @@ deploy:                            # used by deploy/self-deploy.sh
   wait_for_workers_minutes: 30     # the self-restart also waits this long for worker turns in flight (a restart
                                    # cuts them off); after that only the brain's own turns block it
 
+mirror:                            # continuous copy of the worker host's work onto a standby host, so losing the
+                                   # worker host loses minutes of work at most. Runs ON THE WORKER HOST:
+                                   # deploy/aetheris-mirror.timer -> python -m aetheris.mirror run (every 2 min)
+  enabled: false
+  dest: ""                         # ssh target that receives the copy (e.g. aetheris@192.0.2.40)
+  dest_root: ""                    # prefix for paths there; "" = same absolute paths (create that home dir there),
+                                   # so a worker started there with the same HOME resumes the same sessions
+  host_id: ""                      # this host's name in the takeover marker; "" = hostname
+  state_paths:                     # copied whole: Claude Code sessions/memory/skills, credentials, keys
+    - ~/.claude
+    - ~/.claude.json
+    - ~/.config/gh
+    - ~/.gitconfig
+    - ~/.config/git
+    - ~/.ssh
+  repo_roots: []                   # git repos directly under these dirs; [] = workers.project_roots
+  extra_repos: []                  # more repo paths
+  skip_repos: []                   # repo paths never copied
+  exclude: [node_modules, .gradle, build, dist, .next, target, .venv, venv, __pycache__, Intermediate, Binaries,
+            DerivedDataCache, Saved, obj, .cache, "*.pyc", .DS_Store]   # rebuildable artefacts, never copied
+  max_file_mb: 50                  # files larger than this are not copied (assets, archives)
+  full_repo_max_mb: 2048           # bigger repos: only changed/untracked files + a bundle of unpushed commits,
+                                   # under <dest>:~/.cache/aetheris-mirror/wip/ (rebuild = clone + bundle + files)
+
 storage:                           # one-time renames when upgrading an older install's database
   legacy_renames:
     tables: {}                     # {old_table: new_table}

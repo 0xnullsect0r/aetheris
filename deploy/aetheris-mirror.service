@@ -1,0 +1,12 @@
+[Unit]
+Description=Aetheris mirror: copy this worker host's sessions, repos and state to the standby host
+After=network-online.target
+
+[Service]
+Type=oneshot
+# the Aetheris checkout on the worker host (workers.remote_dir); its venv has the package
+WorkingDirectory=%h/aetheris
+ExecStart=%h/aetheris/.venv/bin/python -m aetheris.mirror run
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

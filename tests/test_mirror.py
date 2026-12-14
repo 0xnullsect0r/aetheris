@@ -1,0 +1,133 @@
+"""Offline tests for the standby mirror: state paths and small repos are copied whole (uncommitted and untracked
+work included, build artefacts not), large repos as work in progress (changed files + unpushed-commit bundle),
+files that stop being work in progress leave the copy, and a takeover marker naming another host pauses it."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _setup  # noqa: E402,F401
+
+from aetheris import config, mirror  # noqa: E402
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                   check=True, capture_output=True)
+
+
+def make_repo(path: Path, remote: Path | None = None) -> Path:
+    path.mkdir(parents=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "a.txt").write_text("one\n")
+    git(path, "add", ".")
+    git(path, "commit", "-qm", "first")
+    if remote:
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        git(path, "remote", "add", "origin", str(remote))
+        git(path, "push", "-q", "origin", "main")
+    return path
+
+
+def setup(full_max_mb: int):
+    src = Path(tempfile.mkdtemp())
+    dest = Path(tempfile.mkdtemp())
+    state = src / "state"
+    (state / "projects").mkdir(parents=True)
+    (state / "projects/s1.jsonl").write_text('{"x":1}\n')
+    (state / "node_modules").mkdir()
+    (state / "node_modules/junk.js").write_text("x")
+    old = dict(config.C.get("mirror", {}))
+    config.C["mirror"] = {**old, "enabled": True, "dest": str(dest), "dest_root": "", "host_id": "src",
+                          "state_paths": [str(state)], "repo_roots": [str(src / "projects")], "extra_repos": [],
+                          "skip_repos": [], "full_repo_max_mb": full_max_mb, "max_file_mb": 1,
+                          "exclude": ["node_modules", "build"]}
+    mirror.STATE_DIR = src / ".mirror-state"
+    return src, dest, state, old
+
+
+def test_full_copy_includes_uncommitted_and_skips_artefacts():
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        repo = make_repo(src / "projects/app")
+        (repo / "a.txt").write_text("edited, not committed\n")
+        (repo / "new.txt").write_text("untracked\n")
+        (repo / "build").mkdir()
+        (repo / "build/out.bin").write_text("artefact")
+        (repo / "big.bin").write_bytes(b"0" * (2 * 1048576))
+        res = mirror.run_pass()
+        assert res["ok"], res
+        copy = Path(str(dest) + str(repo))
+        assert (copy / "a.txt").read_text() == "edited, not committed\n"
+        assert (copy / "new.txt").exists() and (copy / ".git/HEAD").exists()
+        assert not (copy / "build").exists() and not (copy / "big.bin").exists()
+        scopy = Path(str(dest) + str(state))
+        assert (scopy / "projects/s1.jsonl").exists() and not (scopy / "node_modules").exists()
+        st = json.loads((dest / ".cache/aetheris-mirror/status.json").read_text())
+        assert st["host"] == "src" and st["failed"] == []
+        # deletions on the source reach the copy
+        (repo / "new.txt").unlink()
+        assert mirror.run_pass()["ok"]
+        assert not (copy / "new.txt").exists()
+    finally:
+        config.C["mirror"] = old
+
+
+def test_large_repo_copies_work_in_progress_and_unpushed_commits():
+    src, dest, state, old = setup(full_max_mb=0)
+    config.C["mirror"]["full_repo_max_mb"] = -1      # every repo counts as large
+    try:
+        repo = make_repo(src / "projects/big", remote=src / "remote.git")
+        (repo / "local.txt").write_text("committed but not pushed\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "unpushed")
+        (repo / "a.txt").write_text("wip edit\n")
+        (repo / "scratch.txt").write_text("untracked\n")
+        res = mirror.run_pass()
+        assert res["ok"], res
+        assert not Path(str(dest) + str(repo)).exists()           # not copied whole
+        wip = next((dest / ".cache/aetheris-mirror/wip").iterdir())
+        assert (wip / "files/a.txt").read_text() == "wip edit\n"
+        assert (wip / "files/scratch.txt").exists() and not (wip / "files/local.txt").exists()
+        meta = json.loads((wip / "meta.json").read_text())
+        assert meta["branch"] == "main" and "remote.git" in meta["remotes"]
+        # the bundle restores the unpushed commit on top of a fresh clone
+        clone = src / "restore"
+        subprocess.run(["git", "clone", "-q", str(src / "remote.git"), str(clone)], check=True)
+        git(clone, "fetch", "-q", str(wip / "unpushed.bundle"), "main:recovered")
+        out = subprocess.run(["git", "-C", str(clone), "log", "--format=%s", "recovered"], capture_output=True,
+                             text=True).stdout
+        assert "unpushed" in out
+        # a file that is no longer work in progress leaves the copy; pushing drops the bundle
+        (repo / "scratch.txt").unlink()
+        git(repo, "push", "-q", "origin", "main")
+        assert mirror.run_pass()["ok"]
+        assert not (wip / "files/scratch.txt").exists() and (wip / "files/a.txt").exists()
+        assert not (wip / "unpushed.bundle").exists()
+    finally:
+        config.C["mirror"] = old
+
+
+def test_paused_while_another_host_holds_the_work():
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        (dest / ".cache/aetheris-mirror").mkdir(parents=True)
+        (dest / ".cache/aetheris-mirror/active").write_text("standby\n")
+        res = mirror.run_pass()
+        assert res == {"ok": False, "paused_for": "standby"}
+        assert not Path(str(dest) + str(state)).exists()
+        (dest / ".cache/aetheris-mirror/active").write_text("src\n")    # this host holds it again
+        assert mirror.run_pass()["ok"]
+        assert Path(str(dest) + str(state)).exists()
+    finally:
+        config.C["mirror"] = old
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

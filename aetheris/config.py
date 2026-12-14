@@ -184,6 +184,17 @@ DEFAULTS: dict = {
     "verify": {"screenshot_cmd": ""},   # verify_threads: a command on the worker host that screenshots the live
                                         # desktop showing Discord and prints the image path ("" = API check only)
     "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 30},
+    # Continuous copy of the worker host's sessions, repos and state onto a standby host (python -m aetheris.mirror,
+    # run on the worker host by deploy/aetheris-mirror.timer). dest: ssh target; dest_root: prefix on the
+    # destination ("" = same absolute paths). Repos over full_repo_max_mb are copied as work in progress only.
+    "mirror": {"enabled": False, "dest": "", "dest_root": "", "host_id": "",
+               "state_paths": ["~/.claude", "~/.claude.json", "~/.config/gh", "~/.gitconfig", "~/.config/git",
+                               "~/.ssh"],
+               "repo_roots": [], "extra_repos": [], "skip_repos": [],
+               "exclude": ["node_modules", ".gradle", "build", "dist", ".next", "target", ".venv", "venv",
+                           "__pycache__", "Intermediate", "Binaries", "DerivedDataCache", "Saved", "obj",
+                           ".cache", "*.pyc", ".DS_Store"],
+               "max_file_mb": 50, "full_repo_max_mb": 2048},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 

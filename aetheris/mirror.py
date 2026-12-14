@@ -1,0 +1,371 @@
+"""Continuous mirror of the worker host's work and state onto a standby host (config `mirror`).
+
+Runs on the worker host (the source), from a systemd user timer every couple of minutes:
+
+    python -m aetheris.mirror run        # one pass (the timer calls this)
+    python -m aetheris.mirror status     # what the last pass did
+
+What it copies, over rsync+ssh to `mirror.dest`:
+  * state paths (Claude Code sessions, memory, skills, CLAUDE.md, gh/git credentials, ssh keys ...), whole;
+  * every git repository under `mirror.repo_roots` (default: workers.project_roots) that fits
+    `mirror.full_repo_max_mb`: the whole working tree incl. .git, uncommitted and untracked files, minus
+    rebuildable build artefacts and files over `mirror.max_file_mb`;
+  * larger repositories in "work in progress" form: every changed or untracked file (size-capped) plus a
+    git bundle of commits not on any remote, and the remote URL / branch / HEAD needed to rebuild them.
+
+Files land on the destination under the same absolute path (prefixed by `mirror.dest_root`), so a worker
+started there with the same HOME resumes the same Claude Code sessions.
+
+Direction guard: when `<dest>:.cache/aetheris-mirror/active` names a host other than this one (the
+standby took over the work), the pass does nothing, so the standby's newer work is never overwritten.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from . import config
+
+STATE_DIR = Path.home() / ".cache/aetheris-mirror"
+REMOTE_DIR = ".cache/aetheris-mirror"      # relative to the destination user's home
+SIZE_TTL_S = 6 * 3600
+
+
+def cfg(key: str, default=None):
+    return config.get(f"mirror.{key}", default)
+
+
+def host_id() -> str:
+    return str(cfg("host_id") or socket.gethostname())
+
+
+def _ssh_opts() -> list[str]:
+    return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=20"]
+
+
+def _rsh() -> str:
+    return "ssh " + " ".join(_ssh_opts())
+
+
+def local_dest() -> str:
+    """mirror.dest given as an absolute directory (e.g. a mounted disk): copy there, no ssh."""
+    d = str(cfg("dest") or "")
+    return d.rstrip("/") if d.startswith("/") else ""
+
+
+def target(path: str) -> str:
+    """rsync destination spec for a path on the destination (relative = under its home)."""
+    if local_dest():
+        return path if path.startswith("/") else f"{local_dest()}/{path}"
+    return f"{cfg('dest')}:{path}"
+
+
+def _ssh(cmd: str, timeout: int = 60) -> tuple[int, str]:
+    argv = ["bash", "-c", f"cd {shlex.quote(local_dest())} && {cmd}"] if local_dest() else \
+        ["ssh", *_ssh_opts(), cfg("dest"), cmd]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def dest_path(local: str | Path) -> str:
+    """Absolute path on the destination for a local absolute path."""
+    root = str(cfg("dest_root") or local_dest()).rstrip("/")
+    return root + str(Path(local))
+
+
+def expand(p: str) -> Path:
+    return Path(os.path.expanduser(p))
+
+
+def excludes() -> list[str]:
+    out = []
+    for e in cfg("exclude") or []:
+        out += ["--exclude", e]
+    return out
+
+
+def rsync(src: str, dst: str, extra: list[str] | None = None, timeout: int = 1800) -> tuple[int, str]:
+    """rsync src -> dest:dst (archive, deletes mirrored, partial-safe). Returns rc, tail of output."""
+    argv = ["rsync", "-a", "--delete", "--delete-excluded", "--partial", "--mkpath", "--info=stats1",
+            "-e", _rsh(), *(extra or []), src, target(dst)]
+    max_mb = cfg("max_file_mb")
+    if max_mb:
+        argv.insert(1, f"--max-size={int(max_mb)}m")
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    out = (p.stdout + p.stderr).strip().splitlines()
+    # 24 = some source files vanished mid-copy: normal for live session logs and build dirs
+    return (0 if p.returncode == 24 else p.returncode), "\n".join(out[-3:])
+
+
+# ---- repository discovery and sizing
+
+def repos() -> list[Path]:
+    roots = cfg("repo_roots") or config.get("workers.project_roots") or ["~"]
+    skip = {str(expand(s)) for s in cfg("skip_repos") or []}
+    found = set()
+    for r in roots:
+        base = expand(r)
+        if not base.is_dir():
+            continue
+        for child in base.iterdir():
+            try:
+                if child.is_dir() and not child.is_symlink() and (child / ".git").exists() and str(child) not in skip:
+                    found.add(child)
+            except OSError:
+                continue
+    for extra in cfg("extra_repos") or []:
+        p = expand(extra)
+        if (p / ".git").exists():
+            found.add(p)
+    return sorted(found)
+
+
+def _load(name: str) -> dict:
+    try:
+        return json.loads((STATE_DIR / name).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(name: str, data: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / (name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+    tmp.replace(STATE_DIR / name)
+
+
+def size_mb(repo: Path) -> int:
+    """Mirrorable size (excluded artefacts and oversized files left out), cached for SIZE_TTL_S."""
+    cache = _load("sizes.json")
+    hit = cache.get(str(repo))
+    if hit and time.time() - hit["at"] < SIZE_TTL_S:
+        return hit["mb"]
+    names = set(cfg("exclude") or [])
+    cap = int(cfg("max_file_mb") or 0) * 1048576
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in names]
+        for f in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, f))
+            except OSError:
+                continue
+            if not cap or st.st_size <= cap:
+                total += st.st_size
+    mb = total // 1048576
+    cache[str(repo)] = {"mb": mb, "at": time.time()}
+    _save("sizes.json", cache)
+    return mb
+
+
+# ---- work-in-progress form for repositories too large to mirror whole
+
+def _git(repo: Path, *args: str, timeout: int = 300) -> tuple[int, str]:
+    try:
+        p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    return p.returncode, p.stdout
+
+
+def wip_files(repo: Path) -> list[str]:
+    """Changed (not deleted) and untracked, non-ignored files, relative to the repo, within the size cap."""
+    rc, out = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if rc != 0:
+        return []
+    entries = out.split("\0")
+    files, i = [], 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        xy, path = e[:2], e[3:]
+        if xy[0] in "RC":     # rename/copy: the next entry is the old path
+            i += 1
+        if "D" in xy:
+            continue
+        files.append(path)
+    cap = int(cfg("max_file_mb") or 0) * 1048576
+    names = set(cfg("exclude") or [])
+    keep = []
+    for f in files:
+        p = repo / f
+        if any(part in names for part in Path(f).parts):
+            continue
+        try:
+            if p.is_file() and (not cap or p.stat().st_size <= cap):
+                keep.append(f)
+        except OSError:
+            continue
+    return keep
+
+
+def wip_meta(repo: Path) -> dict:
+    meta = {"path": str(repo)}
+    for key, args in {"head": ("rev-parse", "HEAD"), "branch": ("rev-parse", "--abbrev-ref", "HEAD"),
+                      "remotes": ("remote", "-v")}.items():
+        rc, out = _git(repo, *args, timeout=30)
+        meta[key] = out.strip() if rc == 0 else ""
+    rc, out = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", timeout=30)
+    meta["refs"] = out.strip()
+    return meta
+
+
+def mirror_wip(repo: Path, status: dict) -> dict:
+    """Push changed/untracked files, unpushed commits (bundle) and metadata to <dest>:.cache/aetheris-mirror/wip/."""
+    key = hashlib.sha1(str(repo).encode()).hexdigest()[:10]
+    remote = f"{REMOTE_DIR}/wip/{repo.name}-{key}/"
+    meta = wip_meta(repo)
+    files = wip_files(repo)
+    meta["wip_files"] = len(files)
+    with tempfile.TemporaryDirectory(prefix="aetheris-mirror-") as td:
+        tdir = Path(td)
+        (tdir / "meta.json").write_text(json.dumps(meta, indent=1))
+        prev = status.get("wip_refs", {}).get(str(repo))
+        new_refs = meta["refs"]
+        bundle_note = "unchanged"
+        if prev != new_refs:
+            rc, _ = _git(repo, "bundle", "create", str(tdir / "unpushed.bundle"), "--branches", "--not", "--remotes")
+            bundle_note = "written" if rc == 0 and (tdir / "unpushed.bundle").exists() else "none"
+        rc1, out1 = rsync(str(tdir) + "/", remote, ["--exclude", "files/"] + ([] if bundle_note == "written" else
+                                                                             ["--exclude", "unpushed.bundle"]))
+        if bundle_note == "none":     # nothing unpushed any more: drop a stale bundle
+            _ssh(f"rm -f {shlex.quote(remote + 'unpushed.bundle')}", 30)
+        lst = tdir / "files.lst"
+        lst.write_text("\n".join(files) + ("\n" if files else ""))
+        rc2, out2 = rsync(str(repo) + "/", remote + "files/", ["--files-from", str(lst)])
+    # files no longer changed (committed, reverted, deleted) leave the copy too
+    gone = sorted(set(status.get("wip_files", {}).get(str(repo), [])) - set(files))
+    if gone and rc2 == 0:
+        _ssh("cd " + shlex.quote(remote + "files") + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), 60)
+    ok = rc1 == 0 and rc2 == 0
+    if ok:
+        status.setdefault("wip_refs", {})[str(repo)] = new_refs if bundle_note != "unchanged" else prev
+        status.setdefault("wip_files", {})[str(repo)] = files
+    return {"mode": "wip", "ok": ok, "files": len(files), "bundle": bundle_note,
+            "err": "" if ok else (out1 if rc1 else out2)}
+
+
+# ---- one pass
+
+def active_elsewhere() -> str:
+    """The host named in the destination's active marker when it is not this one ("" = go ahead)."""
+    rc, out = _ssh(f"cat {REMOTE_DIR}/active 2>/dev/null || true", 30)
+    if rc != 0:
+        raise ConnectionError(out or f"ssh rc {rc}")
+    name = out.strip().splitlines()[0].strip() if out.strip() else ""
+    return name if name and name != host_id() else ""
+
+
+def run_pass() -> dict:
+    if not cfg("dest"):
+        return {"ok": False, "skipped": "mirror.dest is not set"}
+    started = time.time()
+    status = _load("status.json")
+    try:
+        other = active_elsewhere()
+    except ConnectionError as e:
+        status.update(last_attempt=started, last_error=f"destination unreachable: {e}"[:300])
+        _save("status.json", status)
+        return {"ok": False, "error": status["last_error"]}
+    if other:
+        status.update(last_attempt=started, last_error=f"paused: {other} holds the work")
+        _save("status.json", status)
+        return {"ok": False, "paused_for": other}
+
+    items: dict[str, dict] = {}
+    for sp in cfg("state_paths") or []:
+        p = expand(sp)
+        if not p.exists():
+            continue
+        src = str(p) + ("/" if p.is_dir() else "")
+        rc, out = rsync(src, dest_path(p) + ("/" if p.is_dir() else ""), excludes() if p.is_dir() else [])
+        items[str(p)] = {"mode": "state", "ok": rc == 0, "err": "" if rc == 0 else out}
+
+    limit = int(cfg("full_repo_max_mb") or 0)
+    for repo in repos():
+        try:
+            mb = size_mb(repo)
+            if limit and mb > limit:
+                items[str(repo)] = {**mirror_wip(repo, status), "mb": mb}
+            else:
+                rc, out = rsync(str(repo) + "/", dest_path(repo) + "/", excludes())
+                items[str(repo)] = {"mode": "full", "ok": rc == 0, "mb": mb, "err": "" if rc == 0 else out}
+        except Exception as e:     # one bad repo must not stop the rest
+            items[str(repo)] = {"mode": "?", "ok": False, "err": f"{type(e).__name__}: {e}"[:300]}
+
+    failed = [k for k, v in items.items() if not v["ok"]]
+    status.update(host=host_id(), last_attempt=started, took_s=round(time.time() - started, 1), items=items,
+                  failed=failed, last_error="" if not failed else f"{len(failed)} item(s) failed")
+    if not failed:
+        status["last_ok"] = started
+    _save("status.json", status)
+    summary = {k: status[k] for k in ("host", "last_attempt", "last_ok", "took_s", "failed") if k in status}
+    _push_status(summary)
+    return {"ok": not failed, **summary}
+
+
+def _push_status(summary: dict) -> None:
+    """Leave the pass summary on the destination so the standby knows how fresh its copy is."""
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(summary, f)
+        tmp = f.name
+    try:
+        subprocess.run(["rsync", "-e", _rsh(), "--mkpath", tmp, target(f"{REMOTE_DIR}/status.json")],
+                       capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        os.unlink(tmp)
+
+
+def run_locked() -> dict:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "lock", "w") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ok": True, "skipped": "previous pass still running"}
+        return run_pass()
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "run":
+        if not config.enabled("mirror"):
+            print(json.dumps({"ok": True, "skipped": "mirror.enabled is false"}))
+            return 0
+        res = run_locked()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if cmd == "status":
+        print(json.dumps(_load("status.json"), indent=1))
+        return 0
+    if cmd == "repos":
+        limit = int(cfg("full_repo_max_mb") or 0)
+        for r in repos():
+            mb = size_mb(r)
+            print(f"{mb:>8} MB  {'wip ' if limit and mb > limit else 'full'}  {r}")
+        return 0
+    print("usage: python -m aetheris.mirror run|status|repos", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
