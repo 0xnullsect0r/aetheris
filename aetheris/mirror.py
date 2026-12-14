@@ -509,7 +509,14 @@ def fence(now: float | None = None) -> dict:
         return {"ok": True, "skipped": "not the worker host (mirror.host_id is another machine)"}
     why = ""
     try:
-        other = active_elsewhere()
+        other = ""
+        for i in range(len(dests())):     # every address of the standby before calling it cut off
+            try:
+                other = active_elsewhere()
+                break
+            except ConnectionError:
+                if i == len(dests()) - 1 or not next_dest():
+                    raise
         st["last_contact"] = now
         if other:
             why = f"{other} holds the work"

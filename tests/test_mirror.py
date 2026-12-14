@@ -302,3 +302,27 @@ def test_a_dropped_connection_is_retried_on_the_alternate_address(monkeypatch):
     finally:
         mirror._DEST_I = 0
         config.C["mirror"] = old
+
+
+def test_fence_tries_every_address_before_calling_the_standby_unreachable(monkeypatch):
+    src, dest, state, old = setup(full_max_mb=100)
+    import socket
+    try:
+        config.C["mirror"].update(dest="u@lan", dest_alt=["u@tailnet"], fence_after_s=150,
+                                  host_id=socket.gethostname())
+        mirror._DEST_I = 0
+        seen = []
+
+        def ae():
+            seen.append(mirror.dest())
+            if mirror.dest() == "u@lan":
+                raise ConnectionError("lan down")
+            return ""
+        monkeypatch.setattr(mirror, "active_elsewhere", ae)
+        monkeypatch.setattr(mirror, "worker_pids", lambda: [999999])
+        res = mirror.fence(1000.0)
+        assert res["fenced"] == [] and seen == ["u@lan", "u@tailnet"]
+        assert mirror._load("fence.json")["last_contact"] == 1000.0     # reached: not cut off
+    finally:
+        mirror._DEST_I = 0
+        config.C["mirror"] = old
