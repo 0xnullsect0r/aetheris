@@ -6,8 +6,19 @@ from pathlib import Path
 BUILD = Path(__file__).with_name("BUILD")
 
 
+_LOADED: dict | None = None
+
+
 def info() -> dict:
-    """{version, commit, built} of the running code."""
+    """{version, commit, built} of the RUNNING code: read once, when this process first asks (at startup), so a
+    deploy that has written a new BUILD but not restarted yet never reports the new version."""
+    global _LOADED
+    if _LOADED is None:
+        _LOADED = _read()
+    return dict(_LOADED)
+
+
+def _read() -> dict:
     try:
         d = json.loads(BUILD.read_text())
         if d.get("version"):

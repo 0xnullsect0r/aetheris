@@ -11,6 +11,8 @@ from aiohttp import web
 from . import app_hub, config, db, jobs, ssh_access, sunshine as _sun
 
 STARTED = time.time()
+from . import version as _version  # noqa: E402
+_version.info()   # the running version, read once at startup
 
 log = logging.getLogger("aetheris.api")
 _events: dict[str, asyncio.Event] = {}

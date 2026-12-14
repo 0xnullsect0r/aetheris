@@ -31,11 +31,17 @@ def test_running_version_prefers_the_build_file():
     V.BUILD = __import__("pathlib").Path(p)
     try:
         open(p, "w").write(json.dumps({"version": "0.3.99", "commit": "abc1234", "built": "now"}))
+        V._LOADED = None
         assert V.version() == "0.3.99+abc1234" and V.info()["built"] == "now"
+        # a deploy writes a new BUILD before the restart: the running process still reports what it loaded
+        open(p, "w").write(json.dumps({"version": "0.3.100", "commit": "def5678", "built": "later"}))
+        assert V.version() == "0.3.99+abc1234"
         os.unlink(p)
+        V._LOADED = None
         assert V.version()                                    # falls back to the package version
     finally:
         V.BUILD = orig
+        V._LOADED = None
 
 
 def test_self_deploy_writes_the_build_version():
