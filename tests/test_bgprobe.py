@@ -100,3 +100,20 @@ def test_idle_suspend_spares_background_work():
     w.bg_waiting = []
     asyncio.run(m.suspend_idle(60))
     assert hit == [1]
+
+
+def test_orphaned_session_still_on_the_host_is_working_not_suspended():
+    w = W(alive=False, la=0)
+    w.status = "idle"
+    bgprobe.live, bgprobe.live_at = {}, 0.0                  # nothing probed yet
+    assert app_stream.worker_state(w) == "suspended"
+    bgprobe.apply([w], {SID: []})
+    assert app_stream.worker_state(w) == "running"          # its session runs on: a turn it was cut off in
+    bgprobe.apply([w], {SID: ["gh run"]})
+    assert app_stream.worker_state(w) == "background"
+    bgprobe.apply([w], {})
+    assert app_stream.worker_state(w) == "suspended"
+    bgprobe.live_at = 0                                       # a stale probe proves nothing
+    bgprobe.apply([w], {SID: []})
+    bgprobe.live_at = time.time() - 3600
+    assert app_stream.worker_state(w) == "suspended"

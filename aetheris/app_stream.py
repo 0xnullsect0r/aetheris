@@ -210,11 +210,14 @@ def worker_state(w) -> str:
     resumes) · exited · stopped · new."""
     if getattr(w, "busy", False):
         return "running"
+    from . import bgprobe
     if w.proc_alive():
-        from . import bgprobe
         if getattr(w, "bg_waiting", None) or time.time() - (getattr(w, "last_activity", 0) or 0) < bgprobe.RECENT_S:
             return "background"
         return "idle"
+    if bgprobe.is_live(getattr(w, "session_id", "")):
+        # cut off from us by a restart but still running on the worker host (orphaned): working, not suspended
+        return "background" if getattr(w, "bg_waiting", None) else "running"
     st = w.status
     if st in ("stopped", "gone"):
         return "stopped"
@@ -365,7 +368,7 @@ class WorkerStream:
             st = worker_state(self.w)
         except Exception:
             return
-        key = (st, tuple(getattr(self.w, "bg_waiting", None) or []))
+        key = (st, tuple(getattr(self.w, "bg_waiting", None) or []))   # waiting_on changes are news too
         if key == getattr(self, "_state_key", None):
             return
         self._state_key = key

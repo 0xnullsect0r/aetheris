@@ -94,29 +94,46 @@ async def run_ps() -> str | None:
     return out.decode(errors="replace") if p.returncode == 0 else None
 
 
+# every claude session running on the worker host at the last probe (incl. ones cut off from us by a restart)
+live: dict[str, list[str]] = {}
+live_at = 0.0
+
+
+def is_live(session_id: str, now: float | None = None) -> bool:
+    """The session runs on the worker host (per a probe at most 3 periods old)."""
+    return bool(session_id) and session_id in live and (now or time.time()) - live_at < 3 * PROBE_S + 10
+
+
+def _key(w) -> tuple:
+    return (tuple(getattr(w, "bg_waiting", None) or []), getattr(w, "_bg_live", False))
+
+
 def apply(workers, found: dict[str, list[str]], now: float | None = None) -> list:
-    """Store each worker's background shells -> the workers whose list changed."""
+    """Store each worker's background shells (and whether its session runs on the host) -> the changed ones."""
+    global live, live_at
     now = now or time.time()
+    live, live_at = dict(found), now
     changed = []
     for w in workers:
-        new = list(found.get(w.session_id, [])) if not w.busy else []
-        if new != getattr(w, "bg_waiting", []):
-            changed.append(w)
-        w.bg_waiting = new
+        before = _key(w)
+        w.bg_waiting = list(found.get(w.session_id, [])) if not w.busy else []
+        w._bg_live = w.session_id in found
         w.bg_checked = now
+        if _key(w) != before:
+            changed.append(w)
     return changed
 
 
 async def probe_once(manager) -> None:
-    up = [w for w in list(manager.workers.values()) if w.proc_alive()]
-    if not any(not w.busy for w in up):
-        for w in apply(up, {}):
+    ws = [w for w in list(manager.workers.values()) if not w.busy]
+    if not ws:
+        for w in apply(list(manager.workers.values()), live):
             w._app_state()
         return
     text = await run_ps()
     if text is None:
         return
-    for w in apply(up, parse_ps(text)):
+    for w in apply(list(manager.workers.values()), parse_ps(text)):
         w._app_state()
 
 
