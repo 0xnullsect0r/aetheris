@@ -207,6 +207,30 @@ def test_tick_logs_outcome_and_watchdog_alerts():
     b._proactive.cancel()
 
 
+def test_watchdog_allows_the_longer_ticks_the_usage_governor_asks_for(monkeypatch):
+    """At RED the governor stretches ticks 3x (30 min); the watchdog called that 'stuck' every 20 min."""
+    from aetheris import governor
+    reset()
+
+    class Bot:
+        def __init__(self):
+            self.events, self._proactive = [], None
+
+        async def report_to_main(self, e, u="normal"):
+            self.events.append(e)
+
+        async def audit_post(self, t):
+            pass
+    monkeypatch.setattr(governor, "tick_factor", lambda now=None: 3.0)
+    b = Bot()
+    db.kv_set("proactive_last_tick_done", time.time() - proactive.STALE_ALERT_S - 60)   # 21 min: fine at 3x
+    proactive.STARTED = time.time() - 99999
+    assert run(_wd(b)) is None and not b.events
+    db.kv_set("proactive_last_tick_done", time.time() - 3 * proactive.STALE_ALERT_S - 60)
+    assert run(_wd(b)) and b.events
+    b._proactive.cancel()
+
+
 async def _wd(b):
     r = await proactive.watchdog(b)
     return r

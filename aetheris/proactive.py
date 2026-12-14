@@ -1094,7 +1094,8 @@ async def watchdog(bot) -> str | None:
     if not config.get("proactive.enabled"):
         return None
     age = stale_for()
-    if age < STALE_ALERT_S:
+    from . import governor
+    if age < STALE_ALERT_S * max(1.0, governor.tick_factor()):   # the usage governor stretches the tick interval
         if db.kv_get("proactive_stale_alerted"):
             db.kv_set("proactive_stale_alerted", 0)
             db.audit("aetheris", "proactive_recovered", f"loop ticking again after {int(age)}s")

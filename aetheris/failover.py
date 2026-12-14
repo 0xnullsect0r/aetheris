@@ -137,6 +137,45 @@ async def present_on_standby(paths: list[str]) -> set[str]:
     return set(out.split("\n")) if rc == 0 else set()
 
 
+ACTIVE_S = 900      # a worker active this recently counts as mid-task when the host changes
+RESUME_DELAY_S = 45  # let the old host's fence end its copy first (it checks every 30 s)
+FAILOVER_PROMPT = ("({name}) The worker host stopped answering, so this session continues on the standby host: same "
+                   "paths, with a copy of your work from about {age} min before the cut (anything newer on the old "
+                   "host may be missing until it is back). Check the state first (git status/log, the files you "
+                   "were editing), then continue your task.")
+FAILBACK_PROMPT = ("({name}) The main worker host is back and this session moved back to it; what you did on the "
+                   "standby was copied over (newer files win). Check the state first, then continue your task.")
+
+
+def _active(w, now: float) -> bool:
+    relaying = getattr(w, "relaying", None)
+    return bool(w.busy or (relaying and relaying()) or now - (getattr(w, "last_activity", 0) or 0) < ACTIVE_S)
+
+
+async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float) -> list[str]:
+    """Resume the sessions that were mid-task when the host changed (on the new host), unless their project is
+    archived/paused or the usage governor holds them back."""
+    from . import governor
+    from .workers import is_archived
+    await asyncio.sleep(delay)
+    done = []
+    for wid in ids:
+        w = manager.get(wid) if hasattr(manager, "get") else None
+        if w is None or w.status in ("stopped", "gone") or is_archived(w.project):
+            continue
+        st = ((db.kv_get("project_state", {}) or {}).get(w.scope() if hasattr(w, "scope") else w.project) or {})
+        if st.get("state") == "paused" or not governor.may_auto_resume(w.project):
+            continue
+        try:
+            await w.send(prompt)
+            done.append(wid)
+        except Exception:
+            log.exception("resuming %s after the host change failed", wid)
+    if done:
+        db.audit("aetheris", "failover_resume", ", ".join(done))
+    return done
+
+
 def _report(bot, text: str, urgency: str = "normal") -> None:
     db.audit("aetheris", "failover", text)
     log.warning("%s", text)
@@ -156,6 +195,8 @@ async def failover(bot, manager, down_s: float) -> bool:
         _report(bot, f"failover to the standby failed (marker: {out.strip()[:200]})", "urgent")
         return False
     age = await mirror_age()
+    now = time.time()
+    was_active = [w.id for w in manager.workers.values() if _active(w, now)]
     _point(True)
     db.kv_set(KV, {"active": "standby", "since": time.time()})   # parked ids are added below
     workers = list(manager.workers.values())
@@ -175,7 +216,11 @@ async def failover(bot, manager, down_s: float) -> bool:
             w.set_status("suspended")
             parked.append(w.project)
             parked_ids.append(w.id)
-    db.kv_set(KV, {**state(), "parked": parked_ids})   # never moved: failback leaves them alone on the primary
+    moved = [wid for wid in was_active if wid not in parked_ids]
+    db.kv_set(KV, {**state(), "parked": parked_ids, "moved": moved})   # parked: failback leaves them alone
+    if moved:
+        asyncio.create_task(_resume_moved(bot, manager, moved, FAILOVER_PROMPT.format(
+            name=config.NAME, age=int(age / 60) if age is not None else "?"), RESUME_DELAY_S))
     copy = f"its copy there is {int(age / 60)} min old" if age is not None else "its copy's age is unknown"
     _report(bot, f"{config.WORKSTATION} has been unreachable for {int(down_s / 60)} min: I moved the workers to "
                  f"the standby ({copy}) and the cut-off sessions resume there."
@@ -214,11 +259,15 @@ async def failback(bot, manager) -> bool:
                      "standby", "urgent")
         return False
     _point(False)
+    now = time.time()
+    back = [w.id for w in workers if _active(w, now) and w.id not in parked]
     since = state().get("since") or time.time()
     db.kv_set(KV, {"active": "primary", "since": time.time(), "last_failover": since})
     for w in workers:
         if w.proc is not None and w.proc.returncode is None:
             w.proc.kill()
+    if back:
+        asyncio.create_task(_resume_moved(bot, manager, back, FAILBACK_PROMPT.format(name=config.NAME), 5))
     kept = res.get("replaced", 0)
     _report(bot, f"{config.WORKSTATION} is back: the work done on the standby "
                  f"({int((time.time() - since) / 60)} min) was copied back and the workers run there again."

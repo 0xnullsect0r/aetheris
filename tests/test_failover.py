@@ -3,6 +3,7 @@ the takeover marker, points the worker host at the standby, cuts the dead links 
 isn't on the standby; failback waits for the primary to stay up, never cuts a turn, pulls the work back first
 and only then points at the primary again."""
 import asyncio
+import types
 import os
 import sys
 
@@ -14,13 +15,13 @@ from aetheris import config, db, failover  # noqa: E402
 
 _ORIG = (config.WORKER_HOST, config.REMOTE_AETHERIS_DIR, failover.PRIMARY_HOST, failover.PRIMARY_DIR,
          failover.probe, failover.ssh, failover.sync_code, failover.mirror_age, failover.present_on_standby,
-         failover._tick_soon, dict(config.C.get("workers", {})))
+         failover._tick_soon, dict(config.C.get("workers", {})), failover._resume_moved)
 
 
 def teardown_module(module=None):
     (config.WORKER_HOST, config.REMOTE_AETHERIS_DIR, failover.PRIMARY_HOST, failover.PRIMARY_DIR, failover.probe,
      failover.ssh, failover.sync_code, failover.mirror_age, failover.present_on_standby, failover._tick_soon,
-     workers) = _ORIG
+     workers, failover._resume_moved) = _ORIG
     config.C["workers"] = workers
     db.kv_set(failover.KV, {})
 
@@ -39,6 +40,8 @@ class FakeWorker:
         self.id, self.cwd, self.busy, self.status = wid, cwd, busy, "running" if busy else "idle"
         self.proc, self.project = FakeProc(), wid
         self.session_id = {"w1": "11111111-aaaa", "w2": "22222222-bbbb"}.get(wid, "33333333-cccc")
+        import time as _t
+        self.last_activity = _t.time() if busy else 0
 
     def set_status(self, s):
         self.status = s
@@ -53,8 +56,17 @@ class FakeManager:
         self.workers = {w.id: w for w in ws}
 
 
+RESUMED = []
+
+
 def rig(primary_up, standby_up=True, pull_rc=0):
     calls = []
+    RESUMED.clear()
+
+    async def resume_moved(bot, manager, ids, prompt, delay):
+        RESUMED.append((list(ids), "standby" if "standby host" in prompt else "back"))
+        return ids
+    failover._resume_moved = resume_moved
     failover.PRIMARY_HOST, failover.PRIMARY_DIR = "pc", "/srv/w/aetheris"
     config.WORKER_HOST, config.REMOTE_AETHERIS_DIR = "pc", "/srv/w/aetheris"
     config.C.setdefault("workers", {})["standby"] = {"host": "u@standby", "remote_dir": "/opt/aetheris",
@@ -103,6 +115,7 @@ def test_failover_after_consecutive_failures_and_failback_after_stable_up():
     assert ("sync", "") in calls and any("standby > .cache/aetheris-mirror/active" in c for _, c in calls)
     assert small.proc.killed and big.proc.killed            # dead links cut
     assert big.status == "suspended" and small.status != "suspended"   # repo not on the standby: parked
+    assert RESUMED == [(["w1"], "standby")]          # the mid-task session resumes there; the parked one doesn't
     # restart while on the standby keeps the standby
     config.WORKER_HOST = "pc"
     failover.apply_saved()
@@ -116,6 +129,7 @@ def test_failover_after_consecutive_failures_and_failback_after_stable_up():
     small.busy = False
     assert asyncio.run(failover.check(None, m, t0 + 960)) == "failed back"
     assert config.WORKER_HOST == "pc" and config.REMOTE_AETHERIS_DIR == "/srv/w/aetheris"
+    assert RESUMED[-1][1] == "back" and "w2" not in RESUMED[-1][0]
     order = [c for _, c in calls]
     pull_i = next(i for i, c in enumerate(order) if "mirror pull" in c)
     mark_i = next(i for i, c in enumerate(order) if c.startswith("echo pc >"))
@@ -161,3 +175,30 @@ if __name__ == "__main__":
             fn()
             print("ok", name)
     teardown_module()
+
+
+def test_resume_moved_skips_paused_archived_and_held_back_projects():
+    from aetheris import governor
+    real = _ORIG[-1]
+    sent = []
+
+    class Wk:
+        def __init__(self, wid, project, status="idle"):
+            self.id, self.project, self.status = wid, project, status
+
+        def scope(self):
+            return self.project
+
+        async def send(self, text):
+            sent.append((self.id, text))
+    ws = {w.id: w for w in (Wk("a", "alpha"), Wk("b", "beta"), Wk("c", "gamma", status="stopped"))}
+    m = types.SimpleNamespace(get=ws.get)
+    db.kv_set("project_state", {"beta": {"state": "paused"}})
+    orig = governor.may_auto_resume
+    governor.may_auto_resume = lambda p, now=None: True
+    try:
+        out = asyncio.run(real(None, m, ["a", "b", "c", "missing"], "continue", 0))
+    finally:
+        governor.may_auto_resume = orig
+        db.kv_set("project_state", {})
+    assert out == ["a"] and sent == [("a", "continue")]
