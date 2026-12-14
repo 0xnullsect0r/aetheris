@@ -483,7 +483,16 @@ def fence(now: float | None = None) -> dict:
             why = f"cut off from the standby for {int(now - last)} s"
     killed = []
     if why:
+        # workers in repos the standby never gets (skip_repos) can't continue there: ending them loses work for
+        # nothing, so they keep running here
+        skip = [str(expand(x)).rstrip("/") for x in cfg("skip_repos") or []]
         for pid in worker_pids():
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            if any(cwd == x or cwd.startswith(x + "/") for x in skip):
+                continue
             try:
                 os.kill(pid, signal.SIGTERM)
                 killed.append(pid)

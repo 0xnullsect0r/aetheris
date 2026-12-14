@@ -37,7 +37,8 @@ class FakeProc:
 class FakeWorker:
     def __init__(self, wid, cwd, busy=False):
         self.id, self.cwd, self.busy, self.status = wid, cwd, busy, "running" if busy else "idle"
-        self.proc, self.session_id, self.project = FakeProc(), f"{wid}-0000-1111", wid
+        self.proc, self.project = FakeProc(), wid
+        self.session_id = {"w1": "11111111-aaaa", "w2": "22222222-bbbb"}.get(wid, "33333333-cccc")
 
     def set_status(self, s):
         self.status = s
@@ -120,6 +121,9 @@ def test_failover_after_consecutive_failures_and_failback_after_stable_up():
     mark_i = next(i for i, c in enumerate(order) if c.startswith("echo pc >"))
     assert pull_i < mark_i                          # work comes back before the marker is handed back
     assert any("aetheris-reap" in c for c in order[:pull_i])     # stale sessions on the primary reaped first
+    reaps = " ".join(c for c in order[:pull_i] if "aetheris-reap" in c)
+    assert "11111111-aaaa" in reaps                  # moved to the standby: its stale copy on the primary is reaped
+    assert "22222222-bbbb" not in reaps              # parked (repo not on the standby): left running on the primary
     assert not failover.on_standby()
 
 

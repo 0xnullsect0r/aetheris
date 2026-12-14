@@ -157,7 +157,7 @@ async def failover(bot, manager, down_s: float) -> bool:
         return False
     age = await mirror_age()
     _point(True)
-    db.kv_set(KV, {"active": "standby", "since": time.time()})
+    db.kv_set(KV, {"active": "standby", "since": time.time()})   # parked ids are added below
     workers = list(manager.workers.values())
     for w in workers:      # links to the dead host: cut them so their workers exit and get resumed on the standby
         for p in (w.proc, getattr(w, "_relay_proc", None)):
@@ -169,14 +169,17 @@ async def failover(bot, manager, down_s: float) -> bool:
     open_ws = [w for w in workers if w.status not in ("stopped", "gone")]
     here = await present_on_standby(sorted({w.cwd for w in open_ws}))
     parked = []
+    parked_ids = []
     for w in open_ws:
         if w.cwd not in here:
             w.set_status("suspended")
             parked.append(w.project)
+            parked_ids.append(w.id)
+    db.kv_set(KV, {**state(), "parked": parked_ids})   # never moved: failback leaves them alone on the primary
     copy = f"its copy there is {int(age / 60)} min old" if age is not None else "its copy's age is unknown"
     _report(bot, f"{config.WORKSTATION} has been unreachable for {int(down_s / 60)} min: I moved the workers to "
                  f"the standby ({copy}) and the cut-off sessions resume there."
-            + (f" Not resumed (repo too large to be copied whole, its uncommitted work is saved): "
+            + (f" Not moved (their repos are not on the standby; they stay on {config.WORKSTATION}): "
                f"{', '.join(sorted(set(parked)))}." if parked else ""), "urgent")
     asyncio.create_task(_tick_soon(bot))
     return True
@@ -190,7 +193,8 @@ async def failback(bot, manager) -> bool:
         if w.proc is not None and w.proc.returncode is None:
             await w.suspend()
     from .workers import reap_cmd
-    sids = [w.session_id for w in workers if w.session_id]
+    parked = set(state().get("parked") or [])   # stayed on the primary (repo not on the standby): never reaped
+    sids = [w.session_id for w in workers if w.session_id and w.id not in parked]
     reap = "; ".join(reap_cmd(s) for s in sids) or "true"
     await ssh(PRIMARY_HOST, reap, 120)
     py = f"{PRIMARY_DIR}/.venv/bin/python"

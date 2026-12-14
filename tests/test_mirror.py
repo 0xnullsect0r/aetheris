@@ -263,8 +263,15 @@ def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_wor
         time.sleep(0.3)
         (dest / ".cache/aetheris-mirror").mkdir(parents=True, exist_ok=True)
         (dest / ".cache/aetheris-mirror/active").write_text("standby\n")
+        pc_only = src / "pc-only-repo"
+        pc_only.mkdir()
+        w3 = sp.Popen(stand_in, cwd=pc_only)              # a worker in a repo the standby never gets
+        procs.append(w3)
+        time.sleep(0.3)
+        config.C["mirror"]["skip_repos"] = [str(pc_only)]
         res = mirror.fence(t0 + 210)
         assert res["fenced"] == [w2.pid] and "standby holds the work" in res["why"]
+        assert w3.poll() is None                          # spared: it can't continue on the standby
         config.C["mirror"]["host_id"] = "some-other-machine"           # e.g. the standby reading the same config
         assert "skipped" in mirror.fence(t0 + 220)
     finally:
