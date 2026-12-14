@@ -4,7 +4,8 @@ Aetheris never reads secret values: it finds items by name, then runs commands w
 environment variables by `pass-cli run` (which also masks them in output). Every access carries a reason that
 shows up in the agent's monitor/audit log in Proton Pass.
 
-Enabled with secrets_vault.provider: proton-pass; pass-cli runs on the worker host.
+Enabled with secrets_vault.provider: proton-pass; pass-cli runs on the worker host, or on the brain's own host
+with secrets_vault.local: true.
 Policy (default): the vault is loosely gated. Non-vital items go through. Vital items (secrets_vault.vital_pattern:
 money, identity, the vault account itself, primary email accounts, 2FA seeds) need a grant first: the owner said
 "you can use X" (a stored grant memory) or approved it before.
@@ -20,6 +21,9 @@ from . import config, db, host
 VITAL = re.compile(config.get("secrets_vault.vital_pattern") or config.DEFAULT_VITAL, re.I)
 # on the worker host, written by deploy/pass-setup.sh; holds PROTON_PASS_AGENT_TOKEN (+ PROTON_PASS_AGENT_EXPIRES)
 PASS_ENV = config.get("secrets_vault.env_file") or "~/.config/aetheris/pass.env"
+# pass-cli on the brain's own host (secrets_vault.local) instead of the worker host: secrets keep working when the
+# worker host is down
+LOCAL = bool(config.get("secrets_vault.local"))
 
 
 def enabled() -> bool:
@@ -118,10 +122,10 @@ def failure(rc: int, info: dict) -> str | None:
 async def _sh(script: str, timeout: int) -> tuple[int, str]:
     """host.sh with one retry when the worker host itself wasn't reached (ssh error / timeout before the heal
     preamble printed anything). A transport hiccup must never read as "Pass isn't connected"."""
-    rc, out = await host.sh(script, timeout)
+    rc, out = await host.sh(script, timeout, local=LOCAL)
     if rc in TRANSPORT_RC and "AETHERIS_PASS_" not in (out or ""):
         await asyncio.sleep(2)
-        rc, out = await host.sh(script, timeout)
+        rc, out = await host.sh(script, timeout, local=LOCAL)
     return rc, out
 
 

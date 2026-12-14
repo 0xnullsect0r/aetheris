@@ -158,7 +158,8 @@ DEFAULTS: dict = {
     "sunshine": {"enabled": False, "api_url": "https://localhost:47990", "user": "sunshine",
                  "password_file": "~/.config/sunshine/password.txt",
                  "units": ["app-dev.lizardbyte.app.Sunshine", "sunshine"]},
-    "secrets_vault": {"provider": "none", "env_file": "~/.config/aetheris/pass.env", "vital_pattern": DEFAULT_VITAL},
+    "secrets_vault": {"provider": "none", "env_file": "~/.config/aetheris/pass.env", "vital_pattern": DEFAULT_VITAL,
+                      "local": False},   # True: pass-cli runs on the brain's host, not the worker host
     "monitors": {"enabled": True, "interval_minutes": 15, "sites": {}, "disks": {}},
     "community_watch": {
         "enabled": False,

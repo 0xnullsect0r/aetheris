@@ -5,16 +5,17 @@ import shlex
 from . import config
 
 
-def argv(cmd: str) -> list[str]:
-    """argv that runs cmd on the worker host (for long-running streams, e.g. tail -F)."""
-    if config.WORKER_HOST:
+def argv(cmd: str, local: bool = False) -> list[str]:
+    """argv that runs cmd on the worker host (for long-running streams, e.g. tail -F); local=True: on this host."""
+    if config.WORKER_HOST and not local:
         return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
                 config.WORKER_HOST, "cd ~ && bash -lc " + shlex.quote(cmd)]
     return ["bash", "-lc", cmd]
 
 
-async def sh(cmd: str, timeout: int = 60) -> tuple[int, str]:
-    argv_ = argv(cmd)
+async def sh(cmd: str, timeout: int = 60, local: bool = False) -> tuple[int, str]:
+    """Run cmd on the worker host (local=True: on the brain's own host)."""
+    argv_ = argv(cmd, local)
     proc = await asyncio.create_subprocess_exec(*argv_, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL,
                                                 cwd=str(config.HOME))

@@ -202,6 +202,8 @@ sunshine:                          # the `sunshine` tool: Sunshine/Moonlight on 
 secrets_vault:                     # the `pass` tool; the assistant never sees secret values
   provider: none                   # none | proton-pass (then run deploy/pass-setup.sh on the worker host)
   env_file: ~/.config/aetheris/pass.env
+  local: false                     # true: pass-cli runs on the brain's own host (works when the worker host is down;
+                                   # install pass-cli there and put the agent token in env_file, mode 600)
   # vital_pattern: regex of item names that always need your OK (default: banks, identity, email, 2FA, ...)
 
 monitors:                          # cheap health checks; alert on change

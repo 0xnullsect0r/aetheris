@@ -39,7 +39,7 @@ def fake_host(h: Path, fail_first: int = 0):
     """host.sh replacement: runs locally in the sandbox HOME; the first `fail_first` calls act like ssh failing."""
     state = {"n": 0}
 
-    async def sh(cmd, timeout=60):
+    async def sh(cmd, timeout=60, local=False):
         state["n"] += 1
         if state["n"] <= fail_first:
             return 255, "ssh: connect to host worker port 22: Connection timed out\n"
@@ -99,3 +99,23 @@ def test_run_ok():
     sh, _ = fake_host(sandbox())
     out = with_host(sh, lambda: pass_vault.run_with_secrets("echo hi", {"X": "pass://Personal/Other/password"}, "t"))
     assert out.startswith("exit 0") and "hi" in out, out
+
+
+def test_local_mode_runs_pass_cli_on_the_brain_host():
+    """secrets_vault.local: the pass tool keeps working when the worker host is gone (it runs here)."""
+    calls = []
+    orig_sh = host.sh
+
+    async def sh(cmd, timeout=60, local=False):
+        calls.append(local)
+        return 0, "AETHERIS_PASS_STATUS=ok\n(no matching items)"
+    host.sh = sh
+    orig_local = pass_vault.LOCAL
+    try:
+        pass_vault.LOCAL = True
+        asyncio.run(pass_vault.search("x", "t"))
+        pass_vault.LOCAL = False
+        asyncio.run(pass_vault.search("x", "t"))
+    finally:
+        host.sh, pass_vault.LOCAL = orig_sh, orig_local
+    assert calls == [True, False]
