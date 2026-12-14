@@ -914,6 +914,10 @@ class AetherisBot(discord.Client, Sink):
                                  {"role": "user", "text": text, "source": src})
                     api.answer_question(pend[-1]["id"], resolve_choice(text, json.loads(q["options"] or "[]")))
                     return True
+                from .workers import is_archived
+                if is_archived(w.project):   # the owner wrote to the archived project's agent: restoring it
+                    from . import proactive
+                    proactive.mark_project(w.project, "active", "restored: the owner wrote in its thread")
                 with app_hub.origin(src):
                     await w.send(text)
                 await self._ack(msg, "📨")  # delivered to the worker; 👀 -> ✅ when it answers
@@ -1703,6 +1707,10 @@ class AetherisBot(discord.Client, Sink):
         is started (an error names it; for the assistant's own repo the task is queued for it instead); if the
         repo has a suspended/idle canonical worker, it is RESUMED with the task, never duplicated."""
         from . import proactive
+        from .workers import is_archived
+        if is_archived(project):
+            return (f"ERROR: {threads.title(project)} is archived, so no agent may run in it. Only {OWNER} "
+                    "restores it (or you, when they ask: projects state=active).")
         cwd = config.expand(cwd)
         sessions = proactive.recent_sessions()
         pk = self.paused_project_for(project, cwd)

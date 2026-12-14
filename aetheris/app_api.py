@@ -219,6 +219,12 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
     from .bot import resolve_choice
     p = threads.canonical(project)
     w = project_worker(p)
+    if to != "aetheris" and not _addressed(text) and project_state(p) == "done":
+        # the owner wrote to an archived project's agent: that is the owner restoring it (agents themselves can
+        # never wake an archived project)
+        from . import proactive
+        proactive.mark_project(p, "active", "restored: the owner wrote to its agent")
+        hub.emit(app_hub.project_thread(p), "notice", {"text": "Restored from the archive.", "level": "info"})
     if to == "aetheris" or _addressed(text) or (w is None and not is_paused(p)):
         tid = threads.thread_for(p)
         key = f"thread:{tid}" if tid else f"project:{p}"
@@ -247,11 +253,10 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
 
 async def archive(bot, p: str) -> tuple[int, str]:
     """The app's archive: Aetheris's mark done (proactive state done; its Discord thread archived, not deleted,
-    while Discord is on) and the idle worker suspended. A running turn is never cut off. -> (status, text)."""
+    while Discord is on), and every agent of the project halted: a turn in flight is cut, and any copy still
+    running on the worker host (e.g. orphaned by a restart) is ended. An archived project's agents can't run
+    (workers.Archived) until it is restored. -> (status, text)."""
     from . import proactive
-    w = project_worker(p)
-    if w is not None and w.busy:
-        return 409, "worker is running; interrupt or wait"
     pkey = proactive.mark_project(p, "done", "archived from the app")
     dn = db.kv_get("done_notices", {}) or {}
     if dn.pop(pkey, None) is not None:   # the owner did it: nobody needs to tell them it is done
@@ -265,10 +270,25 @@ async def archive(bot, p: str) -> tuple[int, str]:
                 out += "; thread archived to " + await bot.archive_project_thread(t, "project done", delete=False)
         except Exception as e:
             log.warning("archiving the Discord thread of %s failed: %r", pkey, e)
-    if w is not None and w.proc_alive():
-        await w.suspend()
-        out += f"; {w.id} suspended"
+    halted = await halt_project(pkey, "project archived")
+    if halted:
+        out += f"; stopped {', '.join(halted)}"
     return 200, out
+
+
+async def halt_project(p: str, why: str) -> list[str]:
+    """Halt every open worker of project p (see Worker.halt). -> ids halted."""
+    from .workers import manager
+    key = threads.canonical(p)
+    out = []
+    for r in db.q("SELECT id, project FROM workers WHERE status NOT IN ('stopped','gone')"):
+        if threads.canonical(r["project"]) != key:
+            continue
+        w = manager.get_or_load(r["id"])
+        if w is not None:
+            await w.halt(why)
+            out.append(w.id)
+    return out
 
 
 # ---------------------------------------------------------------- routes

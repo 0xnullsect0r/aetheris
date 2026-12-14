@@ -1075,7 +1075,12 @@ class Brain:
             w = manager.get(inp["worker_id"])
             if not w:
                 return "ERROR: no such worker"
-            await w.send(inp["text"])   # shown in the project's app thread as Aetheris's message
+            from .workers import Archived
+            try:
+                await w.send(inp["text"])   # shown in the project's app thread as Aetheris's message
+            except Archived as e:
+                return (f"ERROR: not sent: {e}. Only {config.OWNER} restores an archived project (or you, when "
+                        f"{config.OWNER} asks: projects state=active).")
             ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
             return f"sent to {w.id}; verified: {detail}" if ok else f"ERROR: sent to {w.id} but it is NOT running: {detail}"
         if name == "start_planner":

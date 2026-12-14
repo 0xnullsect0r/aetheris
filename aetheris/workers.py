@@ -20,6 +20,17 @@ from . import app_hub, app_stream, config, db, prompts
 log = logging.getLogger("aetheris.workers")
 QUICK_EXIT_S = 30  # a nonzero exit this soon after start is a launch failure: restart automatically
 
+
+class Archived(RuntimeError):
+    """The worker's project is archived: it may not run (nothing starts, resumes or messages it) until restored."""
+
+
+def is_archived(project: str) -> bool:
+    """Archived = the project's state is 'done' (the app's Archive, Aetheris's mark done)."""
+    from . import threads
+    st = ((db.kv_get("project_state", {}) or {}).get(threads.canonical(project)) or {}).get("state")
+    return st == "done"
+
 class Sink:
     """Interface the bot implements."""
     async def worker_text(self, w: "Worker", text: str): ...
@@ -285,6 +296,8 @@ class Worker:
     async def ensure_running(self):
         if self.proc and self.proc.returncode is None:
             return
+        if is_archived(self.project):     # second gate: nothing starts an archived project's agent
+            raise Archived(f"{self.project} is archived: its agent can't run until the project is restored")
         self.stop_relay()
         env = dict(os.environ)
         env.pop("ANTHROPIC_API_KEY", None)  # workers use the subscription login, never the capped API key
@@ -320,7 +333,10 @@ class Worker:
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
 
     async def send(self, text: str, images: list[str] | None = None):
-        """images: attachment ids, sent as image blocks of this stream-json user message (after the text)."""
+        """images: attachment ids, sent as image blocks of this stream-json user message (after the text).
+        Raises Archived when the project is archived (restore it first)."""
+        if is_archived(self.project):
+            raise Archived(f"{self.project} is archived: its agent can't run until the project is restored")
         app = app_stream.worker_stream(self)
         if app:
             app.on_send(text)   # the input (unless the app echoed it already) and a turn_start
@@ -377,6 +393,26 @@ class Worker:
                 self.proc.terminate()
             self.set_status("suspended")
             log.info("worker %s suspended (idle)", self.id)
+
+    async def halt(self, why: str) -> None:
+        """Make sure nothing of this worker runs: cut a turn in flight, end the output relay, end our process and
+        any copy of its session still running on the worker host (e.g. orphaned by a restart). Status suspended:
+        restoring the project resumes the same session."""
+        from . import host
+        self.stop_relay()
+        if self.proc is not None and self.proc.returncode is None:
+            try:
+                self.proc.terminate()
+            except ProcessLookupError:
+                pass
+        self.busy = False
+        try:
+            await host.sh(reap_cmd(self.session_id), 30)
+        except Exception:
+            log.exception("worker %s: reaping its session on the host failed", self.id)
+        self.set_status("suspended")
+        self._app_state()
+        db.audit("aetheris", "worker_halt", f"{self.id} ({self.project}): {why}"[:300])
 
     async def interrupt(self):
         """Hard stop of the current turn; the session can be resumed with the next message."""
@@ -798,7 +834,7 @@ class Manager:
         out = []
         for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone')"):
             w = self.get_or_load(r["id"])
-            if w is None or w.relaying() or w.live_state(sessions) != "orphaned":
+            if w is None or w.relaying() or w.live_state(sessions) != "orphaned" or is_archived(w.project):
                 continue
             w._relay_task = asyncio.create_task(w.relay_orphan())
             out.append(w.id)

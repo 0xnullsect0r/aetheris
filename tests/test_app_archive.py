@@ -1,6 +1,7 @@
 """Offline: archived projects. thread_obj carries the brain's project state and `archived`; done projects stay
-listed, after the others; the archive/unarchive controls mark done/active, suspend an idle worker, refuse a
-running one (409), emit a notice and audit."""
+listed, after the others; the archive/unarchive controls mark done/active, halt the project's agents (a running
+one too: archived means nothing of it runs), emit a notice and audit. An archived project's agent can't be
+sent anything, started or resumed by anyone but the owner (whose message to it restores the project)."""
 import os
 import sys
 
@@ -31,24 +32,20 @@ def test_thread_state_and_archived_listing():
 def test_archive_and_unarchive_controls():
     fresh()
     w = add_worker()
-    suspended = []
+    halted = []
 
-    async def suspend():
-        suspended.append(True)
-    w.suspend = suspend
-    w.proc_alive = lambda: True
+    async def halt(why):
+        halted.append(why)
+        w.busy = False
+    w.halt = halt
 
     async def go(c, _b):
         P = "/app/v1/threads/project%3Atestproject/control"
         assert (await c.post(P, json={"action": "unarchive"}, headers=H)).status == 409   # not archived
-        w.busy = True
+        w.busy = True                      # mid-turn: archiving still stops it (archived = nothing runs)
         r = await c.post(P, json={"action": "archive"}, headers=H)
-        assert r.status == 409 and (await r.json())["error"] == "worker is running; interrupt or wait"
-        assert app_api.project_state("testproject") == "active"
-        w.busy = False
-        r = await c.post(P, json={"action": "archive"}, headers=H)
-        assert r.status == 200 and "archived" in (await r.json())["text"] and suspended
-        assert app_api.project_state("testproject") == "done"
+        assert r.status == 200 and "archived" in (await r.json())["text"] and halted == ["project archived"]
+        assert app_api.project_state("testproject") == "done" and not w.busy
         assert "testproject" not in (db.kv_get("done_notices", {}) or {})     # the owner did it themselves
         assert (await c.post(P, json={"action": "archive"}, headers=H)).status == 409
         t = [x for x in app_api.thread_list() if x["id"] == "project:testproject"][0]
@@ -60,3 +57,42 @@ def test_archive_and_unarchive_controls():
         acts = [r["action"] for r in db.q("SELECT action FROM audit WHERE actor='app' ORDER BY rowid")]
         assert acts[-2:] == ["control:archive", "control:unarchive"]
     with_client(go)
+
+
+def test_an_archived_projects_agent_cannot_run():
+    import asyncio
+    from aetheris import workers
+    from aetheris.workers import Archived, Worker
+    fresh()
+    add_worker()
+    proactive.mark_project("TestProject", "done")
+    real = Worker(db.one("SELECT * FROM workers WHERE id='w1a2b'"))
+    for call in (lambda: real.send("keep going"), real.ensure_running):
+        try:
+            asyncio.run(call())
+            raise AssertionError("an archived project's agent ran")
+        except Archived:
+            pass
+    assert real.proc is None
+    # the proactive loop never restarts it
+    a = proactive.Audit()
+    assert asyncio.run(proactive._resume(real, "exited", a, workers.manager)) is False
+    # the orphan relay never re-attaches it
+    real.live_state = lambda sessions: "orphaned"
+    workers.manager.workers[real.id] = real
+    assert workers.manager.reattach_orphans({real.session_id}) == []
+
+
+def test_the_owner_writing_to_an_archived_agent_restores_it():
+    fresh()
+    w = add_worker()
+    proactive.mark_project("TestProject", "done")
+
+    async def go(c, _b):
+        r = await c.post("/app/v1/threads/project%3Atestproject/messages", json={"text": "one more fix please"},
+                         headers=H)
+        assert r.status in (200, 202)
+    with_client(go)
+    assert app_api.project_state("testproject") == "active" and w.sent == ["one more fix please"]
+    notes = [e["data"]["text"] for e in hub.page("project:testproject")[0] if e["kind"] == "notice"]
+    assert "Restored from the archive." in notes

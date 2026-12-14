@@ -553,6 +553,9 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
                       f"{config.tilde(w.cwd)}")
         db.audit("aetheris", "auto_resume_refused", f"{w.id} ({w.project}): {guard}"[:400])
         return False
+    from .workers import is_archived
+    if is_archived(w.project):
+        return False      # archived: never restarted
     try:
         await w.send(prompt or RESUME_PROMPT.format(why=why))
     except Exception as e:
@@ -685,7 +688,18 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             a.info.append(f"{threads.title(key)}: paused (resumes when the owner writes in its thread)")
             continue
         sig = f"{latest['id']}:{latest['turns']}"
-        if st.get("state") == "done" and st.get("sig") == sig:
+        if st.get("state") == "done":
+            # archived: never resumed, nudged or reviewed, and nothing of it may run. Anything still running
+            # (a turn in flight, a copy orphaned by a restart on the worker host) is halted.
+            if act:
+                for r in rs:
+                    if r["status"] in ("stopped", "gone"):
+                        continue
+                    o = manager.get_or_load(r["id"]) if hasattr(manager, "get_or_load") else manager.get(r["id"])
+                    if o is not None and (o.busy or o.proc_alive() or (sessions and o.session_id in sessions)):
+                        await o.halt("its project is archived")
+                        a.actions.append(f"stopped {o.id}: {threads.title(key)} is archived but its agent was "
+                                         "still running")
             continue
         w = manager.get_or_load(latest["id"]) if hasattr(manager, "get_or_load") else manager.get(latest["id"])
         if w is None:
