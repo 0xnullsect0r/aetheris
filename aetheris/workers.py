@@ -254,9 +254,38 @@ class Worker:
             cmd += ["--add-dir", d]
         return cmd
 
+    def stop_relay(self) -> None:
+        """End the session-log relay of this worker (it was orphaned; now we run it ourselves again). Left running,
+        the tail repeats every event the new process prints: every message showed twice."""
+        p = getattr(self, "_relay_proc", None)
+        if p is not None and p.returncode is None:
+            try:
+                p.kill()
+            except ProcessLookupError:
+                pass
+        t = getattr(self, "_relay_task", None)
+        if t is not None and not t.done():
+            t.cancel()
+
+    def _seen(self, ev: dict) -> bool:
+        """True when this event (by uuid) was already handled: live output and a session-log relay never both
+        reach the thread/app."""
+        uid = ev.get("uuid")
+        if not uid or ev.get("type") == "stream_event":
+            return False
+        seen = self.__dict__.setdefault("_seen_uuids", {})
+        if uid in seen:
+            return True
+        seen[uid] = True
+        if len(seen) > 2000:
+            for k in list(seen)[:1000]:
+                seen.pop(k, None)
+        return False
+
     async def ensure_running(self):
         if self.proc and self.proc.returncode is None:
             return
+        self.stop_relay()
         env = dict(os.environ)
         env.pop("ANTHROPIC_API_KEY", None)  # workers use the subscription login, never the capped API key
         env["MCP_TOOL_TIMEOUT"] = str(7 * 24 * 3600 * 1000)
@@ -320,6 +349,7 @@ class Worker:
         db.audit("aetheris", "worker_send", f"{self.id}: {text[:300]}")
 
     async def stop(self):
+        self.stop_relay()
         if self.proc and self.proc.returncode is None:
             try:
                 self.proc.stdin.close()
@@ -369,6 +399,10 @@ class Worker:
     async def _handle_event(self, ev: dict, relayed: bool = False):
         """One stream-json event (or, relayed=True, one line of the session log of a worker orphaned by a restart):
         thread posts, app events, activity and turn bookkeeping."""
+        if relayed and self.proc is not None and self.proc.returncode is None:
+            return   # our own process prints this session's events: the log relay is stale
+        if self._seen(ev):
+            return
         t = ev.get("type")
         self.last_activity = time.time()
         app = app_stream.worker_stream(self)

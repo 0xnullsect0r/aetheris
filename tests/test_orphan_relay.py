@@ -169,3 +169,39 @@ def test_bot_has_the_relay_note_and_the_owner_note_as_separate_methods():
     assert "urgency" in inspect.signature(bot_mod.AetherisBot.worker_note).parameters
     src = inspect.getsource(Worker.relay_orphan)
     assert "sink.worker_system_note(" in src
+
+
+def test_no_duplicate_messages_once_the_worker_runs_again():
+    """Every worker message showed twice in the app after a restart: the session-log relay of a worker that
+    was orphaned kept tailing after the worker got a new process. Starting the process ends the relay, a
+    relayed line is dropped while our own process runs, and one event (by uuid) is handled once."""
+    db.ex("DELETE FROM workers")
+    w = mk()
+    sink = Sink()
+    orig_sink = workers.manager.sink
+    workers.manager.sink = sink
+
+    class P:
+        returncode = None
+
+        def kill(self):
+            self.returncode = -9
+
+    async def body():
+        relay_proc = P()
+        w._relay_proc = relay_proc
+        w._relay_task = asyncio.create_task(asyncio.sleep(60))
+        w.stop_relay()
+        await asyncio.sleep(0)
+        assert relay_proc.returncode == -9 and w._relay_task.cancelled()
+        ev = {"type": "assistant", "uuid": "u-1", "message": {"content": [{"type": "text", "text": "Built 0.1.12."}]}}
+        w.proc = P()                       # our own process is running
+        await w._handle_event(dict(ev))                  # live stdout
+        await w._handle_event(dict(ev), relayed=True)    # stale relay line: dropped
+        await w._handle_event(dict(ev))                  # same uuid again: dropped
+        await w._handle_event({**ev, "uuid": "u-2"})     # a new event: handled
+    try:
+        asyncio.run(body())
+    finally:
+        workers.manager.sink = orig_sink
+    assert sink.texts == ["Built 0.1.12.", "Built 0.1.12."]
