@@ -97,6 +97,28 @@ def test_path_excludes_like_agent_worktrees_are_left_out_of_size_and_copy():
         config.C["mirror"] = old
 
 
+def test_protected_paths_are_excluded_but_never_deleted_on_the_destination():
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        repo = make_repo(src / "projects/game")
+        (repo / "Content/Fab").mkdir(parents=True)
+        (repo / "Content/Fab/pack.uasset").write_text("big pack")
+        (repo / "Content/Hero.uasset").write_text("tracked")
+        config.C["mirror"]["exclude"] = ["node_modules", "Content/Fab", "Saved"]
+        config.C["mirror"]["protect"] = ["Content/Fab"]
+        copy = Path(str(dest) + str(repo))
+        (copy / "Content/Fab").mkdir(parents=True)
+        (copy / "Content/Fab/pack.uasset").write_text("put there by the bulk job")
+        (copy / "Saved").mkdir()
+        (copy / "Saved/log.txt").write_text("standby artefact")
+        assert mirror.run_pass()["ok"]
+        assert (copy / "Content/Hero.uasset").exists()
+        assert (copy / "Content/Fab/pack.uasset").read_text() == "put there by the bulk job"   # kept, not sent
+        assert not (copy / "Saved").exists()          # an excluded, unprotected path is still cleaned up
+    finally:
+        config.C["mirror"] = old
+
+
 def test_snapshot_paths_are_sent_from_a_local_snapshot():
     src, dest, state, old = setup(full_max_mb=100)
     try:

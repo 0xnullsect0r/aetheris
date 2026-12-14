@@ -101,8 +101,11 @@ def excludes() -> list[str]:
 
 def rsync(src: str, dst: str, extra: list[str] | None = None, timeout: int = 1800) -> tuple[int, str]:
     """rsync src -> dest:dst (archive, deletes mirrored, partial-safe). Returns rc, tail of output."""
+    # protect rules come first: excluded here, but carried by something else (e.g. a slow bulk copy), so the
+    # destination's copy must never be deleted by --delete-excluded
+    protect = [f"--filter=P {x}" for x in cfg("protect") or []]
     argv = ["rsync", "-a", "--delete", "--delete-excluded", "--partial", "--mkpath", "--info=stats1",
-            "-e", _rsh(), *(extra or []), src, target(dst)]
+            "-e", _rsh(), *protect, *(extra or []), src, target(dst)]
     max_mb = cfg("max_file_mb")
     if max_mb:
         argv.insert(1, f"--max-size={int(max_mb)}m")

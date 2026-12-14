@@ -205,7 +205,9 @@ DEFAULTS: dict = {
                # standby's failover delay (workers.standby: fail_after x probe_s) so two copies never run
                "fence_after_s": 150,
                # state paths holding live databases (browser profiles): snapshotted locally before sending
-               "snapshot_paths": []},
+               "snapshot_paths": [],
+               # excluded paths the destination must keep (carried by another job, e.g. a slow bulk copy)
+               "protect": []},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 
