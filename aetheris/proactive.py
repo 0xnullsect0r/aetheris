@@ -930,6 +930,13 @@ async def tick(bot, use_llm: bool = True) -> Audit:
     for key in done_notices_due():
         a.alerts.append(f"'{threads.title(key)}' was marked done, but no message to the owner mentioned it; "
                         "tell them (within their DM rules)")
+    if hasattr(bot, "retry_undelivered"):  # worker notes the main context could not report: retry, or relay
+        try:
+            r = await bot.retry_undelivered()
+            if r:
+                a.actions.append(r)
+        except Exception:
+            log.exception("retrying undelivered events failed")
     if hasattr(bot, "post_progress"):   # thread activity visible: a periodic one-line note per working agent
         for w in [x for x in manager.workers.values() if x.busy]:
             try:

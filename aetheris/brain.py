@@ -766,6 +766,8 @@ class Brain:
             try:
                 try:
                     reply = await self._dispatch_turn(key, text, where, on_progress, auto_ack, images)
+                    if not self.failed.get(key) and db.kv_get("safe_mode_notified"):
+                        db.kv_set("safe_mode_notified", None)   # the brain thinks again: a new episode may notify
                 except BaseException:
                     if em:
                         em.end("interrupted")

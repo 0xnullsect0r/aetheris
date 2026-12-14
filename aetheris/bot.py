@@ -65,6 +65,9 @@ def _systemd_restart(reason: str) -> None:
 
 
 RESTART_CMD = _systemd_restart
+UNDELIVERED_RELAY_S = 30 * 60   # a queued worker event is relayed without the brain after this long
+UNDELIVERED_TRIES = 3           # ...or after this many failed re-reports
+BUDGET_NOTICE_RX = re.compile(r"^My API budget is spent")
 
 
 def reply_only() -> bool:
@@ -1572,16 +1575,63 @@ class AetherisBot(discord.Client, Sink):
             except Exception:
                 log.exception("reporting %d event(s) to the main conversation failed", len(batch))
 
+    @staticmethod
+    def hold_undelivered(events: list[dict]) -> None:
+        """Queue worker events the main context could not report (kv undelivered_events), deduplicated."""
+        if not events:
+            return
+        q = db.kv_get("undelivered_events", []) or []
+        have = {e["text"] for e in q}
+        for e in events:
+            if e["text"] not in have:
+                q.append({"text": e["text"], "urgency": e.get("urgency") or "normal", "ts": time.time(), "tries": 0})
+        db.kv_set("undelivered_events", q[-200:])
+
+    async def retry_undelivered(self) -> str:
+        """Each tick: report queued events to the main context again; when they have waited UNDELIVERED_RELAY_S or
+        failed UNDELIVERED_TRIES times (the brain still can't think, e.g. safe mode), relay them to the owner
+        without the brain, as plain, clearly labelled agent notes (sanitized), so no milestone is lost."""
+        q = db.kv_get("undelivered_events", []) or []
+        if not q:
+            return ""
+        now = time.time()
+        stale = [e for e in q if now - e["ts"] >= UNDELIVERED_RELAY_S or e.get("tries", 0) >= UNDELIVERED_TRIES]
+        if stale:
+            lines = "\n".join(f"• {relay.sanitize(' '.join(e['text'].split()))[:600]}" for e in stale)
+            top = max((av.URGENCIES.index(e["urgency"]) for e in stale if e["urgency"] in av.URGENCIES), default=1)
+            sent = await self.deliver(f"(Relayed without {NAME}'s brain, which could not run: agents' notes as "
+                                      f"logged, unedited)\n{lines}", av.URGENCIES[max(top, 1)])
+            if sent:
+                db.audit(NAME.lower(), "event_relayed", f"{len(stale)} queued event(s) relayed without the brain")
+                q = [e for e in q if e not in stale]
+                db.kv_set("undelivered_events", q)
+        if not q:
+            return f"relayed {len(stale)} queued note(s)"
+        for e in q:
+            e["tries"] = e.get("tries", 0) + 1
+        db.kv_set("undelivered_events", [])
+        batch = [{"text": e["text"], "urgency": e["urgency"], "qid": None, "options": []} for e in q]
+        await self._main_reports(batch)      # on failure they are queued again (with their tries, via the dedupe)
+        left = {e["text"]: e for e in (db.kv_get("undelivered_events", []) or [])}
+        for e in q:                          # keep the original time and the try count
+            if e["text"] in left:
+                left[e["text"]].update(ts=e["ts"], tries=e["tries"])
+        db.kv_set("undelivered_events", list(left.values()))
+        return f"re-reported {len(q)} queued event(s)" + ("" if not left else f", {len(left)} still queued")
+
     async def _main_reports(self, batch: list[dict]):
         events = "\n\n".join(f"- {e['text']}" for e in batch)
         reply = (await brain.handle("main", prompts.events_brief(events),
                                     "background: worker events (the owner is not watching this turn)")).strip()
         if brain.failed.get("main"):
-            # no other voice may speak for the main context: nothing goes out; questions are retried by
-            # remind_questions, everything else stays on record
+            # the main context could not speak: keep the events (questions are retried by remind_questions) and
+            # report them again when it can (retry_undelivered); if it stays down, they are relayed as plain notes
             db.audit(NAME.lower(), "event_undelivered", events[:500])
-            await self.audit_post(f"⚠️ {len(batch)} worker event(s) not reported: the main conversation failed")
+            self.hold_undelivered([e for e in batch if not e["qid"]])
+            await self.audit_post(f"⚠️ {len(batch)} worker event(s) not reported yet: the main conversation failed; "
+                                  "they are queued")
             return
+        self.__dict__["_main_ok_ts"] = time.time()
         if not reply or reply.upper().startswith("NOTHING"):
             return
         qs = [e for e in batch if e["qid"]]
@@ -1844,6 +1894,11 @@ class AetherisBot(discord.Client, Sink):
         """Send text written by the MAIN conversation (its notify tool, its replies to reported events) to the
         owner, routed by availability. Everything else goes through report_to_main first. Returns sent DMs."""
         route = av.route(urgency)
+        if BUDGET_NOTICE_RX.match(text or ""):
+            if db.kv_get("safe_mode_notified"):     # once per safe-mode episode (reset when a turn succeeds)
+                db.audit(NAME.lower(), "deliver:deduped", "safe-mode notice already sent this episode")
+                return []
+            db.kv_set("safe_mode_notified", time.time())
         if route != "queue" and self._dm_duplicate(text):
             log.warning("delivery suppressed: the same text went to the owner within %ss", DM_DEDUPE_SECONDS)
             db.audit(NAME.lower(), "deliver:deduped", text[:500])

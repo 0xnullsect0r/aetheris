@@ -162,7 +162,9 @@ DM_ALLOWED = {
     "owner_dm": "helper",
     "recover_unanswered": "reads DM history only",
 }
-DELIVER_CALLERS = {"_main_reports", "_tick", "tick", "_tool"}  # main-conversation output only
+DELIVER_CALLERS = {"_main_reports", "_tick", "tick", "_tool",  # main-conversation output only, plus:
+                   "retry_undelivered"}  # the owner asked: agents' notes the brain could not report (safe mode)
+#                                          are relayed without it, clearly labelled as such, never in its voice
 
 
 def _calls(tree):
