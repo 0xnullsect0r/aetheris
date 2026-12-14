@@ -9,4 +9,5 @@ WorkingDirectory=%h/aetheris
 ExecStart=%h/aetheris/.venv/bin/python -m aetheris.mirror run
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=3h
+# a first copy over a slow link takes many hours; the lock already prevents overlapping passes
+TimeoutStartSec=24h
