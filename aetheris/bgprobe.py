@@ -3,7 +3,8 @@ background (a CI watch, a build, a sleep/poll loop). Those are `bash -c source ~
 children of its `claude` process on the worker host. Between turns they mean "working in background", not idle;
 and an idle-suspend must not kill them.
 
-One `ps` on the worker host every PROBE_S (only while some worker is up between turns); each worker gets
+One `ps` on the worker host every PROBE_S (while any worker is not mid-turn: also finds sessions cut off by a
+restart that still run on the host); each worker gets
 `bg_waiting` (one short name per background shell, e.g. "gh run", "cargo test") and `bg_checked`."""
 from __future__ import annotations
 
