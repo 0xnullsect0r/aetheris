@@ -1,0 +1,447 @@
+"""Usage governor: pace the owner's weekly Claude subscription usage so it lasts the whole week (config governor).
+
+Usage source (approximate, treated as such):
+  * Claude Code's own usage data (the numbers `/usage` shows): read on the worker host with its `claude` login
+    (~/.claude/.credentials.json), at most every governor.refresh_minutes. Account-wide weekly percent + reset.
+  * the owner's own figure ("set week usage to N%", workers action=budget): wins while newer than the last read.
+Pacing: budget_so_far = elapsed fraction of the week x 100 + burst_points; ratio = used / budget_so_far.
+  green <= thresholds.yellow, yellow <= thresholds.orange, orange <= thresholds.red, else red; red also when
+  used >= thresholds.red_total.
+Policies per level (config governor.policies): max_running (concurrently working agents), new_projects
+  (allow | owner = only when the owner asks | queue), auto_resume (all | priority | none), builder_model ("" = no
+  change), tick_factor (proactive loop interval multiplier). governor.priority_projects (and per-project
+  overrides the owner gives) are exempt from the cap, the queue and the auto-resume pause.
+The owner always wins: anything the owner explicitly asks for runs; only the budget state is mentioned.
+Deferred starts/messages wait in a queue (kv governor_queue) and start when the level allows it again, or one
+per day boundary (unless red), with one plain sentence to the owner each time."""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import json
+import logging
+import time
+from datetime import datetime
+
+from . import config, db
+
+log = logging.getLogger("aetheris.governor")
+LEVELS = ("green", "yellow", "orange", "red")
+WEEK_S = 7 * 86400
+KV_USAGE, KV_QUEUE, KV_OVERRIDES, KV_TOLD = "governor_usage", "governor_queue", "governor_overrides", "governor_told"
+
+# set while a turn/handler runs because the owner asked for something (owner messages, owner brain turns)
+OWNER: contextvars.ContextVar[bool] = contextvars.ContextVar("aetheris_owner_request", default=False)
+
+
+def cfg(key: str, default=None):
+    return config.get(f"governor.{key}", default)
+
+
+def enabled() -> bool:
+    return bool(cfg("enabled"))
+
+
+def is_owner() -> bool:
+    from . import app_hub
+    return OWNER.get() or app_hub.ORIGIN.get() in ("app", "discord", "voice")
+
+
+# ---------------------------------------------------------------- usage
+FETCH_PY = r'''
+import json, os, urllib.request
+tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+try:
+    tok = json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]["accessToken"]
+except Exception:
+    pass
+if not tok:
+    print(json.dumps({"error": "no claude login on this host"})); raise SystemExit
+req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+    "Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code"})
+try:
+    d = json.load(urllib.request.urlopen(req, timeout=20))
+except Exception as e:
+    print(json.dumps({"error": str(e)[:200]})); raise SystemExit
+out = {"limits": [{k: l.get(k) for k in ("kind", "percent_precise", "percent", "resets_at", "scope")}
+                  for l in d.get("limits") or []],
+       "seven_day": d.get("seven_day"),
+       "window_started_at": (d.get("seven_day_breakdown") or {}).get("window_started_at")}
+print(json.dumps(out))
+'''
+
+
+def _ts(iso: str | None) -> float | None:
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_usage(d: dict, now: float | None = None) -> dict | None:
+    """The fetched usage JSON -> {used, resets_at, window_start, fable, source, at}; None if unusable."""
+    now = now or time.time()
+    used = resets = None
+    fable = None
+    for lim in d.get("limits") or []:
+        if lim.get("kind") == "weekly_all":
+            used = lim.get("percent_precise", lim.get("percent"))
+            resets = _ts(lim.get("resets_at"))
+        elif lim.get("kind") == "weekly_scoped":
+            fable = lim.get("percent_precise", lim.get("percent"))
+    if used is None and d.get("seven_day"):
+        sd = d["seven_day"]
+        used = sd.get("utilization_precise", sd.get("utilization"))
+        resets = _ts(sd.get("resets_at"))
+    if used is None or resets is None:
+        return None
+    start = _ts(d.get("window_started_at")) or resets - WEEK_S
+    return {"used": float(used), "resets_at": resets, "window_start": start, "fable": fable,
+            "source": "claude", "at": now}
+
+
+async def refresh(force: bool = False) -> dict | None:
+    """Read the usage on the worker host (where the workers' claude login is), at most every refresh_minutes."""
+    from . import host
+    st = db.kv_get(KV_USAGE, {}) or {}
+    every = float(cfg("refresh_minutes") or 10) * 60
+    if not force and time.time() - (st.get("fetched_at") or 0) < every:
+        return st.get("claude")
+    st["fetched_at"] = time.time()
+    try:
+        rc, out = await host.sh("python3 - <<'PYEOF'\n" + FETCH_PY + "\nPYEOF", 40)
+        d = json.loads(out.strip().splitlines()[-1]) if rc == 0 and out.strip() else {"error": out[-200:]}
+    except Exception as e:
+        d = {"error": f"{type(e).__name__}: {e}"[:200]}
+    snap = parse_usage(d) if "error" not in d else None
+    if snap:
+        st["claude"] = snap
+        st.pop("error", None)
+    else:
+        st["error"] = d.get("error") or "unreadable"
+    db.kv_set(KV_USAGE, st)
+    return st.get("claude")
+
+
+def usage(now: float | None = None) -> dict | None:
+    """The newest usage figure: the owner's own (manual) while newer than the last read, else the read one."""
+    now = now or time.time()
+    st = db.kv_get(KV_USAGE, {}) or {}
+    snaps = [s for s in (st.get("claude"), st.get("manual")) if s]
+    if not snaps:
+        return None
+    u = dict(max(snaps, key=lambda s: s["at"]))
+    while u["resets_at"] <= now:            # a stale figure from an earlier week: that week has reset
+        u.update(used=0.0, window_start=u["resets_at"], resets_at=u["resets_at"] + WEEK_S, source="reset")
+    return u
+
+
+def set_manual(percent: float, resets_at: float | None = None, now: float | None = None) -> dict:
+    now = now or time.time()
+    st = db.kv_get(KV_USAGE, {}) or {}
+    prev = usage(now) or {}
+    resets = resets_at or prev.get("resets_at") or now + WEEK_S
+    st["manual"] = {"used": float(percent), "resets_at": resets, "window_start": resets - WEEK_S,
+                    "fable": prev.get("fable"), "source": "owner", "at": now}
+    db.kv_set(KV_USAGE, st)
+    return st["manual"]
+
+
+# ---------------------------------------------------------------- pacing
+def pace(used: float, window_start: float, resets_at: float, now: float, burst: float) -> dict:
+    """Straight line from 0% at the window start to 100% at the reset, plus a burst allowance."""
+    span = max(resets_at - window_start, 1.0)
+    frac = min(max((now - window_start) / span, 0.0), 1.0)
+    budget = min(frac * 100 + burst, 100.0)
+    return {"elapsed": frac, "budget": budget, "ratio": used / max(budget, 1e-6),
+            "day": int(frac * 7) + 1, "day_index": int((now - window_start) // 86400)}
+
+
+def level_for(used: float, budget: float) -> str:
+    t = {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85, **(cfg("thresholds") or {})}
+    if used >= float(t["red_total"]):
+        return "red"
+    ratio = used / max(budget, 1e-6)
+    if ratio <= float(t["yellow"]):
+        return "green"
+    if ratio <= float(t["orange"]):
+        return "yellow"
+    if ratio <= float(t["red"]):
+        return "orange"
+    return "red"
+
+
+DEFAULT_POLICIES = {
+    "green": {"max_running": 6, "new_projects": "allow", "auto_resume": "all", "builder_model": "",
+              "tick_factor": 1.0},
+    "yellow": {"max_running": 4, "new_projects": "owner", "auto_resume": "all", "builder_model": "",
+               "tick_factor": 1.5},
+    "orange": {"max_running": 2, "new_projects": "queue", "auto_resume": "priority", "builder_model": "sonnet",
+               "tick_factor": 2.0},
+    "red": {"max_running": 1, "new_projects": "queue", "auto_resume": "priority", "builder_model": "sonnet",
+            "tick_factor": 3.0},
+}
+
+
+def policy(level: str) -> dict:
+    return {**DEFAULT_POLICIES[level], **((cfg("policies") or {}).get(level) or {})}
+
+
+def state(now: float | None = None) -> dict:
+    """{enabled, level, used, budget, ratio, policy, ...}; level green and no limits when off or unknown."""
+    now = now or time.time()
+    if not enabled():
+        return {"enabled": False, "level": "green", "policy": policy("green"), "known": False}
+    u = usage(now)
+    if not u:
+        return {"enabled": True, "level": "green", "policy": policy("green"), "known": False}
+    p = pace(u["used"], u["window_start"], u["resets_at"], now, float(cfg("burst_points") or 5))
+    lv = level_for(u["used"], p["budget"])
+    return {"enabled": True, "known": True, "level": lv, "policy": policy(lv), "used": u["used"],
+            "budget": p["budget"], "ratio": p["ratio"], "day": p["day"], "day_index": p["day_index"],
+            "resets_at": u["resets_at"], "source": u["source"], "as_of": u["at"], "fable": u.get("fable")}
+
+
+# ---------------------------------------------------------------- overrides, priority
+def overrides(now: float | None = None) -> dict:
+    now = now or time.time()
+    o = {k: v for k, v in (db.kv_get(KV_OVERRIDES, {}) or {}).items() if v > now}
+    return o
+
+
+def set_override(project: str, hours: float = 24, now: float | None = None) -> float:
+    from . import threads
+    now = now or time.time()
+    o = overrides(now)
+    o[threads.canonical(project)] = now + hours * 3600
+    db.kv_set(KV_OVERRIDES, o)
+    return o[threads.canonical(project)]
+
+
+def exempt(project: str | None, now: float | None = None) -> bool:
+    """Priority projects and owner overrides are never throttled."""
+    if not project:
+        return False
+    from . import threads
+    key = threads.canonical(project)
+    pri = {threads.canonical(p) for p in cfg("priority_projects") or []}
+    return key in pri or key in overrides(now)
+
+
+# ---------------------------------------------------------------- decisions
+def running(manager) -> list:
+    """Agents working right now (a turn in flight, or a live process of a session cut off by a restart)."""
+    from . import bgprobe
+    out = []
+    for w in list(manager.workers.values()):
+        if w.busy or (getattr(w, "relaying", None) and w.relaying()) or bgprobe.is_live(w.session_id or ""):
+            out.append(w)
+    return out
+
+
+def may_run(w, manager, now: float | None = None) -> tuple[bool, str]:
+    """May this worker start a turn now? (already running, owner request, exempt, or under the cap)"""
+    st = state(now)
+    if not st["enabled"] or not st["known"] or w.busy or is_owner() or exempt(w.project, now):
+        return True, ""
+    cap = int(st["policy"]["max_running"])
+    others = [x for x in running(manager) if x is not w]
+    if len(others) < cap:
+        return True, ""
+    return False, (f"{len(others)} agents already running (budget {st['level']}: cap {cap}, week "
+                   f"{st['used']:.0f}% used vs {st['budget']:.0f}% pace)")
+
+
+def may_start(project: str, now: float | None = None) -> tuple[str, str]:
+    """A new project/planner/builder start: ('allow'|'queue', why)."""
+    st = state(now)
+    if not st["enabled"] or not st["known"] or exempt(project, now):
+        return "allow", ""
+    rule = st["policy"]["new_projects"]
+    why = f"budget {st['level']}: week {st['used']:.0f}% used vs {st['budget']:.0f}% pace"
+    if rule == "allow" or is_owner():
+        return "allow", (why if st["level"] != "green" else "")
+    return "queue", why
+
+
+def may_auto_resume(project: str, now: float | None = None) -> bool:
+    st = state(now)
+    if not st["enabled"] or not st["known"]:
+        return True
+    rule = st["policy"]["auto_resume"]
+    return rule == "all" or (rule == "priority" and exempt(project, now))
+
+
+def builder_model(kind: str, project: str, now: float | None = None) -> str:
+    st = state(now)
+    if not st["enabled"] or not st["known"] or kind != "builder" or exempt(project, now):
+        return ""
+    return st["policy"].get("builder_model") or ""
+
+
+def tick_factor(now: float | None = None) -> float:
+    st = state(now)
+    return float(st["policy"].get("tick_factor") or 1.0) if st["enabled"] and st["known"] else 1.0
+
+
+# ---------------------------------------------------------------- queue
+def queue() -> list:
+    return db.kv_get(KV_QUEUE, []) or []
+
+
+def enqueue(item: dict, now: float | None = None) -> dict:
+    """item: {kind: start|message, project, ...}. One entry per (kind, project, worker): a newer one replaces it."""
+    now = now or time.time()
+    st = state(now)
+    q = [x for x in queue() if not (x.get("kind") == item.get("kind") and x.get("project") == item.get("project")
+                                    and x.get("worker_id") == item.get("worker_id"))]
+    entry = {**item, "at": now, "day_index": st.get("day_index", 0)}
+    q.append(entry)
+    db.kv_set(KV_QUEUE, q)
+    db.audit("aetheris", "governor_queue", f"{item.get('kind')} {item.get('project')}: {item.get('why', '')}"[:300])
+    return entry
+
+
+def due(now: float | None = None) -> list:
+    """Queue entries that may run now: the level allows it, or a day boundary passed since queued (one per day,
+    not at red)."""
+    now = now or time.time()
+    st = state(now)
+    q = queue()
+    if not q:
+        return []
+    if not st["enabled"] or not st["known"]:
+        return q
+    out = []
+    starts_ok = st["policy"]["new_projects"] == "allow"
+    for x in q:
+        if x.get("kind") == "start" and (starts_ok or exempt(x.get("project"), now)):
+            out.append(x)
+        elif x.get("kind") == "message" and exempt(x.get("project"), now):
+            out.append(x)
+    if not out and st["level"] != "red":
+        nxt = [x for x in q if x.get("day_index", 0) < st.get("day_index", 0)]
+        if nxt:
+            out.append(min(nxt, key=lambda x: x["at"]))     # a new day: the oldest waiting item
+    return out
+
+
+def drop(entry: dict) -> None:
+    db.kv_set(KV_QUEUE, [x for x in queue() if x != entry])
+
+
+def tell_once(key: str, text: str, bot) -> None:
+    """One plain sentence to the owner per distinct event (never repeated)."""
+    told = db.kv_get(KV_TOLD, []) or []
+    if key in told:
+        return
+    db.kv_set(KV_TOLD, (told + [key])[-200:])
+    if bot is not None and hasattr(bot, "report_to_main"):
+        asyncio.create_task(bot.report_to_main(text, "low"))
+
+
+async def drain(bot, manager, now: float | None = None) -> list[str]:
+    """Start what the queue may start now. -> what was started."""
+    done = []
+    for x in due(now):
+        try:
+            if x.get("kind") == "start":
+                out = await bot.open_worker(x.get("worker_kind") or "builder", x["project"], x.get("cwd") or "",
+                                            x.get("brief") or "", x.get("thread_id"), from_queue=True)
+            else:
+                w = manager.get(x.get("worker_id") or "")
+                if w is None:
+                    drop(x)
+                    continue
+                ok, _ = may_run(w, manager, now)
+                if not ok and not exempt(x.get("project"), now) and x.get("day_index", 0) >= state(now).get("day_index", 0):
+                    continue
+                await w.send(x.get("text") or "")
+                out = f"sent to {w.id}"
+        except Exception as e:
+            log.exception("governor: starting queued %s failed", x.get("project"))
+            out = f"ERROR: {type(e).__name__}: {e}"
+        drop(x)
+        done.append(f"{x.get('project')}: {out}"[:200])
+        tell_once(f"start:{x.get('project')}:{x.get('at')}", f"Budget: the queued {x.get('kind')} for "
+                  f"{x.get('project')} has started now ({status_line()}).", bot)
+    return done
+
+
+# ---------------------------------------------------------------- surface
+def status_line(now: float | None = None) -> str:
+    st = state(now)
+    if not st["enabled"]:
+        return "usage governor: off"
+    if not st["known"]:
+        return "usage governor: on, weekly usage unknown (no reading yet; the owner can say 'set week usage to N%')"
+    q = len(queue())
+    src = {"claude": "Claude usage", "owner": "your figure", "reset": "since reset"}.get(st["source"], st["source"])
+    age = int((time.time() - st["as_of"]) / 60)
+    return (f"Claude week {st['used']:.0f}% used vs {st['budget']:.0f}% pace (day {st['day']}/7) · "
+            f"{st['level'].upper()} · agents ≤{st['policy']['max_running']}"
+            + (f" · {q} queued" if q else "") + f" · {src}, {age} min old")
+
+
+def status_obj(now: float | None = None) -> dict:
+    st = state(now)
+    return {k: st.get(k) for k in ("enabled", "known", "level", "used", "budget", "day", "resets_at", "source",
+                                   "fable")} | {"max_running": st["policy"]["max_running"],
+                                                "queued": len(queue()), "line": status_line(now)}
+
+
+async def command(text: str, project: str | None = None) -> str:
+    """workers action=budget: text = status | refresh | set <N>[%] | override [hours] (with project) |
+    clear-override (project) | queue | clear-queue."""
+    import re
+    t = (text or "status").strip().lower()
+    if t in ("", "status"):
+        return status_line() + _queue_lines()
+    if t == "refresh":
+        await refresh(force=True)
+        err = (db.kv_get(KV_USAGE, {}) or {}).get("error")
+        return status_line() + (f"\n(read failed: {err})" if err else "")
+    m = re.match(r"(?:set\s+)?(?:week(?:ly)?\s+usage\s+(?:to\s+)?)?(\d+(?:\.\d+)?)\s*%?$", t)
+    if m:
+        set_manual(float(m.group(1)))
+        return "week usage set to " + m.group(1) + "%. " + status_line()
+    m = re.match(r"override(?:\s+(\d+(?:\.\d+)?)\s*h?)?$", t)
+    if m:
+        if not project:
+            return "ERROR: override needs project"
+        until = set_override(project, float(m.group(1) or 24))
+        return f"{project}: budget override until {datetime.fromtimestamp(until).strftime('%a %H:%M')}"
+    if t == "clear-override":
+        from . import threads
+        o = overrides()
+        o.pop(threads.canonical(project or ""), None)
+        db.kv_set(KV_OVERRIDES, o)
+        return f"{project}: override cleared"
+    if t == "queue":
+        return _queue_lines() or "queue empty"
+    if t == "clear-queue":
+        db.kv_set(KV_QUEUE, [])
+        return "queue cleared"
+    return "ERROR: budget text must be status | refresh | set N% | override [hours] | clear-override | queue | clear-queue"
+
+
+def _queue_lines() -> str:
+    q = queue()
+    return ("\nqueued: " + "; ".join(f"{x.get('kind')} {x.get('project')} ({x.get('why', '')[:60]})" for x in q)
+            ) if q else ""
+
+
+async def loop(bot, manager) -> None:
+    """Refresh the reading and start what the queue may start, every refresh_minutes."""
+    while True:
+        try:
+            if enabled():
+                await refresh()
+                await drain(bot, manager)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("governor loop failed")
+        await asyncio.sleep(max(60.0, float(cfg("refresh_minutes") or 10) * 60))

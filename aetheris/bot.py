@@ -411,6 +411,8 @@ class AetherisBot(discord.Client, Sink):
                 self._proactive = asyncio.create_task(proactive.loop(self))  # every tick + shortly after startup
             if failover.enabled():
                 self._failover = asyncio.create_task(failover.loop(self, manager))
+            from . import governor
+            self._governor = asyncio.create_task(governor.loop(self, manager))
         if not self._recovery_done:
             self._recovery_done = True
             asyncio.create_task(self.recover_unanswered())
@@ -1702,7 +1704,8 @@ class AetherisBot(discord.Client, Sink):
                 log.exception("re-delivering question %s failed", r["id"])
 
     # ---------- workers ----------
-    async def open_worker(self, kind: str, project: str, cwd: str, brief: str, thread_id: int | None) -> str:
+    async def open_worker(self, kind: str, project: str, cwd: str, brief: str, thread_id: int | None,
+                          from_queue: bool = False) -> str:
         """Start work in a repo. One canonical worker per repo and kind: if one is actively working there, nothing
         is started (an error names it; for the assistant's own repo the task is queued for it instead); if the
         repo has a suspended/idle canonical worker, it is RESUMED with the task, never duplicated."""
@@ -1711,6 +1714,21 @@ class AetherisBot(discord.Client, Sink):
         if is_archived(project):
             return (f"ERROR: {threads.title(project)} is archived, so no agent may run in it. Only {OWNER} "
                     "restores it (or you, when they ask: projects state=active).")
+        from . import governor
+        budget_note = ""
+        if not from_queue:
+            rule, why = governor.may_start(project)
+            if rule == "queue":
+                governor.enqueue({"kind": "start", "worker_kind": kind, "project": project, "cwd": cwd,
+                                  "brief": brief, "thread_id": thread_id, "why": why})
+                governor.tell_once(f"queued:{threads.canonical(project)}:{int(time.time() // 86400)}",
+                                   f"Budget: {threads.title(project)} waits ({why}); it starts by itself when "
+                                   f"usage is back on pace or tomorrow, or now if {OWNER} asks.", self)
+                return (f"queued (not started): {why}. It starts by itself when the budget allows or at the next "
+                        f"day; to start it anyway, {OWNER} asks or you use workers action=budget text=override "
+                        "with this project.")
+            if why:
+                budget_note = f" (budget: {why}; started because {OWNER} asked)"
         cwd = config.expand(cwd)
         sessions = proactive.recent_sessions()
         pk = self.paused_project_for(project, cwd)
@@ -1767,7 +1785,7 @@ class AetherisBot(discord.Client, Sink):
         where = f" in thread {t.jump_url} (thread_id {t.id})" if t is not None else " (no Discord thread)"
         out = (f"started {kind} {w.id}{where}; verified: {detail}" if ok else
                f"ERROR: {kind} {w.id} was launched but is NOT running: {detail}")
-        return out + (f"; retired superseded {', '.join(retired)}" if retired else "")
+        return out + (f"; retired superseded {', '.join(retired)}" if retired else "") + budget_note
 
     async def discord_cleanup(self, confirm: bool = False) -> str:
         """One-time move off Discord (the app is the main channel): every thread and channel Aetheris made in its own

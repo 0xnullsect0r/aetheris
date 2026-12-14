@@ -208,6 +208,11 @@ DEFAULTS: dict = {
                "snapshot_paths": [],
                # excluded paths the destination must keep (carried by another job, e.g. a slow bulk copy)
                "protect": []},
+    # Weekly subscription usage governor (aetheris/governor.py): paces the owner's Claude week so it lasts.
+    "governor": {"enabled": False, "refresh_minutes": 10, "burst_points": 5,
+                 "thresholds": {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85},
+                 "policies": {},            # per level overrides of governor.DEFAULT_POLICIES
+                 "priority_projects": []},  # never throttled
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 

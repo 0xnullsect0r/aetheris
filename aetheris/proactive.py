@@ -556,6 +556,15 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
     from .workers import is_archived
     if is_archived(w.project):
         return False      # archived: never restarted
+    from . import governor
+    if not governor.may_auto_resume(w.project):
+        a.info.append(f"{threads.title(w.project)}: not restarted ({why}): weekly usage budget is "
+                      f"{governor.state()['level']}, only priority projects resume by themselves")
+        return False
+    ok_, why_ = governor.may_run(w, manager)
+    if not ok_:
+        a.info.append(f"{threads.title(w.project)}: not restarted yet ({why}): {why_}")
+        return False
     try:
         await w.send(prompt or RESUME_PROMPT.format(why=why))
     except Exception as e:
@@ -1057,7 +1066,8 @@ async def run_once(bot, use_llm: bool = True) -> Audit | None:
 async def loop(bot, first_delay: float | None = None):
     await asyncio.sleep(STARTUP_DELAY_S if first_delay is None else first_delay)
     while True:
-        delay = TICK_S
+        from . import governor
+        delay = TICK_S * governor.tick_factor()   # longer gaps when the weekly usage is over pace
         try:
             a = await run_once(bot)
             if a is not None and a.deferred:

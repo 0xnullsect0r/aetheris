@@ -1,0 +1,171 @@
+"""Offline: the weekly usage governor. Pacing is a straight line from the weekly reset (plus a burst allowance);
+levels by ratio; the policy table caps running agents, queues new starts, pauses auto-resume, picks a cheaper
+builder model; priority projects, overrides and the owner's own requests always run; the queue drains when the
+level allows or one item per new day (not at red); the owner's own figure wins while newer; off = no limits."""
+import asyncio
+import os
+import sys
+import types
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _setup  # noqa: E402,F401
+
+from aetheris import config, db, governor as G  # noqa: E402
+
+H = 3600
+D = 86400
+START = 1_797_000_000.0            # a window start
+END = START + 7 * D
+
+
+def setup(enabled=True, **gov):
+    config.C["governor"] = {"enabled": enabled, "refresh_minutes": 10, "burst_points": 5,
+                            "thresholds": {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85},
+                            "policies": {}, "priority_projects": [], **gov}
+    for k in (G.KV_USAGE, G.KV_QUEUE, G.KV_OVERRIDES, G.KV_TOLD):
+        db.kv_set(k, None)
+    G.OWNER.set(False)
+
+
+def usage(used, at):
+    db.kv_set(G.KV_USAGE, {"claude": {"used": used, "resets_at": END, "window_start": START, "fable": 0.0,
+                                      "source": "claude", "at": at}})
+
+
+def test_pace_is_a_straight_line_plus_burst():
+    p = G.pace(26, START, END, START + D, 5)
+    assert abs(p["budget"] - (100 / 7 + 5)) < 1e-6 and p["day"] == 2 and p["day_index"] == 1
+    assert G.pace(0, START, END, END + D, 5)["budget"] == 100.0
+
+
+def test_levels_match_the_owner_example():
+    setup()
+    # day 1 evening (15.5 h in), 26% used: about 1.8x the line -> red
+    now = START + 15.5 * H
+    usage(25.7, now)
+    st = G.state(now)
+    assert st["level"] == "red" and st["policy"]["max_running"] == 1
+    usage(9, now)                                  # under pace
+    assert G.state(now)["level"] == "green"
+    usage(15, now)                                 # ratio ~1.07 -> yellow
+    assert G.state(now)["level"] == "yellow"
+    usage(19, now)                                 # ~1.36 -> orange
+    assert G.state(now)["level"] == "orange"
+    usage(86, END - H)                             # on pace, but over the red total
+    assert G.state(END - H)["level"] == "red"
+
+
+def test_policy_table_overrides_from_config():
+    setup(policies={"orange": {"max_running": 3, "builder_model": ""}})
+    assert G.policy("orange")["max_running"] == 3 and G.policy("orange")["new_projects"] == "queue"
+    assert G.policy("red")["max_running"] == 1
+
+
+class W:
+    def __init__(self, wid, project, busy=False, kind="builder"):
+        self.id, self.project, self.busy, self.kind, self.session_id = wid, project, busy, kind, ""
+
+
+def test_cap_starts_resume_and_model_by_level_with_exemptions():
+    setup(priority_projects=["Keeper"])
+    now = START + 15.5 * H
+    usage(25.7, now)                                         # red: cap 1
+    a, b, c = W("w1", "alpha", busy=True), W("w2", "beta"), W("w3", "keeper")
+    m = types.SimpleNamespace(workers={x.id: x for x in (a, b, c)})
+    assert G.may_run(a, m, now)[0]                           # already running
+    ok, why = G.may_run(b, m, now)
+    assert not ok and "cap 1" in why
+    assert G.may_run(c, m, now)[0]                           # priority project
+    assert G.may_start("newthing", now)[0] == "queue" and G.may_start("keeper", now)[0] == "allow"
+    assert not G.may_auto_resume("beta", now) and G.may_auto_resume("keeper", now)
+    assert G.builder_model("builder", "beta", now) == "sonnet" and G.builder_model("builder", "keeper", now) == ""
+    assert G.tick_factor(now) == 3.0
+    G.set_override("beta", 2, now=now)                       # the owner: "override budget for beta"
+    assert G.may_run(b, m, now)[0] and G.may_start("beta", now)[0] == "allow"
+    tok = G.OWNER.set(True)                                  # the owner's explicit request always wins
+    try:
+        assert G.may_run(W("w4", "gamma"), m, now)[0]
+        rule, why = G.may_start("gamma", now)
+        assert rule == "allow" and "red" in why               # runs, the budget state is mentioned
+    finally:
+        G.OWNER.reset(tok)
+
+
+def test_queue_drains_when_allowed_or_one_per_new_day_not_at_red():
+    setup()
+    t1 = START + 15.5 * H
+    usage(19, t1)                                            # orange: starts queue
+    G.enqueue({"kind": "start", "project": "p1", "why": "x"}, now=t1)
+    G.enqueue({"kind": "start", "project": "p2", "why": "x"}, now=t1 + 60)
+    assert len(G.queue()) == 2 and G.due(t1) == []
+    t2 = START + D + 2 * H                                   # next day, still over pace (orange)
+    usage(30, t2)
+    due = G.due(t2)
+    assert [x["project"] for x in due] == ["p1"]              # one per day, oldest first
+    usage(60, t2)                                            # red: nothing from the queue
+    assert G.due(t2) == []
+    usage(5, t2)                                             # green: everything that waits
+    assert [x["project"] for x in G.due(t2)] == ["p1", "p2"]
+
+
+def test_drain_starts_and_tells_once():
+    setup()
+    now = START + D + 2 * H
+    usage(5, now)
+    G.enqueue({"kind": "start", "worker_kind": "builder", "project": "p1", "cwd": "/x", "brief": "b",
+               "thread_id": None, "why": "x"}, now=now)
+    started, told = [], []
+
+    class Bot:
+        async def open_worker(self, kind, project, cwd, brief, thread_id, from_queue=False):
+            started.append((project, from_queue))
+            return "started"
+
+        async def report_to_main(self, text, urgency="normal"):
+            told.append(text)
+
+    async def go():
+        out = await G.drain(Bot(), types.SimpleNamespace(workers={}, get=lambda i: None), now)
+        await asyncio.sleep(0)
+        return out
+    out = asyncio.run(go())
+    assert started == [("p1", True)] and G.queue() == [] and len(out) == 1 and len(told) == 1
+
+
+def test_owner_figure_wins_while_newer_and_a_past_week_resets():
+    setup()
+    now = START + 2 * D
+    usage(40, now - H)
+    G.set_manual(20, resets_at=END, now=now)
+    assert G.usage(now)["used"] == 20 and G.usage(now)["source"] == "owner"
+    usage(45, now + H)                                       # a newer reading
+    assert G.usage(now + 2 * H)["used"] == 45
+    u = G.usage(END + H)                                     # the week has reset since
+    assert u["used"] == 0 and u["window_start"] == END
+
+
+def test_parse_usage_from_claude_codes_usage_data():
+    d = {"limits": [{"kind": "weekly_all", "percent": 26, "percent_precise": 25.7,
+                     "resets_at": "2026-12-20T15:00:00.603216+00:00"},
+                    {"kind": "weekly_scoped", "percent": 0, "percent_precise": 0.0,
+                     "resets_at": "2026-12-20T15:00:00+00:00", "scope": {"model": {"display_name": "Fable"}}}],
+         "window_started_at": "2026-12-13T15:00:00.603216+00:00"}
+    u = G.parse_usage(d, now=1.0)
+    assert u["used"] == 25.7 and u["fable"] == 0.0 and u["resets_at"] - u["window_start"] == 7 * D
+    assert G.parse_usage({"seven_day": {"utilization": 30, "resets_at": "2026-12-20T15:00:00+00:00"}})["used"] == 30
+    assert G.parse_usage({"error": "x"}) is None
+
+
+def test_commands_and_off_switch():
+    setup()
+    assert "set to 30%" in asyncio.run(G.command("set week usage to 30%"))
+    assert G.usage()["used"] == 30
+    assert "override" in asyncio.run(G.command("override 3", "Alpha"))
+    assert "alpha" in G.overrides()
+    assert asyncio.run(G.command("bogus")).startswith("ERROR")
+    setup(enabled=False)
+    usage(99, START + H)
+    st = G.state(START + H)
+    assert not st["enabled"] and st["level"] == "green"
+    assert G.may_start("x", START + H)[0] == "allow" and G.tick_factor(START + H) == 1.0
+    assert G.status_line() == "usage governor: off"

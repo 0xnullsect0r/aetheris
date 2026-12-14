@@ -152,12 +152,15 @@ TOOLS = [
         f"is never relayed to {OWNER} otherwise, writing in a thread opens it) | verify_threads (the LIVE Discord "
         "thread list from the API plus a desktop screenshot: names, agents, duplicates, '(paused)' labels. Standing "
         "rule: never state a thread's state from memory or records, run this first) | rename (project + text=new "
-        "name: renames the project and its thread). cwd: project "
+        "name: renames the project and its thread) | budget (the weekly Claude usage governor; text = status | "
+        "refresh | 'set N%' (the owner's own usage figure) | override [hours] (with project: never throttled) | "
+        "clear-override | queue | clear-queue). cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
                                                              "stop", "projects", "audit", "mark", "answer",
-                                                             "watch", "unwatch", "verify_threads", "rename"]},
+                                                             "watch", "unwatch", "verify_threads", "rename",
+                                                             "budget"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
         "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
     {'name': 'run_shell',
@@ -359,6 +362,8 @@ def _g_workers(i):
                                 "thread_id": i.get("thread_id")}
     if a == "verify_threads":
         return "verify_threads", {}
+    if a == "budget":
+        return "budget", {"text": i.get("text") or "status", "project": i.get("project")}
     if a == "rename":
         return "rename_project", {"project": i.get("project") or "", "title": i.get("text") or ""}
     if a == "mark":
@@ -598,6 +603,15 @@ def compact_prompt(conversation: str) -> str:
             f"\n\n<conversation>\n{conversation[-150000:]}\n</conversation>")
 
 
+def _governor_line() -> str:
+    try:
+        from . import governor
+        return ("subscription usage: " + governor.status_line() + " (when not green: new starts queue, fewer agents "
+                f"run; {OWNER}'s explicit asks always run, mention the budget state in one sentence)")
+    except Exception:
+        return "subscription usage: unknown"
+
+
 class Brain:
     def __init__(self):
         self.bot = None  # set by bot.py
@@ -631,6 +645,7 @@ class Brain:
                 f"where: {where}\n"
                 f"availability: {a.line()}\n"
                 f"{llm.budget_line()}\n"
+                f"{_governor_line()}\n"
                 "memories:\n" + ("\n".join(mem_lines) or "(none)") + "\n"
                 "workers:\n" + ("\n".join(workers) or "(none)") + "\n"
                 "background jobs:\n" + ("\n".join(job_lines) or "(none)") + "\n"
@@ -788,7 +803,9 @@ class Brain:
     async def _dispatch_turn(self, key, text, where, on_progress, auto_ack, images):
         """brain.backend: subscription runs the turn on the owner's Claude subscription (sub_brain); if it can't
         (usage limit, auth, CLI) the API path takes over (brain.fallback_to_api), within the API spend cap."""
-        from . import sub_brain
+        from . import governor, sub_brain
+        # a turn the owner started (not a system/worker event): what it asks for is the owner's explicit request
+        governor.OWNER.set(not (text or "").lstrip().startswith("("))
         if sub_brain.enabled():
             self.failed[key] = False
             try:
@@ -1065,6 +1082,9 @@ class Brain:
             if not api.answer_question(inp["qid"], inp["text"], by=config.NAME.lower()):
                 return f"ERROR: no pending question {inp['qid']}"
             return f"answered {inp['qid']}"
+        if name == "budget":
+            from . import governor
+            return await governor.command(inp.get("text") or "status", inp.get("project"))
         if name == "stop_worker":
             w = manager.get(inp["worker_id"])
             if not w:
@@ -1076,6 +1096,14 @@ class Brain:
             if not w:
                 return "ERROR: no such worker"
             from .workers import Archived
+            from . import governor
+            ok, why = governor.may_run(w, manager)
+            if not ok:
+                governor.enqueue({"kind": "message", "project": w.project, "worker_id": w.id, "text": inp["text"],
+                                  "why": why})
+                return (f"queued for {w.id} (not sent now): {why}. It is sent when an agent slot frees up or at the "
+                        f"next day; if {OWNER} asked for it, use workers action=budget text=override with the project "
+                        "and send again.")
             try:
                 await w.send(inp["text"])   # shown in the project's app thread as Aetheris's message
             except Archived as e:

@@ -254,8 +254,10 @@ class Worker:
         else:
             sysp = prompts.builder_prompt()
         claude = "claude" if config.WORKER_HOST else config.CLAUDE_BIN
+        from . import governor
+        model = governor.builder_model(self.kind, self.project) or config.WORKER_MODEL   # cheaper when over pace
         cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-               "--verbose", "--model", config.WORKER_MODEL, "--permission-mode", "bypassPermissions",
+               "--verbose", "--model", model, "--permission-mode", "bypassPermissions",
                "--mcp-config", self._mcp_config(), "--append-system-prompt", sysp,
                "-n", f"{config.NAME.lower()}-{self.project}-{self.kind}"]
         cmd += ["--resume", self.session_id] if self.started_once else ["--session-id", self.session_id]

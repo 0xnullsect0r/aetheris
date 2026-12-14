@@ -154,8 +154,10 @@ def is_known(thread: str) -> bool:
 def thread_obj(thread: str, pending: dict | None = None) -> dict:
     pending = _pending_by_project() if pending is None else pending
     if thread == "main":
+        from . import governor
         return {"id": "main", "kind": "main", "title": config.NAME, "project": None, "cwd": None, "worker": None,
-                "paused": False, "pending_questions": sum(pending.values()), "last": _last("main")}
+                "paused": False, "pending_questions": sum(pending.values()), "last": _last("main"),
+                "usage": governor.status_obj()}   # weekly subscription usage governor (week %, pace, level, cap)
     p = threads.canonical(thread.split(":", 1)[1])
     w = project_worker(p)
     rows = _worker_rows(p)
@@ -228,6 +230,16 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
         from . import proactive
         proactive.mark_project(p, "active", "restored: the owner wrote to its agent")
         hub.emit(app_hub.project_thread(p), "notice", {"text": "Restored from the archive.", "level": "info"})
+    from . import governor
+    gst = governor.state()
+    if gst.get("known") and gst["level"] != "green" and to != "aetheris":
+        day = int(time.time() // 86400)
+        told = db.kv_get("governor_owner_notice", {}) or {}
+        if told.get(p) != day:
+            told[p] = day
+            db.kv_set("governor_owner_notice", told)
+            hub.emit(app_hub.project_thread(p), "notice", {"text": "Running because you asked. "
+                     + governor.status_line(), "level": "info"})
     if to == "aetheris" or _addressed(text) or (w is None and not is_paused(p)):
         tid = threads.thread_for(p)
         key = f"thread:{tid}" if tid else f"project:{p}"
@@ -317,7 +329,9 @@ def add_routes(app: web.Application, bot) -> None:
                 ws.append(worker_obj(w, project=True))
         ws += [worker_obj(w, project=True) for w in manager.workers.values() if w.busy
                and w.id not in {x["id"] for x in ws}]
-        return web.json_response({"availability": av.current().line(), "budget": llm.budget_line(), "workers": ws})
+        from . import governor
+        return web.json_response({"availability": av.current().line(), "budget": llm.budget_line(), "workers": ws,
+                                  "usage": governor.status_obj()})
 
     async def threads_route(_req):
         return web.json_response({"threads": thread_list()})

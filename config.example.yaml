@@ -318,6 +318,28 @@ mirror:                            # continuous copy of the worker host's work o
   full_repo_max_mb: 2048           # bigger repos: only changed/untracked files + a bundle of unpushed commits,
                                    # under <dest>:~/.cache/aetheris-mirror/wip/ (rebuild = clone + bundle + files)
 
+governor:                          # paces the weekly Claude subscription usage so it lasts the whole week
+  enabled: false                   # off-switch
+  refresh_minutes: 10              # how often the weekly usage is read (Claude Code's own usage data, read on the
+                                   # worker host with its claude login); the owner can also say "set week usage
+                                   # to N%" (workers action=budget), which wins while newer
+  burst_points: 5                  # allowance above the straight line (0% at the weekly reset -> 100% at the next)
+  thresholds:                      # used% / pace% ratio: <= yellow green, <= orange yellow, <= red orange, else red
+    yellow: 1.0
+    orange: 1.3
+    red: 1.6
+    red_total: 85                  # red at this much of the week used, whatever the pace
+  policies: {}                     # per level overrides of the defaults below, e.g. {orange: {max_running: 3}}
+    # green:  max_running 6, new_projects allow, auto_resume all,      builder_model "",     tick_factor 1
+    # yellow: max_running 4, new_projects owner, auto_resume all,      builder_model "",     tick_factor 1.5
+    # orange: max_running 2, new_projects queue, auto_resume priority, builder_model sonnet, tick_factor 2
+    # red:    max_running 1, new_projects queue, auto_resume priority, builder_model sonnet, tick_factor 3
+    # max_running: agents working at once (the owner's own requests always run); new_projects: allow | owner
+    # (only when the owner asks) | queue (waits for the level to drop or the next day); auto_resume: all |
+    # priority | none (the proactive loop restarting idle/cut-off agents); builder_model: cheaper model for
+    # builders ("" = unchanged); tick_factor: proactive loop interval multiplier
+  priority_projects: []            # these always run, resume and start (also: workers action=budget override)
+
 storage:                           # one-time renames when upgrading an older install's database
   legacy_renames:
     tables: {}                     # {old_table: new_table}
