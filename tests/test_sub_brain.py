@@ -373,3 +373,34 @@ def test_no_safe_mode_text_while_the_subscription_works_and_honest_when_it_fails
         sub_brain._client_factory, llm.create = orig, api_was
     assert "subscription couldn't take this turn" in out and "cli gone" in out and "safe mode" not in out
     assert BOT.BUDGET_NOTICE_RX.search(out)
+
+
+def test_a_lost_session_reruns_fresh_instead_of_failing_the_turn():
+    """After the brain's Claude Code moved hosts, resuming the stored session failed with 'No conversation
+    found' and the owner got an error. The turn must rerun at once in a fresh, seeded session."""
+    db.kv_set("sub_sessions", {"k-lost": "29a15c3a-gone"})
+    backend("subscription")
+    log = []
+
+    class Client(FakeClient):
+        async def __aenter__(self):
+            if self.options.resume:
+                raise RuntimeError("Claude Code returned an error result: No conversation found with session ID: "
+                                   "29a15c3a-gone (exit code: 1)")
+            return self
+    script = [[ResultMessage("Fresh session, all good.", session_id="s-new")]]
+    orig, api_was = sub_brain._client_factory, llm.create
+
+    async def no_network(**kw):
+        raise RuntimeError("test tried the real API")
+    llm.create = no_network
+    sub_brain._client_factory = lambda options: Client(options, script, log)
+    b = B.Brain.__new__(B.Brain)
+    B.Brain.__init__(b)
+    b.context_block = lambda where: "<context/>"
+    try:
+        out = asyncio.run(b._dispatch_turn("k-lost", "go ahead and restart", "test", None, False, None))
+    finally:
+        sub_brain._client_factory, llm.create = orig, api_was
+    assert out == "Fresh session, all good."
+    assert db.kv_get("sub_sessions")["k-lost"] == "s-new" and log[0][2] is None

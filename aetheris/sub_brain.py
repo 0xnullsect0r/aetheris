@@ -167,11 +167,28 @@ async def quick(prompt: str, system: str = "", model: str | None = None, timeout
     return out
 
 
+LOST_SESSION_RX = re.compile(r"No conversation found|session[^.\n]{0,40}not found", re.I)
+
+
 async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ack: bool = False,
                images: list[str] | None = None) -> str:
     """One brain turn on the subscription. Same contract as Brain._turn: returns the final text ('' if it was
     already sent as progress). images: attachment ids sent with the message (image blocks of the first message).
-    Raises Unavailable when the subscription can't serve it."""
+    Raises Unavailable when the subscription can't serve it. A session Claude Code no longer has (e.g. the CLI
+    moved to another host, or its files were cleaned up) is not an outage: the turn reruns at once in a fresh
+    session, seeded from Aetheris's own history."""
+    try:
+        return await _turn_once(brain, key, text, where, on_progress, auto_ack, images)
+    except Unavailable as e:
+        if not (_sessions().get(key) is None and LOST_SESSION_RX.search(str(e))):
+            raise
+        db.audit("aetheris", "sub_session_lost", f"{key}: {str(e)[:200]}; rerunning in a fresh session")
+        log.warning("subscription session for %s is gone (%s); fresh session", key, e)
+        return await _turn_once(brain, key, text, where, on_progress, auto_ack, images)
+
+
+async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, auto_ack: bool = False,
+                     images: list[str] | None = None) -> str:
     from . import brain as B
     try:
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, tool
@@ -265,6 +282,8 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
                         raise Unavailable(f"subscription limit: {detail[:200]}")
                     if AUTH_RX.search(detail):
                         raise Unavailable(f"subscription auth: {detail[:200]}")
+                    if LOST_SESSION_RX.search(detail):
+                        _set_session(key, None)
                     raise Unavailable(f"subscription turn failed: {msg.subtype} {detail[:200]}")
                 if msg.result and LIMIT_RX.search(msg.result) and len(msg.result) < 300 and not last:
                     raise Unavailable(f"subscription limit: {msg.result[:200]}")
@@ -306,7 +325,7 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
         raise
     except Exception as e:   # CLI missing, connection errors: the API path takes over
         msg = f"{type(e).__name__}: {e}"
-        if "resume" in msg.lower() or "session" in msg.lower():
+        if "resume" in msg.lower() or "session" in msg.lower() or LOST_SESSION_RX.search(msg):
             _set_session(key, None)   # a lost session: the next turn starts a fresh one (seeded from records)
         raise Unavailable(msg[:300])
     if key == "main" and not owner_turn and final and B.worker_echo(final):
