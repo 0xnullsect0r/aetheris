@@ -247,7 +247,13 @@ class CommunityWatcher:
         try:
             resp = await llm.create(**kw)
         except llm.BudgetExceeded:
-            return None
+            from . import sub_brain   # API cap reached: classify the text on the subscription instead
+            if not sub_brain.enabled():
+                return None
+            try:
+                return _parse_json(await sub_brain.quick(payload, system=CLASSIFY_SYSTEM, model=config.SMALL_MODEL))
+            except sub_brain.Unavailable:
+                return None
         except Exception:
             if not imgs:
                 raise

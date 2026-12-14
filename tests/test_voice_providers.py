@@ -165,7 +165,7 @@ def test_cleanup_off_by_default_and_safe(monkeypatch):
     voice.set_setting("stt_cleanup", "true")
     from aetheris import llm
 
-    async def fake_quick(prompt, system="", max_tokens=2000, model=None):
+    async def fake_quick(prompt, system="", max_tokens=2000, model=None, subscription=True):
         assert "<dictation>" in prompt and "filler" in system
         return "Deploy the thing at four."
     monkeypatch.setattr(llm, "quick", fake_quick)

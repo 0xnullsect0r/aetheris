@@ -794,6 +794,7 @@ class Brain:
             try:
                 return await sub_brain.turn(self, key, text, where, on_progress, auto_ack, images=images)
             except sub_brain.Unavailable as e:
+                self.__dict__.setdefault("sub_unavailable", {})[key] = str(e)[:160]
                 db.audit("aetheris", "sub_fallback", f"{key}: {e}"[:400])
                 log.warning("subscription turn unavailable for %s (%s); %s", key, e,
                             "using the API" if config.get("brain.fallback_to_api", True) else "no fallback")
@@ -970,8 +971,14 @@ class Brain:
                     for u, r in zip(uses, results)]})
         except llm.BudgetExceeded as e:
             self.failed[key] = True
-            final = (f"My API budget is spent ({e}). I'm in safe mode: I can still relay to workers "
-                     "and they run on your subscription.")
+            why = self.__dict__.get("sub_unavailable", {}).pop(key, None)
+            from . import sub_brain
+            if sub_brain.enabled():   # only reached when the subscription could not take the turn: say that
+                final = (f"My Claude subscription couldn't take this turn ({why or 'unavailable'}) and the API "
+                         f"fallback is capped ({e}). Workers still run on your subscription.")
+            else:
+                final = (f"My API budget is spent ({e}). I'm in safe mode: I can still relay to workers "
+                         "and they run on your subscription.")
         except Exception as e:
             log.exception("brain failure")
             self.failed[key] = True

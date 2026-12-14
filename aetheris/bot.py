@@ -67,7 +67,7 @@ def _systemd_restart(reason: str) -> None:
 RESTART_CMD = _systemd_restart
 UNDELIVERED_RELAY_S = 30 * 60   # a queued worker event is relayed without the brain after this long
 UNDELIVERED_TRIES = 3           # ...or after this many failed re-reports
-BUDGET_NOTICE_RX = re.compile(r"^My API budget is spent")
+BUDGET_NOTICE_RX = re.compile(r"^My (?:API budget is spent|Claude subscription couldn.t take this turn)")
 
 
 def reply_only() -> bool:

@@ -339,3 +339,37 @@ def test_quick_calls_use_the_subscription_and_fall_back_to_the_api():
         assert asyncio.run(llm.quick("dictation", subscription=False)) == "from the api" and len(seen) == 2
     finally:
         sub_brain._client_factory, llm.create = orig, api_was
+
+
+def test_no_safe_mode_text_while_the_subscription_works_and_honest_when_it_fails():
+    from aetheris import bot as BOT
+    db.kv_set("sub_sessions", {})
+    out, _, _ = run_turn([[ResultMessage("All fine.")]], key="k-sm")
+    assert "budget" not in out.lower() and "safe mode" not in out.lower()
+    # subscription down + API capped: the reply names both, and is still treated as the budget notice
+    backend("subscription")
+
+    class Down:
+        def __init__(self, options):
+            pass
+
+        async def __aenter__(self):
+            raise RuntimeError("cli gone")
+
+        async def __aexit__(self, *a):
+            return False
+
+    async def capped(**kw):
+        raise llm.BudgetExceeded("monthly cap $70 reached")
+    orig, api_was = sub_brain._client_factory, llm.create
+    sub_brain._client_factory, llm.create = Down, capped
+    b = B.Brain.__new__(B.Brain)
+    B.Brain.__init__(b)
+    b.context_block = lambda where: "<context/>"
+    b._load, b._save = (lambda key: []), (lambda key, m: None)
+    try:
+        out = asyncio.run(b._dispatch_turn("k-sm2", "hi", "test", None, False, None))
+    finally:
+        sub_brain._client_factory, llm.create = orig, api_was
+    assert "subscription couldn't take this turn" in out and "cli gone" in out and "safe mode" not in out
+    assert BOT.BUDGET_NOTICE_RX.search(out)
