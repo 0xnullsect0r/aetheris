@@ -79,6 +79,20 @@ def test_full_copy_includes_uncommitted_and_skips_artefacts():
         config.C["mirror"] = old
 
 
+def test_snapshot_paths_are_sent_from_a_local_snapshot():
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        (state / "Local Storage").mkdir()
+        (state / "Local Storage/000003.log").write_text("leveldb")
+        config.C["mirror"]["snapshot_paths"] = [str(state)]
+        assert mirror.run_pass()["ok"]
+        snap = mirror.STATE_DIR / "snap" / str(state).lstrip("/")
+        assert (snap / "Local Storage/000003.log").exists() and not (snap / "node_modules").exists()
+        assert (Path(str(dest) + str(state)) / "Local Storage/000003.log").read_text() == "leveldb"
+    finally:
+        config.C["mirror"] = old
+
+
 def test_large_repo_copies_work_in_progress_and_unpushed_commits():
     src, dest, state, old = setup(full_max_mb=0)
     config.C["mirror"]["full_repo_max_mb"] = -1      # every repo counts as large

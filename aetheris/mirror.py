@@ -298,6 +298,17 @@ def run_pass() -> dict:
             continue
         src = str(p) + ("/" if p.is_dir() else "")
         ex = excludes() + [x for e in cfg("state_exclude") or [] for x in ("--exclude", e)] if p.is_dir() else []
+        if p.is_dir() and str(p) in {str(expand(x)) for x in cfg("snapshot_paths") or []}:
+            # a live database dir (e.g. a browser profile: LevelDB, SQLite): copied over a slow link it changes
+            # under rsync and arrives inconsistent. A local snapshot first takes a moment; then send the snapshot.
+            snap = STATE_DIR / "snap" / str(p).lstrip("/")
+            snap.mkdir(parents=True, exist_ok=True)
+            sp = subprocess.run(["rsync", "-a", "--delete", "--delete-excluded", *ex, src, str(snap) + "/"],
+                                capture_output=True, text=True, timeout=600)
+            if sp.returncode not in (0, 24):
+                items[str(p)] = {"mode": "state", "ok": False, "err": (sp.stdout + sp.stderr).strip()[-300:]}
+                continue
+            src = str(snap) + "/"
         rc, out = rsync(src, dest_path(p) + ("/" if p.is_dir() else ""), ex)
         items[str(p)] = {"mode": "state", "ok": rc == 0, "err": "" if rc == 0 else out}
 

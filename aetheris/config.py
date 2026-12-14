@@ -203,7 +203,9 @@ DEFAULTS: dict = {
                "max_file_mb": 50, "full_repo_max_mb": 2048,
                # end this host's workers after this long cut off from dest (0 = never); keep it below the
                # standby's failover delay (workers.standby: fail_after x probe_s) so two copies never run
-               "fence_after_s": 150},
+               "fence_after_s": 150,
+               # state paths holding live databases (browser profiles): snapshotted locally before sending
+               "snapshot_paths": []},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 
