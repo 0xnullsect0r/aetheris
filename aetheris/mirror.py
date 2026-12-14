@@ -27,6 +27,7 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import shlex
 import socket
@@ -38,6 +39,7 @@ from pathlib import Path
 
 from . import config
 
+log = logging.getLogger("aetheris.mirror")
 STATE_DIR = Path.home() / ".cache/aetheris-mirror"
 REMOTE_DIR = ".cache/aetheris-mirror"      # relative to the destination user's home
 SIZE_TTL_S = 6 * 3600
@@ -49,6 +51,30 @@ def cfg(key: str, default=None):
 
 def host_id() -> str:
     return str(cfg("host_id") or socket.gethostname())
+
+
+_DEST_I = 0      # which of [mirror.dest, *mirror.dest_alt] this pass uses (switches on connection failures)
+NET_RC = {10, 12, 30, 35, 255}   # rsync/ssh: socket I/O, protocol stream, I/O timeout, daemon timeout, ssh failed
+
+
+def dests() -> list[str]:
+    return [str(cfg("dest") or "")] + [str(x) for x in cfg("dest_alt") or []]
+
+
+def dest() -> str:
+    """The destination in use: mirror.dest, or an alternative address of the same host after it failed."""
+    ds = dests()
+    return ds[_DEST_I % len(ds)]
+
+
+def next_dest() -> bool:
+    """Switch to the next address of the destination. -> whether there is another one."""
+    global _DEST_I
+    if len(dests()) < 2:
+        return False
+    _DEST_I += 1
+    log.warning("mirror: switching to %s", dest())
+    return True
 
 
 def _ssh_opts() -> list[str]:
@@ -69,12 +95,12 @@ def target(path: str) -> str:
     """rsync destination spec for a path on the destination (relative = under its home)."""
     if local_dest():
         return path if path.startswith("/") else f"{local_dest()}/{path}"
-    return f"{cfg('dest')}:{path}"
+    return f"{dest()}:{path}"
 
 
 def _ssh(cmd: str, timeout: int = 60) -> tuple[int, str]:
     argv = ["bash", "-c", f"cd {shlex.quote(local_dest())} && {cmd}"] if local_dest() else \
-        ["ssh", *_ssh_opts(), cfg("dest"), cmd]
+        ["ssh", *_ssh_opts(), dest(), cmd]
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -99,12 +125,24 @@ def excludes() -> list[str]:
     return out
 
 
-def rsync(src: str, dst: str, extra: list[str] | None = None, timeout: int = 1800) -> tuple[int, str]:
-    """rsync src -> dest:dst (archive, deletes mirrored, partial-safe). Returns rc, tail of output."""
+def rsync(src: str, dst: str, extra: list[str] | None = None, timeout: int | None = None) -> tuple[int, str]:
+    """rsync src -> dest:dst (archive, deletes mirrored, partial-safe). Returns rc, tail of output. A dropped
+    connection is retried once (on the next destination address, if mirror.dest_alt has one)."""
+    rc, out = _rsync_once(src, dst, extra, timeout)
+    if rc in NET_RC or (rc == 124 and "timeout" in out and not out.startswith("item")):
+        time.sleep(15)
+        next_dest()
+        rc, out = _rsync_once(src, dst, extra, timeout)
+    return rc, out
+
+
+def _rsync_once(src: str, dst: str, extra: list[str] | None, timeout: int | None) -> tuple[int, str]:
+    timeout = timeout or int(float(cfg("item_timeout_minutes") or 360) * 60)
     # protect rules come first: excluded here, but carried by something else (e.g. a slow bulk copy), so the
     # destination's copy must never be deleted by --delete-excluded
     protect = [f"--filter=P {x}" for x in cfg("protect") or []]
     argv = ["rsync", "-a", "--delete", "--delete-excluded", "--partial", "--mkpath", "--info=stats1",
+            "--timeout=120",       # a dead link fails in 2 min instead of hanging until the item limit
             "-e", _rsh(), *protect, *(extra or []), src, target(dst)]
     max_mb = cfg("max_file_mb")
     if max_mb:
@@ -112,7 +150,7 @@ def rsync(src: str, dst: str, extra: list[str] | None = None, timeout: int = 180
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return 124, "timeout"
+        return 124, f"item time limit ({timeout // 60} min) reached; the next pass continues where it stopped"
     out = (p.stdout + p.stderr).strip().splitlines()
     # 24 = some source files vanished mid-copy: normal for live session logs and build dirs
     return (0 if p.returncode == 24 else p.returncode), "\n".join(out[-3:])
@@ -362,7 +400,7 @@ def source(path: str) -> str:
     """rsync source spec for a path on the destination (the reverse of target)."""
     if local_dest():
         return path
-    return f"{cfg('dest')}:{path}"
+    return f"{dest()}:{path}"
 
 
 def standby_repos() -> list[str]:

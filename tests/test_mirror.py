@@ -281,3 +281,24 @@ def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_wor
             if p.poll() is None:
                 p.kill()
         config.C["mirror"] = old
+
+
+def test_a_dropped_connection_is_retried_on_the_alternate_address(monkeypatch):
+    src, dest, state, old = setup(full_max_mb=100)
+    calls = []
+    try:
+        config.C["mirror"]["dest"] = "u@primary-addr"
+        config.C["mirror"]["dest_alt"] = ["u@other-addr"]
+        mirror._DEST_I = 0
+        monkeypatch.setattr(mirror.time, "sleep", lambda s: None)
+
+        def once(src_, dst, extra, timeout):
+            calls.append(mirror.dest())
+            return (255, "ssh: connect: Connection timed out") if len(calls) == 1 else (0, "ok")
+        monkeypatch.setattr(mirror, "_rsync_once", once)
+        assert mirror.rsync("/a/", "/a/") == (0, "ok")
+        assert calls == ["u@primary-addr", "u@other-addr"]
+        assert mirror.target("/x") == "u@other-addr:/x"           # the rest of the pass uses the working one
+    finally:
+        mirror._DEST_I = 0
+        config.C["mirror"] = old

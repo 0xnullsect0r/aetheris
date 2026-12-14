@@ -290,6 +290,9 @@ mirror:                            # continuous copy of the worker host's work o
                                    # deploy/aetheris-mirror.timer -> python -m aetheris.mirror run (every 2 min)
   enabled: false
   dest: ""                         # ssh target that receives the copy (e.g. aetheris@192.0.2.40)
+  dest_alt: []                     # other addresses of the same host (e.g. its tailscale name), used when dest
+                                   # stops answering mid-pass
+  item_timeout_minutes: 360        # time limit per repo/state path (a slow first copy continues next pass)
   dest_root: ""                    # prefix for paths there; "" = same absolute paths (create that home dir there),
                                    # so a worker started there with the same HOME resumes the same sessions
   host_id: ""                      # this host's name in the takeover marker; "" = hostname
