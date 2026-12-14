@@ -22,7 +22,7 @@ def setup(enabled=True, **gov):
     config.C["governor"] = {"enabled": enabled, "refresh_minutes": 10, "burst_points": 5,
                             "thresholds": {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85},
                             "policies": {}, "priority_projects": [], **gov}
-    for k in (G.KV_USAGE, G.KV_QUEUE, G.KV_OVERRIDES, G.KV_TOLD):
+    for k in (G.KV_USAGE, G.KV_QUEUE, G.KV_OVERRIDES, G.KV_TOLD, G.KV_PRIORITY, G.KV_ASKED):
         db.kv_set(k, None)
     G.OWNER.set(False)
 
@@ -169,3 +169,31 @@ def test_commands_and_off_switch():
     assert not st["enabled"] and st["level"] == "green"
     assert G.may_start("x", START + H)[0] == "allow" and G.tick_factor(START + H) == 1.0
     assert G.status_line() == "usage governor: off"
+
+
+def test_priority_list_per_instance_and_the_one_time_question():
+    setup()
+    now = START + 15.5 * H
+    usage(25.7, now)                                       # red
+    assert G.priorities() == [] and not G.priority_set()
+    asked = []
+
+    class Bot:
+        async def report_to_main(self, text, urgency="normal"):
+            asked.append(text)
+
+    async def go():
+        a1 = G.maybe_ask_priorities(Bot(), now)
+        a2 = G.maybe_ask_priorities(Bot(), now)              # never asked twice
+        await asyncio.sleep(0)
+        return a1, a2
+    assert asyncio.run(go()) == (True, False) and len(asked) == 1 and "priority" in asked[0]
+    assert "set: blindspot, night-owl" in asyncio.run(G.command("priority Blindspot, Night-Owl"))
+    assert G.priority_set() and G.exempt("blindspot", now) and not G.exempt("other", now)
+    assert G.status_obj(now)["priority_projects"] == ["blindspot", "night-owl"]
+    assert "(none)" in asyncio.run(G.command("priority none"))
+    assert G.priority_set() and G.priorities() == []         # an empty choice is a choice: not asked again
+    usage(5, now)
+    setup()
+    usage(5, now)                                           # green: never asks
+    assert G.maybe_ask_priorities(Bot(), now) is False

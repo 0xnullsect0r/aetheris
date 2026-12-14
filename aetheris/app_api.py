@@ -333,6 +333,22 @@ def add_routes(app: web.Application, bot) -> None:
         return web.json_response({"availability": av.current().line(), "budget": llm.budget_line(), "workers": ws,
                                   "usage": governor.status_obj()})
 
+    async def usage_get(_req):
+        """The weekly usage governor: status, the priority list and the projects to choose from (per instance)."""
+        from . import governor
+        return web.json_response({**governor.status_obj(), "candidates": governor.candidate_projects()})
+
+    async def usage_priority(req):
+        """Set this instance's priority projects: {"projects": ["name", ...]} ([] = none, a choice too)."""
+        from . import governor
+        d = await body(req)
+        ps = (d or {}).get("projects")
+        if not isinstance(ps, list) or not all(isinstance(x, str) for x in ps):
+            return err(422, "projects must be a list of project names")
+        keys = governor.set_priorities(ps)
+        db.audit("app", "usage:priority", ", ".join(keys) or "(none)")
+        return web.json_response({**governor.status_obj(), "candidates": governor.candidate_projects()})
+
     async def threads_route(_req):
         return web.json_response({"threads": thread_list()})
 
@@ -541,6 +557,7 @@ def add_routes(app: web.Application, bot) -> None:
     P = PREFIX
     app.add_routes([
         web.get(P + "/info", info), web.get(P + "/status", status), web.get(P + "/threads", threads_route),
+        web.get(P + "/usage", usage_get), web.put(P + "/usage/priority", usage_priority),
         web.get(P + "/threads/{tid}/events", events), web.post(P + "/threads/{tid}/messages", messages),
         web.post(P + "/threads/{tid}/control", control), web.post(P + "/questions/{qid}/answer", answer),
         web.post(P + "/tts", tts), web.get(P + "/stream", stream), web.post(P + "/attachments", upload),

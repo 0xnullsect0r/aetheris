@@ -338,7 +338,10 @@ governor:                          # paces the weekly Claude subscription usage 
     # (only when the owner asks) | queue (waits for the level to drop or the next day); auto_resume: all |
     # priority | none (the proactive loop restarting idle/cut-off agents); builder_model: cheaper model for
     # builders ("" = unchanged); tick_factor: proactive loop interval multiplier
-  priority_projects: []            # these always run, resume and start (also: workers action=budget override)
+  priority_projects: []            # seed: these always run, resume and start. The owner chooses per instance
+                                   # (app: GET /app/v1/usage, PUT /app/v1/usage/priority {"projects": [...]};
+                                   # workers action=budget text="priority a, b" / "priority none"); at orange/red
+                                   # with nothing chosen, the owner is asked once
 
 storage:                           # one-time renames when upgrading an older install's database
   legacy_renames:

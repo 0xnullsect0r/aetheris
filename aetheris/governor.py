@@ -29,6 +29,7 @@ log = logging.getLogger("aetheris.governor")
 LEVELS = ("green", "yellow", "orange", "red")
 WEEK_S = 7 * 86400
 KV_USAGE, KV_QUEUE, KV_OVERRIDES, KV_TOLD = "governor_usage", "governor_queue", "governor_overrides", "governor_told"
+KV_PRIORITY, KV_ASKED = "governor_priority", "governor_priority_asked"
 
 # set while a turn/handler runs because the owner asked for something (owner messages, owner brain turns)
 OWNER: contextvars.ContextVar[bool] = contextvars.ContextVar("aetheris_owner_request", default=False)
@@ -220,13 +221,67 @@ def set_override(project: str, hours: float = 24, now: float | None = None) -> f
     return o[threads.canonical(project)]
 
 
+def priorities() -> list[str]:
+    """This instance's priority projects: what the owner set (app, workers action=budget), else the config seed."""
+    st = db.kv_get(KV_PRIORITY)
+    return list(st["projects"]) if isinstance(st, dict) else list(cfg("priority_projects") or [])
+
+
+def priority_set() -> bool:
+    """Has the owner chosen (an empty choice counts) or does the config name any?"""
+    return isinstance(db.kv_get(KV_PRIORITY), dict) or bool(cfg("priority_projects"))
+
+
+def set_priorities(projects: list[str], now: float | None = None) -> list[str]:
+    from . import threads
+    keys = []
+    for p in projects or []:
+        k = threads.canonical(str(p).strip())
+        if k and k not in keys:
+            keys.append(k)
+    db.kv_set(KV_PRIORITY, {"projects": keys, "at": now or time.time()})
+    db.audit("aetheris", "governor_priority", ", ".join(keys) or "(none)")
+    return keys
+
+
+def candidate_projects() -> list[dict]:
+    """Open (not archived) projects to choose priorities from: [{project, title}]."""
+    from . import threads
+    ps = db.kv_get("project_state", {}) or {}
+    out, seen = [], set()
+    for r in db.q("SELECT project FROM workers WHERE status NOT IN ('gone') ORDER BY created DESC"):
+        k = threads.canonical(r["project"])
+        if k in seen or (ps.get(k) or {}).get("state") == "done":
+            continue
+        seen.add(k)
+        out.append({"project": k, "title": threads.title(r["project"])})
+    return out
+
+
+def maybe_ask_priorities(bot, now: float | None = None) -> bool:
+    """Once per instance: at orange/red with no priority choice yet, ask the owner (through the main conversation)
+    which projects must never be throttled. -> asked now."""
+    st = state(now)
+    if not st.get("known") or st["level"] not in ("orange", "red") or priority_set() or db.kv_get(KV_ASKED):
+        return False
+    db.kv_set(KV_ASKED, now or time.time())
+    names = ", ".join(c["title"] for c in candidate_projects()[:15]) or "(no open projects)"
+    if bot is not None and hasattr(bot, "report_to_main"):
+        asyncio.create_task(bot.report_to_main(
+            f"the weekly Claude usage is over pace ({status_line(now)}), so agents are being limited. Ask "
+            f"{config.OWNER} once, plainly, which projects are priority and must never be throttled. Open projects: "
+            f"{names}. Store the answer with workers action=budget text='priority <name>, <name>' (or 'priority "
+            "none'); the app can also set it.", "normal"))
+    return True
+
+
 def exempt(project: str | None, now: float | None = None) -> bool:
     """Priority projects and owner overrides are never throttled."""
     if not project:
         return False
     from . import threads
     key = threads.canonical(project)
-    pri = {threads.canonical(p) for p in cfg("priority_projects") or []}
+    pri = {threads.canonical(p) for p in priorities()}
     return key in pri or key in overrides(now)
 
 
@@ -389,7 +444,8 @@ def status_obj(now: float | None = None) -> dict:
     st = state(now)
     return {k: st.get(k) for k in ("enabled", "known", "level", "used", "budget", "day", "resets_at", "source",
                                    "fable")} | {"max_running": st["policy"]["max_running"],
-                                                "queued": len(queue()), "line": status_line(now)}
+                                                "queued": len(queue()), "line": status_line(now),
+                                                "priority_projects": priorities(), "priority_set": priority_set()}
 
 
 async def command(text: str, project: str | None = None) -> str:
@@ -419,12 +475,22 @@ async def command(text: str, project: str | None = None) -> str:
         o.pop(threads.canonical(project or ""), None)
         db.kv_set(KV_OVERRIDES, o)
         return f"{project}: override cleared"
+    m = re.match(r"priority(?:\s+(.*))?$", (text or "").strip(), re.I)
+    if m:
+        arg = (m.group(1) or "").strip()
+        if not arg:
+            return "priority projects: " + (", ".join(priorities()) or "(none)") + (
+                "" if priority_set() else " (the owner has not chosen yet)")
+        names = [] if arg.lower() in ("none", "-", "clear") else [x for x in re.split(r"[,;]\s*|\s+and\s+", arg) if x]
+        keys = set_priorities(names)
+        return "priority projects set: " + (", ".join(keys) or "(none)")
     if t == "queue":
         return _queue_lines() or "queue empty"
     if t == "clear-queue":
         db.kv_set(KV_QUEUE, [])
         return "queue cleared"
-    return "ERROR: budget text must be status | refresh | set N% | override [hours] | clear-override | queue | clear-queue"
+    return ("ERROR: budget text must be status | refresh | set N% | override [hours] | clear-override | "
+            "priority [names, comma-separated | none] | queue | clear-queue")
 
 
 def _queue_lines() -> str:
@@ -439,6 +505,7 @@ async def loop(bot, manager) -> None:
         try:
             if enabled():
                 await refresh()
+                maybe_ask_priorities(bot)
                 await drain(bot, manager)
         except asyncio.CancelledError:
             raise
