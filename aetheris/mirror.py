@@ -458,7 +458,8 @@ def fence(now: float | None = None) -> dict:
     except ConnectionError:
         last = st.get("last_contact") or now
         st.setdefault("last_contact", last)
-        if now - last >= after:
+        # only when failover is on: otherwise nobody takes the work over, and a flaky path must not end it
+        if now - last >= after and config.get("workers.standby.host"):
             why = f"cut off from the standby for {int(now - last)} s"
     killed = []
     if why:

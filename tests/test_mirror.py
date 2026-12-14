@@ -171,6 +171,8 @@ def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_wor
     config.C["mirror"]["fence_after_s"] = 150
     import socket
     config.C["mirror"]["host_id"] = socket.gethostname()      # fencing only runs on the worker host itself
+    workers_cfg = dict(config.C.get("workers", {}))
+    config.C["workers"] = {**workers_cfg, "standby": {"host": "u@standby"}}
     procs = []
     # a unique mark: the test must never match (and kill) the real workers running on this machine
     real_mark = mirror.WORKER_MARK
@@ -194,6 +196,9 @@ def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_wor
         mirror.active_elsewhere = down
         try:
             assert mirror.fence(t0 + 60)["fenced"] == []              # cut off, but not long enough
+            config.C["workers"] = {**workers_cfg, "standby": {"host": ""}}
+            assert mirror.fence(t0 + 200)["fenced"] == []             # failover off: nobody takes over, keep it
+            config.C["workers"] = {**workers_cfg, "standby": {"host": "u@standby"}}
             assert mirror.fence(t0 + 200)["fenced"] == [w.pid]        # cut off past fence_after_s
         finally:
             mirror.active_elsewhere = orig
@@ -210,6 +215,7 @@ def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_wor
         assert "skipped" in mirror.fence(t0 + 220)
     finally:
         mirror.WORKER_MARK = real_mark
+        config.C["workers"] = workers_cfg
         for p in procs:
             if p.poll() is None:
                 p.kill()
