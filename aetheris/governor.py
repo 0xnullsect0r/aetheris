@@ -511,14 +511,20 @@ def status_line(now: float | None = None) -> str:
 
 
 def status_obj(now: float | None = None) -> dict:
+    """For the app (docs: the app's protocol, "Usage"): the reading, pace ('budget' = where usage may be by now),
+    level, cap, queue, the ORDERED priority list (first = most important, throttled last), overrides."""
+    now = now or time.time()
     st = state(now)
+    q = sorted(queue(), key=lambda x: (rank(x.get("project")), x.get("at", 0)))
     return {k: st.get(k) for k in ("enabled", "known", "level", "used", "budget", "day", "resets_at", "source",
-                                   "fable")} | {"max_running": st["policy"]["max_running"],
-                                                "queued": len(queue()), "line": status_line(now),
-                                                "priority_projects": priorities(), "priority_set": priority_set(),
-                                                "throttle_order": list(cfg("throttle_order") or []),
-                                                "non_priority": st["policy"].get("non_priority", "run"),
-                                                "budget_paused": by_rank(budget_paused())}
+                                   "fable", "as_of")} | {
+        "max_running": st["policy"]["max_running"], "queued": len(q), "line": status_line(now),
+        "queue": [{"kind": x.get("kind"), "project": x.get("project"), "why": (x.get("why") or "")[:120],
+                   "at": x.get("at")} for x in q][:20],
+        "priority_projects": priorities(), "priority_chosen": priority_set(), "priority_set": priority_set(),
+        "throttle_order": list(cfg("throttle_order") or []),
+        "non_priority": st["policy"].get("non_priority", "run"), "budget_paused": by_rank(budget_paused()),
+        "overrides": overrides(now), "error": (db.kv_get(KV_USAGE, {}) or {}).get("error")}
 
 
 async def command(text: str, project: str | None = None) -> str:
@@ -591,3 +597,9 @@ async def loop(bot, manager) -> None:
         except Exception:
             log.exception("governor loop failed")
         await asyncio.sleep(max(60.0, float(cfg("refresh_minutes") or 10) * 60))
+
+
+# names the app's own backend draft used (same storage): kept as aliases
+priority_projects = priorities
+priority_chosen = priority_set
+set_priority = set_priorities

@@ -349,6 +349,44 @@ def add_routes(app: web.Application, bot) -> None:
         db.audit("app", "usage:priority", ", ".join(keys) or "(none)")
         return web.json_response({**governor.status_obj(), "candidates": governor.candidate_projects()})
 
+    async def usage_post(req):
+        """The owner's budget controls (as workers action=budget). body {action, ...}: refresh · set {percent} ·
+        override {project, hours?} · clear-override {project} · clear-queue · priorities {projects: [...]}
+        (ORDERED, first = most important) -> {"usage": the usage object}."""
+        from . import governor
+        d = await body(req) or {}
+        a = d.get("action")
+        try:
+            if a == "refresh":
+                await governor.refresh(force=True)
+            elif a == "set":
+                pct = float(d.get("percent"))
+                if not 0 <= pct <= 100:
+                    return err(422, "percent must be 0-100")
+                governor.set_manual(pct)
+            elif a in ("override", "clear-override"):
+                p = (d.get("project") or "").strip()
+                if not p:
+                    return err(422, "project required")
+                if a == "override":
+                    governor.set_override(p, float(d.get("hours") or 24))
+                else:
+                    await governor.command("clear-override", p)
+            elif a == "clear-queue":
+                await governor.command("clear-queue")
+            elif a == "priorities":
+                ps = d.get("projects")
+                if not isinstance(ps, list) or not all(isinstance(x, str) for x in ps):
+                    return err(422, "projects must be a list of project names")
+                governor.set_priorities(ps)
+            else:
+                return err(422, "action must be refresh, set, override, clear-override, clear-queue or priorities")
+        except (TypeError, ValueError):
+            return err(422, "bad value")
+        db.audit("app", f"usage:{a}", json.dumps({k: v for k, v in d.items() if k != "action"})[:300])
+        app_hub.threads_changed()      # clients refetch the list; the main thread carries the usage
+        return web.json_response({"usage": governor.status_obj()})
+
     async def threads_route(_req):
         return web.json_response({"threads": thread_list()})
 
@@ -558,6 +596,7 @@ def add_routes(app: web.Application, bot) -> None:
     app.add_routes([
         web.get(P + "/info", info), web.get(P + "/status", status), web.get(P + "/threads", threads_route),
         web.get(P + "/usage", usage_get), web.put(P + "/usage/priority", usage_priority),
+        web.post(P + "/usage", usage_post),
         web.get(P + "/threads/{tid}/events", events), web.post(P + "/threads/{tid}/messages", messages),
         web.post(P + "/threads/{tid}/control", control), web.post(P + "/questions/{qid}/answer", answer),
         web.post(P + "/tts", tts), web.get(P + "/stream", stream), web.post(P + "/attachments", upload),

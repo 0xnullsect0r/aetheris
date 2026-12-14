@@ -212,7 +212,8 @@ DEFAULTS: dict = {
     "governor": {"enabled": False, "refresh_minutes": 10, "burst_points": 5,
                  "thresholds": {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85},
                  "policies": {},            # per level overrides of governor.DEFAULT_POLICIES
-                 "priority_projects": []},  # never throttled
+                 "priority_projects": [],   # ORDERED: first = most important (throttled last)
+                 "throttle_order": []},     # the rest: first = throttled first
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 
