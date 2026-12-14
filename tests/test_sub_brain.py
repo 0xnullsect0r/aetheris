@@ -265,3 +265,77 @@ def test_placeholder_final_is_no_reply_in_the_app():
     finally:
         sub_brain._client_factory = orig
     assert em.ended == [("done", "")] and em.messages == []
+
+
+def test_images_ride_on_the_subscription_as_content_blocks():
+    from aetheris import attachments
+    db.kv_set("sub_sessions", {})
+    png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                        "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+    meta = attachments.save(png, "shot.png")
+    backend("subscription")
+    log = []
+    orig, api_was = sub_brain._client_factory, llm.create
+
+    async def no_network(**kw):
+        raise RuntimeError("test tried the real API")
+    llm.create = no_network
+
+    class ImgClient(FakeClient):
+        async def query(self, prompt):
+            if isinstance(prompt, str):
+                return await super().query(prompt)
+            msgs = [m async for m in prompt]
+            self.log.append(("query", msgs, self.options.resume))
+            self.current = self.script.pop(0)
+    script = [[ResultMessage("A one-pixel image.")]]
+    sub_brain._client_factory = lambda options: ImgClient(options, script, log)
+    b = B.Brain.__new__(B.Brain)
+    B.Brain.__init__(b)
+    b.context_block = lambda where: "<context/>"
+    try:
+        out = asyncio.run(b._dispatch_turn("k-img", "what is this?", "test", None, False, [meta["id"]]))
+    finally:
+        sub_brain._client_factory, llm.create = orig, api_was
+    assert out == "A one-pixel image."
+    content = log[0][1][0]["message"]["content"]
+    assert any(c["type"] == "image" for c in content) and "what is this?" in content[0]["text"]
+
+
+def test_quick_calls_use_the_subscription_and_fall_back_to_the_api():
+    backend("subscription")
+    seen = []
+
+    class QuickClient:
+        def __init__(self, options):
+            self.options = options
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def query(self, prompt):
+            seen.append((prompt, self.options.tools, self.options.max_turns))
+
+        async def receive_response(self):
+            yield ResultMessage(self.result)
+    orig, api_was = sub_brain._client_factory, llm.create
+    api_calls = []
+
+    async def create(**kw):
+        api_calls.append(kw)
+        return types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text="from the api")])
+    llm.create = create
+    try:
+        QuickClient.result = "a summary"
+        sub_brain._client_factory = QuickClient
+        assert asyncio.run(llm.quick("summarize this")) == "a summary"
+        assert seen == [("summarize this", [], 1)] and api_calls == []
+        QuickClient.result = "You've hit your usage limit · resets 5pm"
+        assert asyncio.run(llm.quick("summarize this")) == "from the api"
+        assert len(api_calls) == 1
+        assert asyncio.run(llm.quick("dictation", subscription=False)) == "from the api" and len(seen) == 2
+    finally:
+        sub_brain._client_factory, llm.create = orig, api_was

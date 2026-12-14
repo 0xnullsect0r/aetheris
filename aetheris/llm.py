@@ -86,8 +86,17 @@ async def create(on_event=None, **kw):
     return resp
 
 
-async def quick(prompt: str, system: str = "", max_tokens: int = 2000, model: str | None = None) -> str:
-    """One-shot cheap call (Haiku by default) returning text."""
+async def quick(prompt: str, system: str = "", max_tokens: int = 2000, model: str | None = None,
+                subscription: bool = True) -> str:
+    """One-shot cheap call (Haiku by default) returning text. With the brain on the subscription
+    (brain.backend: subscription) it runs there first and uses the API (spend cap) only if that fails;
+    subscription=False: API only (latency-critical callers: a Claude Code start costs seconds)."""
+    from . import sub_brain
+    if subscription and sub_brain.enabled():
+        try:
+            return await sub_brain.quick(prompt, system=system, model=model or config.SMALL_MODEL)
+        except sub_brain.Unavailable as e:
+            log.warning("quick call: subscription unavailable (%s); using the API", e)
     kw = dict(model=model or config.SMALL_MODEL, max_tokens=max_tokens,
               messages=[{"role": "user", "content": prompt}], output_config={"effort": "low"})
     if system:

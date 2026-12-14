@@ -789,10 +789,10 @@ class Brain:
         """brain.backend: subscription runs the turn on the owner's Claude subscription (sub_brain); if it can't
         (usage limit, auth, CLI) the API path takes over (brain.fallback_to_api), within the API spend cap."""
         from . import sub_brain
-        if sub_brain.enabled() and not images:
+        if sub_brain.enabled():
             self.failed[key] = False
             try:
-                return await sub_brain.turn(self, key, text, where, on_progress, auto_ack)
+                return await sub_brain.turn(self, key, text, where, on_progress, auto_ack, images=images)
             except sub_brain.Unavailable as e:
                 db.audit("aetheris", "sub_fallback", f"{key}: {e}"[:400])
                 log.warning("subscription turn unavailable for %s (%s); %s", key, e,

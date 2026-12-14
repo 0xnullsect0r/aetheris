@@ -133,9 +133,45 @@ def _client_factory(options):
     return ClaudeSDKClient(options=options)
 
 
-async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ack: bool = False) -> str:
+async def quick(prompt: str, system: str = "", model: str | None = None, timeout: float = 300) -> str:
+    """One-shot text answer on the subscription (no tools, no session kept): llm.quick's subscription path."""
+    try:
+        from claude_agent_sdk import ClaudeAgentOptions
+    except ImportError as e:
+        raise Unavailable(f"claude-agent-sdk not installed: {e}")
+    opts = ClaudeAgentOptions(system_prompt=system or "Answer exactly as asked.", tools=[], allowed_tools=[],
+                              permission_mode="bypassPermissions", model=model or config.SMALL_MODEL,
+                              setting_sources=[], cwd=str(config.DATA / "sub-brain"), max_turns=1,
+                              cli_path=_cli_wrapper())
+    out = ""
+
+    async def go():
+        nonlocal out
+        async with _client_factory(opts) as client:
+            await client.query(prompt)
+            async for msg in client.receive_response():
+                if type(msg).__name__ == "ResultMessage":
+                    detail = " ".join(str(x) for x in ([msg.result] + list(getattr(msg, "errors", None) or [])) if x)
+                    if msg.is_error:
+                        raise Unavailable(f"subscription quick call failed: {msg.subtype} {detail[:200]}")
+                    out = (msg.result or "").strip()
+    try:
+        await asyncio.wait_for(go(), timeout)
+    except Unavailable:
+        raise
+    except Exception as e:
+        raise Unavailable(f"{type(e).__name__}: {e}"[:300])
+    if not out or (LIMIT_RX.search(out) and len(out) < 300):
+        raise Unavailable(f"subscription quick call: {out[:200] or 'empty'}")
+    db.audit("aetheris", "sub_quick", f"{len(prompt)} chars in, {len(out)} out")
+    return out
+
+
+async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ack: bool = False,
+               images: list[str] | None = None) -> str:
     """One brain turn on the subscription. Same contract as Brain._turn: returns the final text ('' if it was
-    already sent as progress). Raises Unavailable when the subscription can't serve it."""
+    already sent as progress). images: attachment ids sent with the message (image blocks of the first message).
+    Raises Unavailable when the subscription can't serve it."""
     from . import brain as B
     try:
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, tool
@@ -173,6 +209,14 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
     prompt = brain.context_block(where) + "\n\n" + (text or "")
     if not sid:
         prompt = _seed(brain, key) + prompt
+    first: str | list = prompt
+    if images:
+        from . import attachments
+        metas = [m for m in (attachments.get(a) for a in images) if m]
+        blocks = await asyncio.to_thread(attachments.model_blocks, [m["id"] for m in metas])
+        if blocks:
+            first = [{"type": "text", "text": prompt},
+                     {"type": "text", "text": attachments.note(metas, "; shown below")}] + blocks
     question = B.asks_question(text) if config.get("behaviour.answer_questions", True) else None
     owner_turn = not (text or "").lstrip().startswith("(")
     said: list[str] = []
@@ -180,9 +224,14 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
     final = ""
     nudges = {"answer": 0, "fact": 0, "echo": 0}
 
-    async def run(client, message: str) -> str:
+    async def run(client, message) -> str:
         nonlocal final
-        await client.query(message)
+        if isinstance(message, list):     # content blocks (text + images): one streamed user message
+            async def one():
+                yield {"type": "user", "message": {"role": "user", "content": message}, "parent_tool_use_id": None}
+            await client.query(one())
+        else:
+            await client.query(message)
         last = ""
         async for msg in client.receive_response():
             n = type(msg).__name__
@@ -230,7 +279,7 @@ async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ac
 
     try:
         async with _client_factory(opts) as client:
-            await run(client, prompt)
+            await run(client, first)
             # the same guards as the API path, as follow-up messages in the same session
             while sum(nudges.values()) < MAX_NUDGES:
                 if key == "main" and not owner_turn and final and nudges["echo"] < 1:

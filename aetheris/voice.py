@@ -300,7 +300,8 @@ async def cleanup(text: str) -> str:
     try:
         from . import llm
         out = await llm.quick(f"{config.NAME} is the assistant's name; {config.OWNER} is the speaker.\n\n"
-                              f"<dictation>{text}</dictation>", system=CLEANUP_SYSTEM, max_tokens=1000)
+                              f"<dictation>{text}</dictation>", system=CLEANUP_SYSTEM, max_tokens=1000,
+                              subscription=False)   # live dictation: no Claude Code start-up delay
         out = out.replace("<dictation>", "").replace("</dictation>", "").strip()
         return out if out and len(out) < len(text) * 2 + 40 else text
     except Exception:
