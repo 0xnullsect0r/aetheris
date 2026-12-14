@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -38,13 +39,14 @@ def setup(full_max_mb: int):
     state = src / "state"
     (state / "projects").mkdir(parents=True)
     (state / "projects/s1.jsonl").write_text('{"x":1}\n')
+    (state / ".credentials.json").write_text("rotating-login")
     (state / "node_modules").mkdir()
     (state / "node_modules/junk.js").write_text("x")
     old = dict(config.C.get("mirror", {}))
     config.C["mirror"] = {**old, "enabled": True, "dest": str(dest), "dest_root": "", "host_id": "src",
                           "state_paths": [str(state)], "repo_roots": [str(src / "projects")], "extra_repos": [],
                           "skip_repos": [], "full_repo_max_mb": full_max_mb, "max_file_mb": 1,
-                          "exclude": ["node_modules", "build"]}
+                          "exclude": ["node_modules", "build"], "state_exclude": [".credentials.json"]}
     mirror.STATE_DIR = src / ".mirror-state"
     return src, dest, state, old
 
@@ -66,6 +68,7 @@ def test_full_copy_includes_uncommitted_and_skips_artefacts():
         assert not (copy / "build").exists() and not (copy / "big.bin").exists()
         scopy = Path(str(dest) + str(state))
         assert (scopy / "projects/s1.jsonl").exists() and not (scopy / "node_modules").exists()
+        assert not (scopy / ".credentials.json").exists()
         st = json.loads((dest / ".cache/aetheris-mirror/status.json").read_text())
         assert st["host"] == "src" and st["failed"] == []
         # deletions on the source reach the copy
@@ -122,6 +125,35 @@ def test_paused_while_another_host_holds_the_work():
         (dest / ".cache/aetheris-mirror/active").write_text("src\n")    # this host holds it again
         assert mirror.run_pass()["ok"]
         assert Path(str(dest) + str(state)).exists()
+    finally:
+        config.C["mirror"] = old
+
+
+def test_pull_brings_standby_work_back_newer_wins_with_backup():
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        repo = make_repo(src / "projects/app")
+        (repo / "keep.txt").write_text("primary only, newer\n")
+        assert mirror.run_pass()["ok"]
+        copy = Path(str(dest) + str(repo))
+        now = time.time()
+        (copy / "a.txt").write_text("changed on the standby\n")
+        os.utime(copy / "a.txt", (now + 60, now + 60))
+        (copy / "made-there.txt").write_text("new on the standby\n")
+        (Path(str(dest) + str(state)) / "projects/s2.jsonl").write_text('{"standby":1}\n')
+        (copy / "keep.txt").write_text("stale standby copy\n")
+        os.utime(copy / "keep.txt", (now - 3600, now - 3600))
+        newrepo = Path(str(dest) + str(src / "projects/fresh"))
+        (newrepo / ".git").mkdir(parents=True)
+        (newrepo / "f.txt").write_text("project started on the standby\n")
+        res = mirror.pull()
+        assert res["ok"], res
+        assert (repo / "a.txt").read_text() == "changed on the standby\n"
+        assert (repo / "made-there.txt").exists() and (state / "projects/s2.jsonl").exists()
+        assert (repo / "keep.txt").read_text() == "primary only, newer\n"       # newer here: kept
+        assert (src / "projects/fresh/f.txt").exists()
+        assert res["replaced"] == 1
+        assert (Path(res["backup_dir"] + str(repo)) / "a.txt").read_text() == "one\n"
     finally:
         config.C["mirror"] = old
 

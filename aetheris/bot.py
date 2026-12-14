@@ -14,7 +14,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from . import api, app_hub, availability as av, config, db, host, jobs, llm, outgoing, prompts, relay, threads, voice
+from . import api, app_hub, availability as av, config, db, failover, host, jobs, llm, outgoing, prompts, relay, threads, voice
 from .community import CommunityWatcher
 from .guard import SendBlocked, install_guard, is_readonly_guild
 from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
@@ -370,6 +370,7 @@ class AetherisBot(discord.Client, Sink):
     async def setup_hook(self):
         brain.bot = self
         manager.sink = self
+        failover.apply_saved()
         manager.load()
         jobs.recover()
         jobs.set_notifier(self.job_finished)
@@ -408,6 +409,8 @@ class AetherisBot(discord.Client, Sink):
             from . import proactive
             if config.get("proactive.enabled"):
                 self._proactive = asyncio.create_task(proactive.loop(self))  # every tick + shortly after startup
+            if failover.enabled():
+                self._failover = asyncio.create_task(failover.loop(self, manager))
         if not self._recovery_done:
             self._recovery_done = True
             asyncio.create_task(self.recover_unanswered())

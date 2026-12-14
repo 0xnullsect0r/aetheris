@@ -69,6 +69,18 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   new_project_root: ~/Projects
   idle_suspend_minutes: 30         # idle worker processes are stopped; the session resumes on the next message
   builder_notes: ""                # appended to every builder's system prompt
+  standby:                         # failover (aetheris/failover.py): when `host` stops answering, the workers
+                                   # move here and resume their sessions; back once `host` is reliably up again
+    host: ""                       # ssh target of the standby (same home path and user files as `host`, kept
+                                   # current by `mirror` running on `host`); "" = no failover
+    remote_dir: ""                 # Aetheris checkout on the standby ("" = remote_dir); refreshed on failover
+    id: standby                    # names in the mirror's takeover marker
+    primary_id: ""                 # = mirror.host_id on `host` ("" = `host`)
+    probe_s: 60                    # probe interval
+    probe_timeout_s: 20
+    fail_after: 3                  # failed probes in a row before failing over
+    failback_after_s: 600          # `host` must answer this long before the work moves back
+    pull_timeout_s: 3600           # copying the standby's work back (`python -m aetheris.mirror pull` on `host`)
   desktop_mcp:                     # optional desktop-control MCP server for builders
     enabled: false
     name: kwin
@@ -288,6 +300,8 @@ mirror:                            # continuous copy of the worker host's work o
     - ~/.gitconfig
     - ~/.config/git
     - ~/.ssh
+  state_exclude: [.credentials.json]  # not copied from state paths: rotating OAuth logins (two hosts sharing one
+                                   # log each other out); give the standby its own (CLAUDE_CODE_OAUTH_TOKEN)
   repo_roots: []                   # git repos directly under these dirs; [] = workers.project_roots
   extra_repos: []                  # more repo paths
   skip_repos: []                   # repo paths never copied

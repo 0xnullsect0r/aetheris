@@ -4,6 +4,7 @@ Runs on the worker host (the source), from a systemd user timer every couple of 
 
     python -m aetheris.mirror run        # one pass (the timer calls this)
     python -m aetheris.mirror status     # what the last pass did
+    python -m aetheris.mirror pull       # failback: bring the standby's newer work back here
 
 What it copies, over rsync+ssh to `mirror.dest`:
   * state paths (Claude Code sessions, memory, skills, CLAUDE.md, gh/git credentials, ssh keys ...), whole;
@@ -295,7 +296,8 @@ def run_pass() -> dict:
         if not p.exists():
             continue
         src = str(p) + ("/" if p.is_dir() else "")
-        rc, out = rsync(src, dest_path(p) + ("/" if p.is_dir() else ""), excludes() if p.is_dir() else [])
+        ex = excludes() + [x for e in cfg("state_exclude") or [] for x in ("--exclude", e)] if p.is_dir() else []
+        rc, out = rsync(src, dest_path(p) + ("/" if p.is_dir() else ""), ex)
         items[str(p)] = {"mode": "state", "ok": rc == 0, "err": "" if rc == 0 else out}
 
     limit = int(cfg("full_repo_max_mb") or 0)
@@ -335,6 +337,76 @@ def _push_status(summary: dict) -> None:
         os.unlink(tmp)
 
 
+def source(path: str) -> str:
+    """rsync source spec for a path on the destination (the reverse of target)."""
+    if local_dest():
+        return path
+    return f"{cfg('dest')}:{path}"
+
+
+def standby_repos() -> list[str]:
+    """Absolute local paths of git repos the destination holds under the repo roots (incl. ones made there)."""
+    roots = cfg("repo_roots") or config.get("workers.project_roots") or ["~"]
+    dirs = " ".join(shlex.quote(dest_path(expand(r))) for r in roots)
+    rc, out = _ssh(f"for r in {dirs}; do for g in \"$r\"/*/.git; do [ -e \"$g\" ] && dirname \"$g\"; done; done; true",
+                   60)
+    if rc != 0:
+        raise ConnectionError(out or f"ssh rc {rc}")
+    prefix = str(cfg("dest_root") or local_dest()).rstrip("/")
+    return sorted(p[len(prefix):] for p in out.splitlines() if p.startswith(prefix + "/"))
+
+
+def pull() -> dict:
+    """Failback: bring the work done on the destination (while it held the work) back here. Newer files win
+    (-u), nothing here is deleted, and every file replaced here is kept under a timestamped backup dir."""
+    if not cfg("dest"):
+        return {"ok": False, "error": "mirror.dest is not set"}
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = STATE_DIR / f"failback-{stamp}"
+    limit = int(cfg("full_repo_max_mb") or 0)
+    paths = [expand(sp) for sp in cfg("state_paths") or []]
+    try:
+        remote_repos = standby_repos()
+    except ConnectionError as e:
+        return {"ok": False, "error": f"destination unreachable: {e}"[:300]}
+    local_full = [r for r in repos() if not (limit and size_mb(r) > limit)]
+    targets = sorted({str(p) for p in paths} | set(remote_repos))
+    # a large local repo exists there only as wip, never as a tree: never pull a partial tree over it
+    targets = [t for t in targets if t in {str(p) for p in paths} or t in remote_repos and
+               (Path(t) in local_full or not Path(t).exists())]
+    failed, replaced, done = [], 0, []
+    for t in targets:
+        is_state = t in {str(p) for p in paths}
+        rc0, out0 = _ssh(f"test -d {shlex.quote(dest_path(t))} && echo d || {{ test -e {shlex.quote(dest_path(t))} "
+                         f"&& echo f; }}; true", 30)
+        kind = out0.strip()
+        if kind not in ("d", "f"):
+            continue
+        slash = "/" if kind == "d" else ""
+        ex = excludes() if kind == "d" else []
+        if is_state and kind == "d":
+            ex += [x for e in cfg("state_exclude") or [] for x in ("--exclude", e)]
+        if kind == "d":
+            Path(t).mkdir(parents=True, exist_ok=True)
+        argv = ["rsync", "-a", "-u", "--backup", f"--backup-dir={backup}{t if kind == 'd' else str(Path(t).parent)}",
+                "--itemize-changes", "-e", _rsh(), *ex, source(dest_path(t) + slash), t + slash]
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
+            rc = 0 if p.returncode == 24 else p.returncode
+        except subprocess.TimeoutExpired:
+            rc, p = 124, None
+        if rc != 0:
+            failed.append(f"{t}: {((p.stdout + p.stderr) if p else 'timeout').strip()[-200:]}")
+            continue
+        # '>f.st' = an existing file updated (it went to the backup dir); '>f+++' = new here
+        replaced += sum(1 for ln in p.stdout.splitlines() if ln.startswith(">f") and "+++++" not in ln[:12])
+        done.append(t)
+    res = {"ok": not failed, "pulled": len(done), "replaced": replaced, "failed": failed,
+           "backup_dir": str(backup) if replaced else ""}
+    _save("last_pull.json", {**res, "at": time.time()})
+    return res
+
+
 def run_locked() -> dict:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with open(STATE_DIR / "lock", "w") as lk:
@@ -354,6 +426,13 @@ def main(argv: list[str]) -> int:
         res = run_locked()
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
+    if cmd == "pull":
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(STATE_DIR / "lock", "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)     # wait out a running pass
+            res = pull()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     if cmd == "status":
         print(json.dumps(_load("status.json"), indent=1))
         return 0
@@ -363,7 +442,7 @@ def main(argv: list[str]) -> int:
             mb = size_mb(r)
             print(f"{mb:>8} MB  {'wip ' if limit and mb > limit else 'full'}  {r}")
         return 0
-    print("usage: python -m aetheris.mirror run|status|repos", file=sys.stderr)
+    print("usage: python -m aetheris.mirror run|pull|status|repos", file=sys.stderr)
     return 2
 
 

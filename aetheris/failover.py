@@ -1,0 +1,275 @@
+"""Worker-host failover: when the worker host (workers.host) stops answering, move the workers to a standby host
+that holds a continuous copy of its work (aetheris.mirror), and move them back once it is reliably up again.
+
+    workers.standby.host        ssh target of the standby ("" = failover off)
+    workers.standby.remote_dir  Aetheris checkout there (refreshed from this one on every failover)
+
+Failover (primary failed `fail_after` probes in a row, standby answers):
+  1. refresh the standby's Aetheris checkout (the worker MCP runs from it);
+  2. write the takeover marker on the standby, which pauses the primary's mirror (its copy is never overwritten);
+  3. point the worker host at the standby; ssh links to the dead host are cut, so the cut-off workers exit and
+     the proactive loop resumes their sessions there (same paths, same session files);
+  4. workers whose repo was not copied whole (too large) are parked, not resumed in an empty directory.
+
+Failback (primary up for `failback_after_s`, no worker turn in flight):
+  1. stop the standby's workers between turns (never two copies of a session);
+  2. on the primary: reap any claude still running from before, then `python -m aetheris.mirror pull`, which
+     brings back every file the standby changed (newer wins; replaced primary files are kept in a backup dir);
+  3. hand the marker back (the mirror resumes) and point the worker host at the primary again.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import shlex
+import time
+from pathlib import Path
+
+from . import config, db
+
+log = logging.getLogger("aetheris.failover")
+KV = "worker_host_failover"
+MARKER = ".cache/aetheris-mirror/active"
+
+# what config.WORKER_HOST / REMOTE_AETHERIS_DIR were at startup (the primary)
+PRIMARY_HOST = config.WORKER_HOST
+PRIMARY_DIR = config.REMOTE_AETHERIS_DIR
+
+
+def scfg(key: str, default=None):
+    return config.get(f"workers.standby.{key}", default)
+
+
+def enabled() -> bool:
+    return bool(scfg("host")) and bool(PRIMARY_HOST)
+
+
+def primary_id() -> str:
+    return str(scfg("primary_id") or PRIMARY_HOST)
+
+
+def standby_id() -> str:
+    return str(scfg("id") or "standby")
+
+
+def state() -> dict:
+    return db.kv_get(KV, {}) or {}
+
+
+def on_standby() -> bool:
+    return enabled() and state().get("active") == "standby"
+
+
+def _point(standby: bool) -> None:
+    if standby:
+        config.WORKER_HOST = scfg("host")
+        config.REMOTE_AETHERIS_DIR = scfg("remote_dir") or PRIMARY_DIR
+    else:
+        config.WORKER_HOST, config.REMOTE_AETHERIS_DIR = PRIMARY_HOST, PRIMARY_DIR
+
+
+def apply_saved() -> None:
+    """At startup: keep working where the work was when Aetheris stopped."""
+    if on_standby():
+        _point(True)
+        log.warning("worker host: standby %s (failed over at %s)", scfg("host"), state().get("since"))
+
+
+async def _run(argv: list[str], timeout: float) -> tuple[int, str]:
+    try:
+        p = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL)
+    except OSError as e:
+        return 127, str(e)
+    try:
+        out, _ = await asyncio.wait_for(p.communicate(), timeout)
+    except asyncio.TimeoutError:
+        p.kill()
+        return 124, "timeout"
+    return p.returncode, out.decode(errors="replace")
+
+
+def _ssh_argv(target: str, cmd: str, connect: int = 10) -> list[str]:
+    return ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect}", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2", target, cmd]
+
+
+async def ssh(target: str, cmd: str, timeout: float = 60) -> tuple[int, str]:
+    return await _run(_ssh_argv(target, cmd), timeout)
+
+
+async def probe(target: str) -> bool:
+    rc, out = await ssh(target, "echo aetheris-probe-ok", float(scfg("probe_timeout_s") or 20))
+    return rc == 0 and "aetheris-probe-ok" in out
+
+
+async def sync_code() -> tuple[bool, str]:
+    """Refresh the standby's Aetheris checkout from this one (keeps its own .venv)."""
+    src = str(Path(__file__).resolve().parent.parent)
+    dst = scfg("remote_dir") or PRIMARY_DIR
+    rc, out = await _run(["rsync", "-a", "--delete", "--exclude", ".venv", "--exclude", "__pycache__",
+                          "--exclude", ".git", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=10",
+                          src + "/", f"{scfg('host')}:{dst}/"], 300)
+    if rc != 0:
+        return False, out[-300:]
+    # a venv there the first time (the worker MCP needs the package's dependencies)
+    rc, out = await ssh(scfg("host"), f"cd {shlex.quote(dst)} && {{ [ -x .venv/bin/python ] || "
+                        f"{{ python3 -m venv .venv && .venv/bin/pip install -q -e . ; }} ; }}", 900)
+    return rc == 0, out[-300:]
+
+
+async def mirror_age() -> float | None:
+    """Seconds since the primary's last complete mirror pass, as recorded on the standby."""
+    rc, out = await ssh(scfg("host"), "cat .cache/aetheris-mirror/status.json 2>/dev/null", 30)
+    try:
+        last = json.loads(out).get("last_ok") if rc == 0 else None
+    except ValueError:
+        last = None
+    return time.time() - last if last else None
+
+
+async def present_on_standby(paths: list[str]) -> set[str]:
+    if not paths:
+        return set()
+    cmd = "for d in " + " ".join(shlex.quote(p) for p in paths) + "; do [ -d \"$d\" ] && echo \"$d\"; done; true"
+    rc, out = await ssh(scfg("host"), cmd, 30)
+    return set(out.split("\n")) if rc == 0 else set()
+
+
+def _report(bot, text: str, urgency: str = "normal") -> None:
+    db.audit("aetheris", "failover", text)
+    log.warning("%s", text)
+    if bot is not None and hasattr(bot, "report_to_main"):
+        asyncio.create_task(bot.report_to_main(text, urgency))
+
+
+async def failover(bot, manager, down_s: float) -> bool:
+    ok, why = await sync_code()
+    if not ok:
+        _report(bot, f"{config.WORKSTATION} has been unreachable for {int(down_s / 60)} min, but moving the "
+                     f"workers to the standby failed (refreshing its Aetheris copy: {why.strip()[:200]})", "urgent")
+        return False
+    rc, out = await ssh(scfg("host"), f"mkdir -p .cache/aetheris-mirror && echo {shlex.quote(standby_id())} > "
+                        f"{MARKER}", 30)
+    if rc != 0:
+        _report(bot, f"failover to the standby failed (marker: {out.strip()[:200]})", "urgent")
+        return False
+    age = await mirror_age()
+    _point(True)
+    db.kv_set(KV, {"active": "standby", "since": time.time()})
+    workers = list(manager.workers.values())
+    for w in workers:      # links to the dead host: cut them so their workers exit and get resumed on the standby
+        for p in (w.proc, getattr(w, "_relay_proc", None)):
+            if p is not None and p.returncode is None:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
+    open_ws = [w for w in workers if w.status not in ("stopped", "gone")]
+    here = await present_on_standby(sorted({w.cwd for w in open_ws}))
+    parked = []
+    for w in open_ws:
+        if w.cwd not in here:
+            w.set_status("suspended")
+            parked.append(w.project)
+    copy = f"its copy there is {int(age / 60)} min old" if age is not None else "its copy's age is unknown"
+    _report(bot, f"{config.WORKSTATION} has been unreachable for {int(down_s / 60)} min: I moved the workers to "
+                 f"the standby ({copy}) and the cut-off sessions resume there."
+            + (f" Not resumed (repo too large to be copied whole, its uncommitted work is saved): "
+               f"{', '.join(sorted(set(parked)))}." if parked else ""), "urgent")
+    asyncio.create_task(_tick_soon(bot))
+    return True
+
+
+async def failback(bot, manager) -> bool:
+    workers = list(manager.workers.values())
+    if any(w.busy for w in workers):
+        return False      # never cut a turn; try again next probe
+    for w in workers:
+        if w.proc is not None and w.proc.returncode is None:
+            await w.suspend()
+    from .workers import reap_cmd
+    sids = [w.session_id for w in workers if w.session_id]
+    reap = "; ".join(reap_cmd(s) for s in sids) or "true"
+    await ssh(PRIMARY_HOST, reap, 120)
+    py = f"{PRIMARY_DIR}/.venv/bin/python"
+    rc, out = await ssh(PRIMARY_HOST, f"cd {shlex.quote(PRIMARY_DIR)} && {shlex.quote(py)} -m aetheris.mirror pull",
+                        float(scfg("pull_timeout_s") or 3600))
+    if rc != 0:
+        _report(bot, f"{config.WORKSTATION} is back, but copying the standby's work back to it failed, so the "
+                     f"workers stay on the standby: {out.strip()[-300:]}", "urgent")
+        return False
+    try:
+        res = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        res = {}
+    rc, out2 = await ssh(scfg("host"), f"echo {shlex.quote(primary_id())} > {MARKER}", 30)
+    if rc != 0:
+        _report(bot, f"failback: handing the mirror marker back failed ({out2.strip()[:200]}); workers stay on the "
+                     "standby", "urgent")
+        return False
+    _point(False)
+    since = state().get("since") or time.time()
+    db.kv_set(KV, {"active": "primary", "since": time.time(), "last_failover": since})
+    for w in workers:
+        if w.proc is not None and w.proc.returncode is None:
+            w.proc.kill()
+    kept = res.get("replaced", 0)
+    _report(bot, f"{config.WORKSTATION} is back: the work done on the standby "
+                 f"({int((time.time() - since) / 60)} min) was copied back and the workers run there again."
+            + (f" {kept} older file(s) there were replaced; the originals are kept in {res.get('backup_dir')}."
+               if kept else ""))
+    return True
+
+
+async def _tick_soon(bot) -> None:
+    await asyncio.sleep(5)
+    try:
+        from . import proactive
+        await proactive.run_once(bot)
+    except Exception:
+        log.exception("post-failover tick failed")
+
+
+async def check(bot, manager, now: float | None = None) -> str:
+    """One probe round. Returns what happened (for logs/tests)."""
+    now = now or time.time()
+    st = state()
+    if st.get("active") != "standby":
+        if await probe(PRIMARY_HOST):
+            if st.get("fails"):
+                db.kv_set(KV, {**st, "fails": 0, "down_since": None})
+            return "primary up"
+        fails = int(st.get("fails") or 0) + 1
+        down_since = st.get("down_since") or now
+        db.kv_set(KV, {**st, "fails": fails, "down_since": down_since})
+        if fails < int(scfg("fail_after") or 3):
+            return f"primary down ({fails})"
+        if not await probe(scfg("host")):
+            return "primary down, standby down too"
+        return "failed over" if await failover(bot, manager, now - down_since) else "failover failed"
+    if not await probe(PRIMARY_HOST):
+        if st.get("up_since"):
+            db.kv_set(KV, {**st, "up_since": None})
+        return "on standby, primary down"
+    up_since = st.get("up_since") or now
+    if not st.get("up_since"):
+        db.kv_set(KV, {**st, "up_since": up_since})
+    if now - up_since < float(scfg("failback_after_s") or 600):
+        return "on standby, primary up (waiting)"
+    return "failed back" if await failback(bot, manager) else "on standby, failback deferred"
+
+
+async def loop(bot, manager) -> None:
+    every = float(scfg("probe_s") or 60)
+    while True:
+        try:
+            what = await check(bot, manager)
+            if what not in ("primary up", "on standby, primary down"):
+                log.info("failover: %s", what)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("failover check failed")
+        await asyncio.sleep(every)

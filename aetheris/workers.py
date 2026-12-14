@@ -267,8 +267,13 @@ class Worker:
             # A Aetheris restart kills the ssh link but not the remote claude, which keeps working orphaned (its
             # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
             # survivor holding this session first.
+            from . import failover
+            # on the standby a missing directory means the repo was not copied there whole: never start a session
+            # in an empty directory (it would look like the work is gone)
+            mk = (f"{{ test -d {shlex.quote(self.cwd)} || {{ echo 'aetheris: this repo is not on the standby host' "
+                  f">&2; exit 3; }}; }}" if failover.on_standby() else f"mkdir -p {shlex.quote(self.cwd)}")
             remote = (f"{reap_cmd(self.session_id)}; "
-                      f"mkdir -p {shlex.quote(self.cwd)} && umask 077 && printf %s {shlex.quote(cfg)} > "
+                      f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
                       f"/tmp/aetheris-{self.id}-mcp.json && cd {shlex.quote(self.cwd)} && "
                       f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} exec "
                       + " ".join(shlex.quote(c) for c in self._cmd()))

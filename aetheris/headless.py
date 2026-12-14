@@ -133,6 +133,8 @@ class HeadlessBot(AetherisBot):
         """What setup_hook + on_ready do, minus Discord."""
         brain.bot = self
         manager.sink = self
+        from . import failover
+        failover.apply_saved()
         manager.load()
         jobs.recover()
         jobs.set_notifier(self.job_finished)
@@ -149,6 +151,8 @@ class HeadlessBot(AetherisBot):
             self._bg = asyncio.create_task(self._background())
             if config.get("proactive.enabled"):
                 self._proactive = asyncio.create_task(proactive.loop(self))
+            if failover.enabled():
+                self._failover = asyncio.create_task(failover.loop(self, manager))
         log.info("headless %s online (no Discord). %s · %s", NAME, av.current().line(), llm.budget_line())
 
     async def serve_forever(self):

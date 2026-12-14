@@ -78,6 +78,9 @@ DEFAULTS: dict = {
         "new_project_root": "~/Projects",
         "idle_suspend_minutes": 30,
         "builder_notes": "",           # appended to every builder's system prompt
+        # failover: when `host` stops answering, workers move to this standby (it holds an aetheris.mirror copy)
+        "standby": {"host": "", "remote_dir": "", "id": "standby", "primary_id": "", "probe_s": 60,
+                    "probe_timeout_s": 20, "fail_after": 3, "failback_after_s": 600, "pull_timeout_s": 3600},
         "desktop_mcp": {"enabled": False, "name": "desktop", "command": "", "args": [], "notes": ""},
     },
     "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
@@ -190,6 +193,9 @@ DEFAULTS: dict = {
     "mirror": {"enabled": False, "dest": "", "dest_root": "", "host_id": "",
                "state_paths": ["~/.claude", "~/.claude.json", "~/.config/gh", "~/.gitconfig", "~/.config/git",
                                "~/.ssh"],
+               # OAuth logins with rotating refresh tokens: two hosts sharing one would log each other out (give
+               # the standby its own login, e.g. CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`)
+               "state_exclude": [".credentials.json"],
                "repo_roots": [], "extra_repos": [], "skip_repos": [],
                "exclude": ["node_modules", ".gradle", "build", "dist", ".next", "target", ".venv", "venv",
                            "__pycache__", "Intermediate", "Binaries", "DerivedDataCache", "Saved", "obj",

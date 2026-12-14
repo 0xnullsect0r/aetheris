@@ -1,0 +1,159 @@
+"""Offline tests for worker-host failover: the primary must fail `fail_after` probes in a row; failover writes
+the takeover marker, points the worker host at the standby, cuts the dead links and parks workers whose repo
+isn't on the standby; failback waits for the primary to stay up, never cuts a turn, pulls the work back first
+and only then points at the primary again."""
+import asyncio
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _setup  # noqa: E402,F401
+
+from aetheris import config, db, failover  # noqa: E402
+
+
+_ORIG = (config.WORKER_HOST, config.REMOTE_AETHERIS_DIR, failover.PRIMARY_HOST, failover.PRIMARY_DIR,
+         failover.probe, failover.ssh, failover.sync_code, failover.mirror_age, failover.present_on_standby,
+         failover._tick_soon, dict(config.C.get("workers", {})))
+
+
+def teardown_module(module=None):
+    (config.WORKER_HOST, config.REMOTE_AETHERIS_DIR, failover.PRIMARY_HOST, failover.PRIMARY_DIR, failover.probe,
+     failover.ssh, failover.sync_code, failover.mirror_age, failover.present_on_standby, failover._tick_soon,
+     workers) = _ORIG
+    config.C["workers"] = workers
+    db.kv_set(failover.KV, {})
+
+
+class FakeProc:
+    def __init__(self):
+        self.returncode = None
+        self.killed = False
+
+    def kill(self):
+        self.killed, self.returncode = True, -9
+
+
+class FakeWorker:
+    def __init__(self, wid, cwd, busy=False):
+        self.id, self.cwd, self.busy, self.status = wid, cwd, busy, "running" if busy else "idle"
+        self.proc, self.session_id, self.project = FakeProc(), f"{wid}-0000-1111", wid
+
+    def set_status(self, s):
+        self.status = s
+
+    async def suspend(self):
+        self.proc.returncode = 0
+        self.status = "suspended"
+
+
+class FakeManager:
+    def __init__(self, *ws):
+        self.workers = {w.id: w for w in ws}
+
+
+def rig(primary_up, standby_up=True, pull_rc=0):
+    calls = []
+    failover.PRIMARY_HOST, failover.PRIMARY_DIR = "pc", "/srv/w/aetheris"
+    config.WORKER_HOST, config.REMOTE_AETHERIS_DIR = "pc", "/srv/w/aetheris"
+    config.C.setdefault("workers", {})["standby"] = {"host": "u@standby", "remote_dir": "/opt/aetheris",
+                                                     "id": "standby", "primary_id": "pc", "fail_after": 3,
+                                                     "failback_after_s": 600}
+    db.kv_set(failover.KV, {})
+
+    async def probe(target):
+        return primary_up[0] if target == "pc" else standby_up
+
+    async def ssh(target, cmd, timeout=60):
+        calls.append((target, cmd))
+        if "mirror pull" in cmd:
+            return pull_rc, '{"ok": true, "replaced": 2, "backup_dir": "/b"}' if pull_rc == 0 else "boom"
+        return 0, ""
+
+    async def sync_code():
+        calls.append(("sync", ""))
+        return True, ""
+
+    async def mirror_age():
+        return 180.0
+
+    async def present(paths):
+        return {p for p in paths if p.startswith("/srv/w/small")}
+
+    async def tick_soon(bot):
+        return None
+    failover.probe, failover.ssh, failover.sync_code = probe, ssh, sync_code
+    failover.mirror_age, failover.present_on_standby, failover._tick_soon = mirror_age, present, tick_soon
+    return calls
+
+
+def test_failover_after_consecutive_failures_and_failback_after_stable_up():
+    up = [False]
+    calls = rig(up)
+    small, big = FakeWorker("w1", "/srv/w/small", busy=True), FakeWorker("w2", "/srv/w/huge")
+    m = FakeManager(small, big)
+    t0 = 1_000_000.0
+    assert asyncio.run(failover.check(None, m, t0)) == "primary down (1)"
+    assert asyncio.run(failover.check(None, m, t0 + 60)) == "primary down (2)"
+    assert config.WORKER_HOST == "pc"
+    assert asyncio.run(failover.check(None, m, t0 + 120)) == "failed over"
+    assert config.WORKER_HOST == "u@standby" and config.REMOTE_AETHERIS_DIR == "/opt/aetheris"
+    assert failover.on_standby()
+    assert ("sync", "") in calls and any("standby > .cache/aetheris-mirror/active" in c for _, c in calls)
+    assert small.proc.killed and big.proc.killed            # dead links cut
+    assert big.status == "suspended" and small.status != "suspended"   # repo not on the standby: parked
+    # restart while on the standby keeps the standby
+    config.WORKER_HOST = "pc"
+    failover.apply_saved()
+    assert config.WORKER_HOST == "u@standby"
+
+    up[0] = True
+    small.busy, small.proc = True, FakeProc()
+    assert asyncio.run(failover.check(None, m, t0 + 200)) == "on standby, primary up (waiting)"
+    assert asyncio.run(failover.check(None, m, t0 + 900)) == "on standby, failback deferred"  # a turn in flight
+    assert config.WORKER_HOST == "u@standby"
+    small.busy = False
+    assert asyncio.run(failover.check(None, m, t0 + 960)) == "failed back"
+    assert config.WORKER_HOST == "pc" and config.REMOTE_AETHERIS_DIR == "/srv/w/aetheris"
+    order = [c for _, c in calls]
+    pull_i = next(i for i, c in enumerate(order) if "mirror pull" in c)
+    mark_i = next(i for i, c in enumerate(order) if c.startswith("echo pc >"))
+    assert pull_i < mark_i                          # work comes back before the marker is handed back
+    assert any("aetheris-reap" in c for c in order[:pull_i])     # stale sessions on the primary reaped first
+    assert not failover.on_standby()
+
+
+def test_flapping_primary_resets_the_count_and_failed_pull_keeps_standby():
+    up = [False]
+    rig(up, pull_rc=1)
+    m = FakeManager(FakeWorker("w1", "/srv/w/small"))
+    t0 = 2_000_000.0
+    asyncio.run(failover.check(None, m, t0))
+    asyncio.run(failover.check(None, m, t0 + 60))
+    up[0] = True
+    assert asyncio.run(failover.check(None, m, t0 + 120)) == "primary up"
+    up[0] = False
+    assert asyncio.run(failover.check(None, m, t0 + 180)) == "primary down (1)"
+    asyncio.run(failover.check(None, m, t0 + 240))
+    assert asyncio.run(failover.check(None, m, t0 + 300)) == "failed over"
+    up[0] = True
+    asyncio.run(failover.check(None, m, t0 + 400))
+    assert asyncio.run(failover.check(None, m, t0 + 1100)) == "on standby, failback deferred"
+    assert config.WORKER_HOST == "u@standby"            # pull failed: the work stays where it is
+
+
+def test_standby_down_too_means_no_failover():
+    up = [False]
+    rig(up, standby_up=False)
+    m = FakeManager()
+    for i in range(4):
+        r = asyncio.run(failover.check(None, m, 3_000_000.0 + 60 * i))
+    assert r == "primary down, standby down too" and config.WORKER_HOST == "pc"
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)
+    teardown_module()
