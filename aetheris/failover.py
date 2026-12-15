@@ -148,8 +148,15 @@ FAILBACK_PROMPT = ("({name}) The main worker host is back and this session moved
 
 
 def _active(w, now: float) -> bool:
+    """Mid-task at the host change: a turn in flight, a re-attached session, or real activity in the last ACTIVE_S
+    by the persisted record (a worker loaded after a restart starts with a fresh in-memory last_activity, which
+    made every loaded worker look active and woke idle ones)."""
     relaying = getattr(w, "relaying", None)
-    return bool(w.busy or (relaying and relaying()) or now - (getattr(w, "last_activity", 0) or 0) < ACTIVE_S)
+    if w.busy or (relaying and relaying()):
+        return True
+    r = db.one("SELECT last_activity FROM workers WHERE id=?", w.id)
+    last = (r["last_activity"] if r else None) or 0
+    return now - last < ACTIVE_S
 
 
 async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float) -> list[str]:

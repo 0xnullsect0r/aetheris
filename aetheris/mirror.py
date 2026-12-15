@@ -43,6 +43,7 @@ log = logging.getLogger("aetheris.mirror")
 STATE_DIR = Path.home() / ".cache/aetheris-mirror"
 REMOTE_DIR = ".cache/aetheris-mirror"      # relative to the destination user's home
 SIZE_TTL_S = 6 * 3600
+MARKER_RECHECK_S = 15     # a running pass re-checks the takeover marker this often (between items)
 
 
 def cfg(key: str, default=None):
@@ -339,10 +340,31 @@ def run_pass() -> dict:
         return {"ok": False, "paused_for": other}
 
     items: dict[str, dict] = {}
+    last_check = [time.time()]
+
+    def taken_over() -> str:
+        """Re-check the takeover marker between items (at most every 15 s): once the standby holds the work, not
+        one more item may land on it (a pass already running at the takeover overwrote the standby's newer work)."""
+        if time.time() - last_check[0] < MARKER_RECHECK_S:
+            return ""
+        last_check[0] = time.time()
+        try:
+            return active_elsewhere()
+        except ConnectionError:
+            return ""
+
+    def stop(other: str) -> dict:
+        status.update(last_attempt=started, last_error=f"stopped mid-pass: {other} took over the work")
+        _save("status.json", status)
+        return {"ok": False, "paused_for": other, "stopped_mid_pass": True}
+
     for sp in cfg("state_paths") or []:
         p = expand(sp)
         if not p.exists():
             continue
+        other = taken_over()
+        if other:
+            return stop(other)
         src = str(p) + ("/" if p.is_dir() else "")
         ex = excludes() + [x for e in cfg("state_exclude") or [] for x in ("--exclude", e)] if p.is_dir() else []
         if p.is_dir() and str(p) in {str(expand(x)) for x in cfg("snapshot_paths") or []}:
@@ -361,6 +383,9 @@ def run_pass() -> dict:
 
     limit = int(cfg("full_repo_max_mb") or 0)
     for repo in repos():
+        other = taken_over()
+        if other:
+            return stop(other)
         try:
             mb = size_mb(repo)
             if limit and mb > limit:

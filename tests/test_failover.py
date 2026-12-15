@@ -73,6 +73,11 @@ def rig(primary_up, standby_up=True, pull_rc=0):
                                                      "id": "standby", "primary_id": "pc", "fail_after": 3,
                                                      "failback_after_s": 600}
     db.kv_set(failover.KV, {})
+    import time as _t
+    db.ex("DELETE FROM workers WHERE id IN ('w1','w2')")
+    for wid, la in (("w1", _t.time()), ("w2", 0)):     # w1 worked just now (persisted), w2 long idle
+        db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns,last_activity) "
+              "VALUES(?,?,?,?,?,?,?,?,?,?,?)", wid, wid, "/x", "builder", wid, None, "idle", _t.time(), "t", 0, la)
 
     async def probe(target):
         return primary_up[0] if target == "pc" else standby_up

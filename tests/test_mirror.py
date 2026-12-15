@@ -329,3 +329,23 @@ def test_fence_tries_every_address_before_calling_the_standby_unreachable(monkey
     finally:
         mirror._DEST_I = 0
         config.C["mirror"] = old
+
+
+def test_a_pass_running_at_a_takeover_stops_before_the_next_item(monkeypatch):
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        make_repo(src / "projects/a")
+        make_repo(src / "projects/b")
+        calls = []
+
+        def ae():
+            calls.append(1)
+            return "" if len(calls) == 1 else "standby"     # free at the start, taken over right after
+        monkeypatch.setattr(mirror, "active_elsewhere", ae)
+        monkeypatch.setattr(mirror, "MARKER_RECHECK_S", 0)
+        res = mirror.run_pass()
+        assert res == {"ok": False, "paused_for": "standby", "stopped_mid_pass": True}
+        assert not Path(str(dest) + str(state)).exists()                      # nothing more was sent
+        assert not Path(str(dest) + str(src / "projects/a")).exists()
+    finally:
+        config.C["mirror"] = old
