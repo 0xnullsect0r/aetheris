@@ -233,10 +233,11 @@ def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_wor
     mark = f"--mcp-config /tmp/aetheris-fencetest-{os.getpid()}-{int(time.time())}"
     mirror.WORKER_MARK = mark
     stand_in = ["bash", "-c", f'exec -a claude python3 -c "import time; time.sleep(300)" {mark}-mcp.json']
+    mirrored = make_repo(src / "projects/mirrored")    # workers here can continue on the standby
     try:
         assert mirror.worker_pids() == []
         # a stand-in worker: argv carries the worker mark; and an unrelated process that must survive
-        w = sp.Popen(stand_in)
+        w = sp.Popen(stand_in, cwd=mirrored)
         other = sp.Popen(["sleep", "300"])
         procs += [w, other]
         time.sleep(0.3)
@@ -258,20 +259,22 @@ def test_fence_ends_local_workers_when_cut_off_or_when_the_standby_holds_the_wor
             mirror.active_elsewhere = orig
         w.wait(5)
         assert other.poll() is None
-        w2 = sp.Popen(stand_in)
+        w2 = sp.Popen(stand_in, cwd=mirrored)
         procs.append(w2)
         time.sleep(0.3)
         (dest / ".cache/aetheris-mirror").mkdir(parents=True, exist_ok=True)
         (dest / ".cache/aetheris-mirror/active").write_text("standby\n")
-        pc_only = src / "pc-only-repo"
-        pc_only.mkdir()
+        pc_only = make_repo(src / "projects/pc-only-repo")
         w3 = sp.Popen(stand_in, cwd=pc_only)              # a worker in a repo the standby never gets
-        procs.append(w3)
+        not_repo = src / "projects/scratch"
+        not_repo.mkdir()
+        w4 = sp.Popen(stand_in, cwd=not_repo)             # a worker in a directory that is no mirrored repo
+        procs += [w3, w4]
         time.sleep(0.3)
         config.C["mirror"]["skip_repos"] = [str(pc_only)]
         res = mirror.fence(t0 + 210)
         assert res["fenced"] == [w2.pid] and "standby holds the work" in res["why"]
-        assert w3.poll() is None                          # spared: it can't continue on the standby
+        assert w3.poll() is None and w4.poll() is None    # spared: they can't continue on the standby
         config.C["mirror"]["host_id"] = "some-other-machine"           # e.g. the standby reading the same config
         assert "skipped" in mirror.fence(t0 + 220)
     finally:

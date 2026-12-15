@@ -530,13 +530,15 @@ def fence(now: float | None = None) -> dict:
     if why:
         # workers in repos the standby never gets (skip_repos) can't continue there: ending them loses work for
         # nothing, so they keep running here
-        skip = [str(expand(x)).rstrip("/") for x in cfg("skip_repos") or []]
+        # only workers whose repo the standby has can continue there; the rest (skip_repos, directories that are
+        # not mirrored git repos) keep running here: ending them would lose their work for nothing
+        mirrored = [str(r) for r in repos()]
         for pid in worker_pids():
             try:
                 cwd = os.readlink(f"/proc/{pid}/cwd")
             except OSError:
                 cwd = ""
-            if any(cwd == x or cwd.startswith(x + "/") for x in skip):
+            if not any(cwd == x or cwd.startswith(x + "/") for x in mirrored):
                 continue
             try:
                 os.kill(pid, signal.SIGTERM)

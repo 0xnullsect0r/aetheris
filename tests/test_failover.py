@@ -177,7 +177,7 @@ if __name__ == "__main__":
     teardown_module()
 
 
-def test_resume_moved_skips_paused_archived_and_held_back_projects():
+def test_resume_moved_skips_paused_and_archived_projects_only():
     from aetheris import governor
     real = _ORIG[-1]
     sent = []
@@ -195,7 +195,7 @@ def test_resume_moved_skips_paused_archived_and_held_back_projects():
     m = types.SimpleNamespace(get=ws.get)
     db.kv_set("project_state", {"beta": {"state": "paused"}})
     orig = governor.may_auto_resume
-    governor.may_auto_resume = lambda p, now=None: True
+    governor.may_auto_resume = lambda p, now=None: False   # the governor never stops work already running
     try:
         out = asyncio.run(real(None, m, ["a", "b", "c", "missing"], "continue", 0))
     finally:

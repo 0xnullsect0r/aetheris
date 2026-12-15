@@ -154,8 +154,7 @@ def _active(w, now: float) -> bool:
 
 async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float) -> list[str]:
     """Resume the sessions that were mid-task when the host changed (on the new host), unless their project is
-    archived/paused or the usage governor holds them back."""
-    from . import governor
+    archived or paused. Not subject to the usage governor: this is work already running, not a new start."""
     from .workers import is_archived
     await asyncio.sleep(delay)
     done = []
@@ -164,7 +163,7 @@ async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float)
         if w is None or w.status in ("stopped", "gone") or is_archived(w.project):
             continue
         st = ((db.kv_get("project_state", {}) or {}).get(w.scope() if hasattr(w, "scope") else w.project) or {})
-        if st.get("state") == "paused" or not governor.may_auto_resume(w.project):
+        if st.get("state") == "paused":
             continue
         try:
             await w.send(prompt)
