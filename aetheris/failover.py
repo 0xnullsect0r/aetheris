@@ -96,9 +96,16 @@ async def _run(argv: list[str], timeout: float) -> tuple[int, str]:
     return p.returncode, out.decode(errors="replace")
 
 
-def _ssh_argv(target: str, cmd: str, connect: int = 10) -> list[str]:
+CONTROL_DIR = Path.home() / ".cache/aetheris-ssh"
+
+
+def _ssh_argv(target: str, cmd: str, connect: int = 20) -> list[str]:
+    """One shared ssh connection per host (ControlMaster), kept 10 min: over a lossy relayed link a fresh
+    handshake took ~25 s and most probes timed out; over the shared connection a probe is one round trip."""
+    CONTROL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     return ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect}", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=2", target, cmd]
+            "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=auto", "-o", "ControlPersist=600",
+            "-o", f"ControlPath={CONTROL_DIR}/%C", target, cmd]
 
 
 async def ssh(target: str, cmd: str, timeout: float = 60) -> tuple[int, str]:
