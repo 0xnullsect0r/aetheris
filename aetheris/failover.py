@@ -311,20 +311,32 @@ async def _tick_soon(bot) -> None:
 FAILBACK_RETRY_S = (900, 1800, 3600, 7200)   # after a failed failback: wait this long before the next try
 
 
+def _signature(text: str) -> str:
+    """What a failure is, without its changing details (numbers, times, pids, ports): equal signatures are the
+    same problem."""
+    import re
+    return re.sub(r"\d+", "#", " ".join((text or "").lower().split()))[:240]
+
+
 def _failback_failed(bot, text: str, now: float | None = None) -> None:
-    """A failed failback is reported once per episode (it was retried, and reported, every probe: hundreds of
-    events), and retried with a growing pause; the audit keeps every failure."""
+    """A failed failback goes to the main conversation once per distinct failure: the same error is not repeated
+    (it was retried, and reported, every probe: dozens to hundreds of identical events); a different error is
+    reported; the episode ends (and a recurrence is reported again) when a failback succeeds or the primary
+    drops again. Retries pause 15, 30, 60, then 120 min; the audit keeps every failure."""
     now = now or time.time()
     st = state()
     n = int(st.get("failback_fails") or 0) + 1
     wait = FAILBACK_RETRY_S[min(n - 1, len(FAILBACK_RETRY_S) - 1)]
-    db.kv_set(KV, {**st, "failback_fails": n, "failback_next": now + wait, "draining": False})
-    if n == 1:
-        _report(bot, text + f" I keep retrying (next in {wait // 60} min) and only report again when it works.",
-                "urgent")
+    sig = _signature(text)
+    new = sig != st.get("failback_sig")
+    db.kv_set(KV, {**st, "failback_fails": n, "failback_next": now + wait, "draining": False,
+                   "failback_sig": sig})
+    if new:
+        _report(bot, text + f" I keep retrying (next in {wait // 60} min) and report again only if the error "
+                "changes or it works.", "urgent")
     else:
-        db.audit("aetheris", "failback_retry", f"#{n}, next in {wait // 60} min: {text[:300]}")
-        log.warning("failback failed again (#%d), next try in %d min", n, wait // 60)
+        db.audit("aetheris", "failback_retry", f"#{n}, same error, next in {wait // 60} min: {text[:300]}")
+        log.warning("failback failed again (#%d, same error), next try in %d min", n, wait // 60)
 
 
 async def check(bot, manager, now: float | None = None) -> str:
@@ -345,8 +357,10 @@ async def check(bot, manager, now: float | None = None) -> str:
             return "primary down, standby down too"
         return "failed over" if await failover(bot, manager, now - down_since) else "failover failed"
     if not await probe(PRIMARY_HOST):
-        if st.get("up_since") or st.get("draining"):
-            db.kv_set(KV, {**st, "up_since": None, "draining": False})   # gone again: let the standby work on
+        if st.get("up_since") or st.get("draining") or st.get("failback_sig"):
+            # gone again: the standby works on; a failback failure after this is a new episode (reported again)
+            db.kv_set(KV, {**st, "up_since": None, "draining": False, "failback_sig": None, "failback_fails": 0,
+                           "failback_next": 0})
         return "on standby, primary down"
     up_since = st.get("up_since") or now
     if not st.get("up_since"):

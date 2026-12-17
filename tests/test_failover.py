@@ -271,3 +271,33 @@ def test_failback_drains_new_turns_until_the_running_ones_finish():
         assert not failover.draining() and not failover.on_standby()
     finally:
         failover._report = orig
+
+
+def test_failback_failure_notice_once_per_distinct_error_and_again_after_it_clears():
+    up = [True]
+    rig(up)
+    reports = []
+    orig = failover._report
+    failover._report = lambda bot, text, urgency="normal": reports.append(text)
+    try:
+        db.kv_set(failover.KV, {"active": "standby", "since": 1.0})
+        e1 = 'The workstation is back, but copying failed: {"error": "ssh: connect to host standby.example port 22: Connection timed out"}'
+        for i in range(30):                                     # the same failure, every retry (details vary)
+            failover._failback_failed(None, e1.replace("22", str(22 + i % 2)), now=1000.0 + i)
+        assert len(reports) == 1
+        e2 = "The workstation is back, but copying failed: rsync error: No space left on device (28)"
+        failover._failback_failed(None, e2, now=2000.0)         # a different error: reported
+        failover._failback_failed(None, e2, now=2100.0)
+        assert len(reports) == 2
+        up[0] = False                                           # the primary drops: the episode ends
+        m = FakeManager()
+        asyncio.run(failover.check(None, m, 3000.0))
+        assert failover.state().get("failback_sig") is None
+        failover._failback_failed(None, e2, now=4000.0)         # the same error recurring later: reported again
+        assert len(reports) == 3
+        db.kv_set(failover.KV, {"active": "primary", "since": 5.0})   # a successful failback resets the state
+        db.kv_set(failover.KV, {"active": "standby", "since": 6.0})
+        failover._failback_failed(None, e1, now=6000.0)
+        assert len(reports) == 4
+    finally:
+        failover._report = orig
