@@ -328,7 +328,9 @@ def test_sessions_still_running_on_the_standby_block_failback_even_when_no_worke
         asyncio.run(failover.check(None, m, t0 + 300))
         assert asyncio.run(failover.check(None, m, t0 + 1000)) == "on standby, draining for failback"
         assert not any("mirror pull" in c for _, c in calls)         # no copy-back while sessions run there
-        live.clear()                                                # the last session on the standby ended
+        w = m.workers["w1"]                                         # our own idle process doesn't block
+        w.proc = FakeProc()
+        live[:] = [w.session_id]
         assert asyncio.run(failover.check(None, m, t0 + 1060)) == "failed back"
     finally:
         failover._report = orig

@@ -258,10 +258,17 @@ async def standby_sessions() -> set[str] | None:
 
 
 async def _standby_busy(manager) -> bool:
-    if any(w.busy for w in manager.workers.values()):
+    """A turn in flight, or a session running on the standby that isn't one of our own idle processes (those are
+    suspended by the failback; sessions cut off from us by a restart are still working and must end first)."""
+    workers = list(manager.workers.values())
+    if any(w.busy for w in workers):
         return True
     live = await standby_sessions()
-    return live is None or bool(live)
+    if live is None:
+        return True
+    ours_idle = {w.session_id for w in workers
+                 if getattr(w, "proc", None) is not None and w.proc.returncode is None and not w.busy}
+    return bool(live - ours_idle)
 
 
 async def failback(bot, manager, now: float | None = None) -> bool:
