@@ -301,3 +301,34 @@ def test_failback_failure_notice_once_per_distinct_error_and_again_after_it_clea
         assert len(reports) == 4
     finally:
         failover._report = orig
+
+
+def test_sessions_still_running_on_the_standby_block_failback_even_when_no_worker_is_busy():
+    """After a restart the standby's agents are cut-off sessions (busy False) that keep running there; a
+    failback then copied their work mid-flight and would have resumed them on the primary as second copies."""
+    up = [False]
+    calls = rig(up)
+    live = ["11111111-aaaa-bbbb-cccc-111111111111"]
+    real_ssh = failover.ssh
+
+    async def ssh(target, cmd, timeout=60):
+        if cmd == failover.STANDBY_SESSIONS_CMD:
+            return 0, "\n".join(live)
+        return await real_ssh(target, cmd, timeout)
+    failover.ssh = ssh
+    reports = []
+    orig = failover._report
+    failover._report = lambda bot, text, urgency="normal": reports.append(text)
+    try:
+        m = FakeManager(FakeWorker("w1", "/srv/w/small"))          # nobody busy as far as the manager knows
+        t0 = 6_000_000.0
+        for i in range(4):
+            asyncio.run(failover.check(None, m, t0 + 60 * i))
+        up[0] = True
+        asyncio.run(failover.check(None, m, t0 + 300))
+        assert asyncio.run(failover.check(None, m, t0 + 1000)) == "on standby, draining for failback"
+        assert not any("mirror pull" in c for _, c in calls)         # no copy-back while sessions run there
+        live.clear()                                                # the last session on the standby ended
+        assert asyncio.run(failover.check(None, m, t0 + 1060)) == "failed back"
+    finally:
+        failover._report = orig

@@ -242,10 +242,34 @@ async def failover(bot, manager, down_s: float) -> bool:
     return True
 
 
+STANDBY_SESSIONS_CMD = (
+    "for p in $(pgrep -x claude); do a=$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null); "
+    "case \"$a\" in *'--mcp-config /tmp/aetheris-'*) echo \"$a\" | grep -oE "
+    "'(--resume|--session-id) [0-9a-f-]{36}' | cut -d' ' -f2;; esac; done; true")
+
+
+async def standby_sessions() -> set[str] | None:
+    """Session ids of the Aetheris workers running on the standby right now (also ones cut off from us by a
+    restart, which the manager doesn't count as busy). None = couldn't tell (treat as running)."""
+    rc, out = await ssh(scfg("host"), STANDBY_SESSIONS_CMD, 30)
+    if rc != 0:
+        return None
+    return {x.strip() for x in out.split() if len(x.strip()) == 36}
+
+
+async def _standby_busy(manager) -> bool:
+    if any(w.busy for w in manager.workers.values()):
+        return True
+    live = await standby_sessions()
+    return live is None or bool(live)
+
+
 async def failback(bot, manager, now: float | None = None) -> bool:
+    started = time.time()
+    now = now or started
     workers = list(manager.workers.values())
-    if any(w.busy for w in workers):
-        return False      # never cut a turn; try again next probe
+    if await _standby_busy(manager):
+        return False      # never cut a turn (or a session still running on the standby); try again next probe
     for w in workers:
         if w.proc is not None and w.proc.returncode is None:
             await w.suspend()
@@ -259,7 +283,7 @@ async def failback(bot, manager, now: float | None = None) -> bool:
                         float(scfg("pull_timeout_s") or 3600))
     if rc != 0:
         _failback_failed(bot, f"{config.WORKSTATION} is back, but copying the standby's work back to it failed, so "
-                              f"the workers stay on the standby: {out.strip()[-300:]}", now)
+                              f"the workers stay on the standby: {out.strip()[-300:]}", now + time.time() - started)
         return False
     try:
         res = json.loads(out.strip().splitlines()[-1])
@@ -268,7 +292,7 @@ async def failback(bot, manager, now: float | None = None) -> bool:
     rc, out2 = await ssh(scfg("host"), f"echo {shlex.quote(primary_id())} > {MARKER}", 30)
     if rc != 0:
         _failback_failed(bot, f"failback: handing the mirror marker back failed ({out2.strip()[:200]}); workers stay "
-                              "on the standby", now)
+                              "on the standby", now + time.time() - started)
         return False
     _point(False)
     now = time.time()
@@ -369,7 +393,7 @@ async def check(bot, manager, now: float | None = None) -> str:
         return "on standby, primary up (waiting)"
     if now < float(st.get("failback_next") or 0):
         return "on standby, failback backing off"
-    if any(w.busy for w in manager.workers.values()):
+    if await _standby_busy(manager):
         if not st.get("draining"):
             db.kv_set(KV, {**state(), "draining": True, "draining_since": now})
             _report(bot, f"{config.WORKSTATION} is back: moving the work back to it. Turns already running finish "
