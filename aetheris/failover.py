@@ -61,6 +61,12 @@ def on_standby() -> bool:
     return enabled() and state().get("active") == "standby"
 
 
+def draining() -> bool:
+    """Moving the work back to the primary: turns already running finish, new ones (from Aetheris or the proactive
+    loop) wait in the governor queue until the failback, so the standby reaches a quiet moment."""
+    return on_standby() and bool(state().get("draining"))
+
+
 def _point(standby: bool) -> None:
     if standby:
         config.WORKER_HOST = scfg("host")
@@ -274,12 +280,23 @@ async def failback(bot, manager, now: float | None = None) -> bool:
             w.proc.kill()
     if back:
         asyncio.create_task(_resume_moved(bot, manager, back, FAILBACK_PROMPT.format(name=config.NAME), 5))
+    asyncio.create_task(_drain_queue_soon(bot, manager))
     kept = res.get("replaced", 0)
     _report(bot, f"{config.WORKSTATION} is back: the work done on the standby "
                  f"({int((time.time() - since) / 60)} min) was copied back and the workers run there again."
             + (f" {kept} older file(s) there were replaced; the originals are kept in {res.get('backup_dir')}."
                if kept else ""))
     return True
+
+
+async def _drain_queue_soon(bot, manager) -> None:
+    """What waited during the drain runs now, on the primary."""
+    await asyncio.sleep(10)
+    try:
+        from . import governor
+        await governor.drain(bot, manager)
+    except Exception:
+        log.exception("starting the queued work after failback failed")
 
 
 async def _tick_soon(bot) -> None:
@@ -301,7 +318,7 @@ def _failback_failed(bot, text: str, now: float | None = None) -> None:
     st = state()
     n = int(st.get("failback_fails") or 0) + 1
     wait = FAILBACK_RETRY_S[min(n - 1, len(FAILBACK_RETRY_S) - 1)]
-    db.kv_set(KV, {**st, "failback_fails": n, "failback_next": now + wait})
+    db.kv_set(KV, {**st, "failback_fails": n, "failback_next": now + wait, "draining": False})
     if n == 1:
         _report(bot, text + f" I keep retrying (next in {wait // 60} min) and only report again when it works.",
                 "urgent")
@@ -328,8 +345,8 @@ async def check(bot, manager, now: float | None = None) -> str:
             return "primary down, standby down too"
         return "failed over" if await failover(bot, manager, now - down_since) else "failover failed"
     if not await probe(PRIMARY_HOST):
-        if st.get("up_since"):
-            db.kv_set(KV, {**st, "up_since": None})
+        if st.get("up_since") or st.get("draining"):
+            db.kv_set(KV, {**st, "up_since": None, "draining": False})   # gone again: let the standby work on
         return "on standby, primary down"
     up_since = st.get("up_since") or now
     if not st.get("up_since"):
@@ -338,6 +355,12 @@ async def check(bot, manager, now: float | None = None) -> str:
         return "on standby, primary up (waiting)"
     if now < float(st.get("failback_next") or 0):
         return "on standby, failback backing off"
+    if any(w.busy for w in manager.workers.values()):
+        if not st.get("draining"):
+            db.kv_set(KV, {**state(), "draining": True, "draining_since": now})
+            _report(bot, f"{config.WORKSTATION} is back: moving the work back to it. Turns already running finish "
+                         "first; new ones wait (queued) and run there after the move.", "normal")
+        return "on standby, draining for failback"
     return "failed back" if await failback(bot, manager, now) else "on standby, failback deferred"
 
 
@@ -346,7 +369,8 @@ async def loop(bot, manager) -> None:
     while True:
         try:
             what = await check(bot, manager)
-            if what not in ("primary up", "on standby, primary down", "on standby, failback backing off"):
+            if what not in ("primary up", "on standby, primary down", "on standby, failback backing off",
+                            "on standby, draining for failback"):
                 log.info("failover: %s", what)
         except asyncio.CancelledError:
             raise

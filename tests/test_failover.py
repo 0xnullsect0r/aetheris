@@ -15,13 +15,13 @@ from aetheris import config, db, failover  # noqa: E402
 
 _ORIG = (config.WORKER_HOST, config.REMOTE_AETHERIS_DIR, failover.PRIMARY_HOST, failover.PRIMARY_DIR,
          failover.probe, failover.ssh, failover.sync_code, failover.mirror_age, failover.present_on_standby,
-         failover._tick_soon, dict(config.C.get("workers", {})), failover._resume_moved)
+         failover._tick_soon, dict(config.C.get("workers", {})), failover._resume_moved, failover._drain_queue_soon)
 
 
 def teardown_module(module=None):
     (config.WORKER_HOST, config.REMOTE_AETHERIS_DIR, failover.PRIMARY_HOST, failover.PRIMARY_DIR, failover.probe,
      failover.ssh, failover.sync_code, failover.mirror_age, failover.present_on_standby, failover._tick_soon,
-     workers, failover._resume_moved) = _ORIG
+     workers, failover._resume_moved, failover._drain_queue_soon) = _ORIG
     config.C["workers"] = workers
     db.kv_set(failover.KV, {})
 
@@ -100,6 +100,10 @@ def rig(primary_up, standby_up=True, pull_rc=0):
 
     async def tick_soon(bot):
         return None
+
+    async def drain_soon(bot, manager):
+        return None
+    failover._drain_queue_soon = drain_soon
     failover.probe, failover.ssh, failover.sync_code = probe, ssh, sync_code
     failover.mirror_age, failover.present_on_standby, failover._tick_soon = mirror_age, present, tick_soon
     return calls
@@ -129,7 +133,7 @@ def test_failover_after_consecutive_failures_and_failback_after_stable_up():
     up[0] = True
     small.busy, small.proc = True, FakeProc()
     assert asyncio.run(failover.check(None, m, t0 + 200)) == "on standby, primary up (waiting)"
-    assert asyncio.run(failover.check(None, m, t0 + 900)) == "on standby, failback deferred"  # a turn in flight
+    assert asyncio.run(failover.check(None, m, t0 + 900)) == "on standby, draining for failback"  # a turn in flight
     assert config.WORKER_HOST == "u@standby"
     small.busy = False
     assert asyncio.run(failover.check(None, m, t0 + 960)) == "failed back"
@@ -184,7 +188,7 @@ if __name__ == "__main__":
 
 def test_resume_moved_skips_paused_and_archived_projects_only():
     from aetheris import governor
-    real = _ORIG[-1]
+    real = _ORIG[-2]
     sent = []
 
     class Wk:
@@ -229,5 +233,41 @@ def test_a_failed_failback_is_reported_once_and_retried_with_growing_pauses():
         assert sum("copying the standby's work back" in r for r in reports) == 1   # once, not every probe
         st = failover.state()
         assert st["failback_fails"] == 2 and st["failback_next"] > t0 + 1901 + 1700  # 15 min, then 30 min
+    finally:
+        failover._report = orig
+
+
+def test_failback_drains_new_turns_until_the_running_ones_finish():
+    from aetheris import governor
+    up = [False]
+    rig(up)
+    reports = []
+    orig = failover._report
+    failover._report = lambda bot, text, urgency="normal": reports.append(text)
+    try:
+        busy, idle = FakeWorker("w1", "/srv/w/small", busy=True), FakeWorker("w2", "/srv/w/small")
+        m = FakeManager(busy, idle)
+        t0 = 5_000_000.0
+        for i in range(4):
+            asyncio.run(failover.check(None, m, t0 + 60 * i))
+        assert failover.on_standby() and not failover.draining()
+        busy.busy = True
+        up[0] = True
+        asyncio.run(failover.check(None, m, t0 + 300))
+        assert asyncio.run(failover.check(None, m, t0 + 1000)) == "on standby, draining for failback"
+        assert failover.draining() and sum("moving the work back" in r for r in reports) == 1
+        ok, why = governor.may_run(idle, m)
+        assert not ok and "moving back" in why                       # new turns wait
+        assert governor.may_run(busy, m)[0]                          # the running one finishes
+        assert governor.may_start("newthing")[0] == "queue"
+        tok = governor.OWNER.set(True)
+        try:
+            assert governor.may_run(idle, m)[0]                      # the owner still wins
+        finally:
+            governor.OWNER.reset(tok)
+        assert asyncio.run(failover.check(None, m, t0 + 1060)) == "on standby, draining for failback"
+        busy.busy = False                                            # the last turn ended
+        assert asyncio.run(failover.check(None, m, t0 + 1120)) == "failed back"
+        assert not failover.draining() and not failover.on_standby()
     finally:
         failover._report = orig

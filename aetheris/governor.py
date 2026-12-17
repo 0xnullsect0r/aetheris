@@ -320,6 +320,9 @@ def running(manager) -> list:
 
 def may_run(w, manager, now: float | None = None) -> tuple[bool, str]:
     """May this worker start a turn now? (already running, owner request, exempt, or under the cap)"""
+    from . import failover
+    if failover.draining() and not w.busy and not is_owner():
+        return False, "the work is moving back to the main worker host; this runs there right after"
     st = state(now)
     if not st["enabled"] or not st["known"] or w.busy or is_owner() or exempt(w.project, now):
         return True, ""
@@ -336,6 +339,9 @@ def may_run(w, manager, now: float | None = None) -> tuple[bool, str]:
 
 def may_start(project: str, now: float | None = None) -> tuple[str, str]:
     """A new project/planner/builder start: ('allow'|'queue', why)."""
+    from . import failover
+    if failover.draining() and not is_owner():
+        return "queue", "the work is moving back to the main worker host; it starts there right after"
     st = state(now)
     if not st["enabled"] or not st["known"] or exempt(project, now):
         return "allow", ""
@@ -469,6 +475,9 @@ def tell_once(key: str, text: str, bot) -> None:
 
 async def drain(bot, manager, now: float | None = None) -> list[str]:
     """Start what the queue may start now. -> what was started."""
+    from . import failover
+    if failover.draining():
+        return []
     done = []
     for x in due(now):
         try:
