@@ -349,6 +349,17 @@ governor:                          # paces the weekly Claude subscription usage 
                                    # workers action=budget text="priority a, b" / "priority none"); at orange/red
                                    # with nothing chosen, the owner is asked once
 
+limbo:                             # "no suspended limbo": every open project is running, archived (done, verified)
+                                   # or waiting on the owner; enforced by the proactive loop every tick
+  enabled: true
+  idle_minutes: 20                 # an unfinished, idle agent is resumed with "continue" after this long
+  resume_cap: 3                    # resumes per project per window; at the cap the project waits on the owner
+  window_hours: 6
+  cooldown_minutes: 30             # minimum gap between two resumes of one project
+  head_max_age_days: 0             # done needs a commit newer than this (0 = not checked)
+  exempt_projects: []              # never handled by the rule (judged by the brain as before)
+  live_urls: {}                    # project -> URL that must answer 2xx/3xx before done counts as verified
+
 storage:                           # one-time renames when upgrading an older install's database
   legacy_renames:
     tables: {}                     # {old_table: new_table}

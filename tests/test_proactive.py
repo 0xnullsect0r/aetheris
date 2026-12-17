@@ -10,7 +10,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
-from aetheris import brain as brain_mod, db, proactive  # noqa: E402
+from aetheris import brain as brain_mod, config, db, proactive  # noqa: E402
 from aetheris.workers import Manager, Worker  # noqa: E402
 
 
@@ -28,9 +28,12 @@ class FW(Worker):
         self.set_status("running")
 
 
-def reset():
+def reset(limbo_rule: bool = False):
     for t in ("workers", "kv", "promises", "questions", "memories", "audit"):
         db.ex(f"DELETE FROM {t}")
+    # these tests cover the judged path the brain reviews; the deterministic limbo rule (on by default) is
+    # tested in test_limbo.py and in the integration test below
+    config.C.setdefault("limbo", {})["enabled"] = limbo_rule
 
 
 def add(m: Manager, project, status="idle", turns=1, kind="builder", result="did things", busy=False,
@@ -581,3 +584,24 @@ def test_thread_start_notice_has_no_mention_and_is_silent():
     assert "<@{config.DISCORD_OWNER_ID}> {role}" not in inspect.getsource(botmod)
     assert botmod.QUIET["allowed_mentions"].users is False
     assert "silent=True" in src
+
+
+def test_limbo_rule_runs_in_the_audit_and_resumes_an_idle_unfinished_project(monkeypatch):
+    """Integration: with the limbo rule on, the audit handles an idle, unfinished project deterministically
+    (no 'needs judgement' review) and records the outcome."""
+    from aetheris import limbo
+    reset(limbo_rule=True)
+    config.C["limbo"].update(idle_minutes=20, resume_cap=3, window_hours=6, cooldown_minutes=30)
+    m = Manager()
+    w = add(m, "stuck", result="Wrote half the parser; next step is the tests")
+    w.last_activity = time.time() - 3600
+    sent = []
+
+    async def resume(w_, why, a_, manager, prompt=None, sessions=None):
+        sent.append((w_.id, prompt))
+        return True
+    monkeypatch.setattr(proactive, "_resume", resume)
+    a = run(proactive.audit(m, **probes()))
+    assert sent and sent[0][0] == w.id and "Continue with the next concrete step" in sent[0][1]
+    assert not any("stuck" in r for r in a.review)
+    assert (db.kv_get(limbo.KV) or {}).get("stuck", {}).get("outcome") == "resumed"

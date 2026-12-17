@@ -688,6 +688,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     pending = {r["worker_id"] for r in db.q("SELECT worker_id FROM questions WHERE status='pending'")}
     one_per_repo = config.get("behaviour.one_agent_per_repo", True)
     live_by_project: dict[str, str] = {}
+    limbo_seen: dict[str, str] = {}
     for key, rs in by.items():
         latest = _lead(rs)
         if latest["status"] in ("stopped", "gone"):
@@ -782,6 +783,19 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             else:
                 a.review.append(f"{threads.title(key)}: {w.id} interrupted ({why}); would be resumed")
             continue
+        from . import limbo
+        if limbo.enabled() and not limbo.exempt(key):
+            # no suspended limbo: a deterministic rule archives (done, verified), resumes (unfinished, or done but
+            # the check failed) or makes it WAITING (owner-only items), instead of leaving it to judgement
+            limbo.invariant({key}, now, a)
+            try:
+                outcome = await limbo.handle(w, latest, key, a, manager, sessions, now, act=act)
+            except Exception as e:
+                log.exception("limbo rule failed for %s", key)
+                limbo.note(key, "unhandled", now)
+                outcome = f"unhandled ({type(e).__name__})"
+            limbo_seen[key] = outcome
+            continue
         looks_done = bool(DONE_RX.search(res))
         waits = bool(WAITING_RX.search(res[-600:]))
         if not looks_done and not waits:
@@ -826,6 +840,17 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if bookkeeping:
             rv[key] = {"sig": sig, "ts": now, "n": n + 1}
     a.open_projects = list(live_by_project)
+    if limbo_seen:
+        log.info("limbo rule: %d project(s): %s", len(limbo_seen),
+                 ", ".join(f"{threads.title(k)}={v}" for k, v in sorted(limbo_seen.items())))
+    else:
+        log.info("limbo rule: no project in limbo")
+    if act:
+        from . import limbo as _limbo
+        try:
+            await _limbo.answered_questions(manager, a)
+        except Exception:
+            log.exception("limbo: answered questions failed")
     if bookkeeping:
         db.kv_set("proactive_reviewed", rv)
     if act:  # forget interrupted entries of workers that are gone/retired (fresh read: _resume pops its own)

@@ -216,6 +216,10 @@ DEFAULTS: dict = {
                  "policies": {},            # per level overrides of governor.DEFAULT_POLICIES
                  "priority_projects": [],   # ORDERED: first = most important (throttled last)
                  "throttle_order": []},     # the rest: first = throttled first
+    # No suspended limbo (aetheris/limbo.py): every open project runs, is archived (done, verified) or waits on the
+    # owner; the proactive loop enforces it deterministically every tick.
+    "limbo": {"enabled": True, "idle_minutes": 20, "resume_cap": 3, "window_hours": 6, "cooldown_minutes": 30,
+              "head_max_age_days": 0, "exempt_projects": [], "live_urls": {}},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 

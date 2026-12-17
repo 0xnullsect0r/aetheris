@@ -1,0 +1,338 @@
+"""No suspended limbo (config `limbo`): every open project is RUNNING (a live agent), ARCHIVED (done, verified) or
+WAITING on the owner (a recorded question / owner-only items). A project whose newest agent is idle or suspended
+and which is none of these is handled by this deterministic rule on every proactive tick (and the first one after
+startup):
+
+  agent's last result says DONE      -> verify (repo clean and pushed, CI, live URL when configured; a project
+                                        without a repo: the result has no follow-up left) -> pass: archive and note
+                                        it in the digest; fail/inconclusive: resume it with the audit's evidence
+  last result names owner-only items -> WAITING, the items stored as a pending question (relayed once); the
+                                        owner's answer resumes the agent
+  anything else (unfinished)         -> resume it with "continue" (after idle_minutes), at most resume_cap times
+                                        per window_hours and not within cooldown_minutes of the last one; at the
+                                        cap the project becomes WAITING with that reason instead of looping
+Projects in limbo.exempt_projects, paused, waiting or archived are never touched. An invariant check alerts when
+a project is still in limbo a tick after the rule acted (or could not act) on it, so a regression shows.
+
+Messages to agents only state what the audit actually found (its evidence), as instructions."""
+from __future__ import annotations
+
+import logging
+import re
+import shlex
+import time
+
+from . import config, db, threads
+
+log = logging.getLogger("aetheris.limbo")
+KV = "limbo_state"            # key -> {"resumes": [ts], "outcome": str, "at": ts}
+KV_QUESTIONS = "limbo_questions"   # qid -> {"key", "wid"}
+
+DONE_RX = re.compile(r"(^|\n)\W*(done|complete|completed|finished)\b", re.I)
+OWNER_RX = re.compile(r"(^|\n)\s*OWNER[- ]ONLY\s*:", re.I)
+FOLLOWUP_RX = re.compile(r"\b(next step|todo|to do|still (?:need|to)|remaining|not (?:yet|done)|pending|blocked|"
+                         r"follow[- ]up|will (?:continue|finish)|in progress|wip)\b", re.I)
+
+
+def cfg(key: str, default=None):
+    return config.get(f"limbo.{key}", default)
+
+
+def enabled() -> bool:
+    return bool(cfg("enabled", True))
+
+
+def exempt(key: str) -> bool:
+    return key in {threads.canonical(p) for p in cfg("exempt_projects") or []}
+
+
+# ---------------------------------------------------------------- classification (pure)
+def classify(result: str) -> str:
+    """done | owner | unfinished, from the agent's last result."""
+    from .proactive import WAITING_RX
+    text = (result or "").strip()
+    if OWNER_RX.search(text) or WAITING_RX.search(text[-800:]):
+        return "owner"
+    if DONE_RX.search(text[:400]):
+        return "done"
+    return "unfinished"
+
+
+def owner_items(result: str) -> str:
+    """The owner-only items the agent listed (from an OWNER-ONLY: line on, else the tail mentioning the owner)."""
+    text = (result or "").strip()
+    m = OWNER_RX.search(text)
+    if m:
+        return text[m.end():].strip()[:800]
+    return text[-800:]
+
+
+# ---------------------------------------------------------------- verification
+EVIDENCE_CMD = (
+    "cd {q} 2>/dev/null || {{ echo repo=missing; exit 0; }}; "
+    "git rev-parse --git-dir >/dev/null 2>&1 || {{ echo repo=none; exit 0; }}; echo repo=git; "
+    "echo head_ts=$(git log -1 --format=%ct 2>/dev/null); "
+    "echo head=$(git log -1 --format='%h %s' 2>/dev/null | cut -c1-80); "
+    "echo dirty=$(git status --porcelain 2>/dev/null | wc -l); "
+    "echo remotes=$(git remote 2>/dev/null | wc -l); "
+    "echo upstream=$(git rev-parse --abbrev-ref '@{{u}}' 2>/dev/null); "
+    "echo ahead=$(git rev-list --count '@{{u}}..HEAD' 2>/dev/null); "
+    "if command -v gh >/dev/null 2>&1 && git remote get-url origin 2>/dev/null | grep -q github; then "
+    "echo ci=$(timeout 25 gh run list -L1 --branch \"$(git branch --show-current)\" --json status,conclusion "
+    "-q '.[0] | \"\\(.status)/\\(.conclusion)\"' 2>/dev/null); fi")
+
+
+def parse_evidence(out: str) -> dict:
+    ev = {}
+    for line in (out or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            ev[k.strip()] = v.strip()
+    return ev
+
+
+def judge(ev: dict, result: str, now: float, url_status: int | None = None) -> tuple[str, list[str], str]:
+    """(pass | fail | inconclusive, reasons, evidence line). Pure: tests drive it with evidence dicts."""
+    reasons, notes = [], []
+    repo = ev.get("repo", "missing")
+    if repo != "git":
+        notes.append("no repo (one-off task)" if repo == "none" else "project directory not found")
+        if FOLLOWUP_RX.search(result or ""):
+            reasons.append("its result still mentions follow-up work")
+    else:
+        notes.append(f"head {ev.get('head', '?')}")
+        dirty = int(ev.get("dirty") or 0)
+        if dirty:
+            reasons.append(f"{dirty} uncommitted file(s)")
+        if int(ev.get("remotes") or 0) and not ev.get("upstream"):
+            reasons.append("the branch has no upstream: the work is not pushed")
+        ahead = int(ev.get("ahead") or 0) if (ev.get("ahead") or "").isdigit() else 0
+        if ahead:
+            reasons.append(f"{ahead} commit(s) not pushed")
+        age_days = float(cfg("head_max_age_days") or 0)
+        if age_days and ev.get("head_ts", "").isdigit() and now - int(ev["head_ts"]) > age_days * 86400:
+            reasons.append(f"the last commit is older than {age_days:g} days")
+        ci = ev.get("ci") or ""
+        if ci:
+            notes.append(f"CI {ci}")
+            status, _, concl = ci.partition("/")
+            if status == "completed" and concl not in ("success", "skipped", "neutral", ""):
+                reasons.append(f"the latest CI run ended {concl}")
+            elif status and status != "completed":
+                return "inconclusive", [f"the latest CI run is still {status}"], "; ".join(notes)
+    if url_status is not None:
+        notes.append(f"live URL HTTP {url_status}")
+        if not 200 <= url_status < 400:
+            reasons.append(f"the live URL answers HTTP {url_status}")
+    return ("fail" if reasons else "pass"), reasons, "; ".join(notes)
+
+
+async def verify(cwd: str, key: str, result: str, now: float) -> tuple[str, list[str], str]:
+    from . import host
+    try:
+        rc, out = await host.sh(EVIDENCE_CMD.format(q=shlex.quote(config.expand(cwd))), 60)
+    except Exception as e:
+        return "inconclusive", [f"the check could not run ({type(e).__name__})"], ""
+    if rc != 0 and "repo=" not in (out or ""):
+        return "inconclusive", ["the check could not run"], (out or "")[-200:]
+    url = (cfg("live_urls") or {}).get(key)
+    code = None
+    if url:
+        try:
+            rc2, o2 = await host.sh(f"curl -s -o /dev/null -m 20 -w '%{{http_code}}' {shlex.quote(url)}", 40)
+            code = int((o2 or "0").strip()[-3:] or 0)
+        except Exception:
+            code = 0
+    return judge(parse_evidence(out), result, now, code)
+
+
+# ---------------------------------------------------------------- decision (pure)
+def decide(kind: str, verdict: str | None, resumes: list[float], idle_s: float, now: float) -> str:
+    """archive | resume | waiting | cap | cooldown | not_yet"""
+    if kind == "owner":
+        return "waiting"
+    if kind == "done" and verdict == "pass":
+        return "archive"
+    window = float(cfg("window_hours") or 6) * 3600
+    recent = [t for t in resumes if now - t < window]
+    if kind == "unfinished" and idle_s < float(cfg("idle_minutes") or 20) * 60:
+        return "not_yet"
+    if len(recent) >= int(cfg("resume_cap") or 3):
+        return "cap"
+    if recent and now - max(recent) < float(cfg("cooldown_minutes") or 30) * 60:
+        return "cooldown"
+    return "resume"
+
+
+def continue_message() -> str:
+    return (f"({config.NAME}) Audit: your project is not archived and not waiting on {config.OWNER}, and your last "
+            "result does not say it is done. Continue with the next concrete step now. When it is finished, reply "
+            "with one line starting DONE: and a summary. If what is left can only be done by "
+            f"{config.OWNER}, reply with one line starting OWNER-ONLY: followed by the exact items.")
+
+
+def fix_message(reasons: list[str], evidence: str, inconclusive: bool) -> str:
+    found = "; ".join(reasons)
+    return (f"({config.NAME}) Audit: your last result says the task is done. The automatic check "
+            + ("could not confirm it yet" if inconclusive else "found something open") + f": {found}"
+            + (f" (checked: {evidence})" if evidence else "") + ". Finish that, then reply with one line starting "
+            f"DONE: and a summary. If what is left can only be done by {config.OWNER}, reply with one line starting "
+            "OWNER-ONLY: followed by the exact items.")
+
+
+# ---------------------------------------------------------------- state
+def _state() -> dict:
+    return db.kv_get(KV, {}) or {}
+
+
+def _save(st: dict) -> None:
+    db.kv_set(KV, st)
+
+
+def note(key: str, outcome: str, now: float, resumed: bool = False) -> None:
+    st = _state()
+    e = st.get(key) or {}
+    prev = e.get("outcome")
+    e.update(outcome=outcome, at=now, prev=prev)
+    if resumed:
+        window = float(cfg("window_hours") or 6) * 3600
+        e["resumes"] = [t for t in e.get("resumes", []) if now - t < window] + [now]
+    st[key] = e
+    _save(st)
+
+
+def resumes_of(key: str) -> list[float]:
+    return list((_state().get(key) or {}).get("resumes") or [])
+
+
+# ---------------------------------------------------------------- acting
+def create_question(worker_id: str, text: str, key: str, bot=None) -> str:
+    """A pending question to the owner on behalf of the agent (shown in the app and relayed once); the owner's
+    answer resumes the agent (answered_questions)."""
+    import asyncio
+    import json
+    import secrets
+    from . import api
+    qid = "q" + secrets.token_hex(3)
+    db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES(?,?,?,?,?,?,?)",
+          qid, worker_id, text, json.dumps([]), "normal", "pending", time.time())
+    try:
+        api._app_question(qid, "question", {"qid": qid, "worker_id": worker_id, "project": key, "question": text,
+                                            "options": [], "urgency": "normal"})
+    except Exception:
+        log.exception("limbo: app question event failed")
+    if bot is None:
+        try:
+            from .brain import brain
+            bot = getattr(brain, "bot", None)
+        except Exception:
+            bot = None
+    if bot is not None and hasattr(bot, "post_question"):
+        asyncio.create_task(bot.post_question(qid))
+    qs = db.kv_get(KV_QUESTIONS, {}) or {}
+    qs[qid] = {"key": key, "wid": worker_id}
+    db.kv_set(KV_QUESTIONS, qs)
+    return qid
+
+
+async def answered_questions(manager, a) -> None:
+    """The owner answered a question this rule raised: reopen the project and give the agent the answer."""
+    from . import proactive
+    qs = db.kv_get(KV_QUESTIONS, {}) or {}
+    changed = False
+    for qid, q in list(qs.items()):
+        r = db.one("SELECT status, answer FROM questions WHERE id=?", qid)
+        if r is None or r["status"] == "cancelled":
+            qs.pop(qid)
+            changed = True
+            continue
+        if r["status"] != "answered":
+            continue
+        qs.pop(qid)
+        changed = True
+        w = manager.get_or_load(q["wid"]) if hasattr(manager, "get_or_load") else manager.get(q["wid"])
+        if w is None:
+            continue
+        proactive.mark_project(q["key"], "active", "the owner answered its open items")
+        try:
+            await w.send(f"({config.NAME}) {config.OWNER} answered your open items: {r['answer']}\n"
+                         "Continue with that now; when the task is finished, reply with one line starting DONE:.")
+            a.actions.append(f"{threads.title(q['key'])}: {config.OWNER} answered its open items; resumed {w.id}")
+        except Exception as e:
+            a.alerts.append(f"{threads.title(q['key'])}: giving {w.id} the owner's answer failed: {e}"[:300])
+    if changed:
+        db.kv_set(KV_QUESTIONS, qs)
+
+
+async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None, act: bool = True) -> str:
+    """Apply the rule to one project in limbo. -> outcome (also recorded for the invariant check)."""
+    from . import proactive
+    res = " ".join((latest["last_result"] or "").split()) if latest["last_result"] else ""
+    raw = latest["last_result"] or ""
+    kind = classify(raw)
+    idle_s = now - (getattr(w, "last_activity", 0) or now)
+    title = threads.title(key)
+    verdict, reasons, evidence = None, [], ""
+    if kind == "done":
+        verdict, reasons, evidence = await verify(w.cwd, key, raw, now)
+    choice = decide(kind, verdict, resumes_of(key), idle_s, now)
+    log.info("limbo: %s (%s): last result %s%s -> %s", title, w.id, kind,
+             f", check {verdict}" + (f" ({'; '.join(reasons)})" if reasons else "") if verdict else "", choice)
+    if not act:
+        a.review.append(f"{title}: limbo rule would {choice} ({kind}{', ' + verdict if verdict else ''})")
+        return "dry:" + choice
+    if choice == "archive":
+        proactive.mark_project(key, "done", f"limbo rule: done verified ({evidence})"[:300])
+        a.actions.append(f"archived {title}: its agent reported done and the check passed ({evidence or 'ok'})")
+        db.audit("aetheris", "limbo_archive", f"{key}: {evidence}"[:400])
+        note(key, "archived", now)
+        return "archived"
+    if choice == "waiting":
+        items = owner_items(raw)
+        qid = create_question(w.id, f"{title}: only you can do what is left: {items}", key, bot)
+        proactive.mark_project(key, "waiting", f"owner-only items ({qid}): {items}"[:300])
+        a.alerts.append(f"{title} is waiting on {config.OWNER}: its agent says only {config.OWNER} can do what is "
+                        f"left: {items[:300]}")
+        db.audit("aetheris", "limbo_waiting", f"{key}: {qid}: {items[:300]}")
+        note(key, "waiting", now)
+        return "waiting"
+    if choice == "cap":
+        cap, hours = int(cfg("resume_cap") or 3), float(cfg("window_hours") or 6)
+        text = (f"{title}: the audit resumed its agent {cap} times in {hours:g} h and it is still not finished "
+                f"(last result: {res[-200:] or 'none'}). Should it continue, or be archived?")
+        qid = create_question(w.id, text, key, bot)
+        proactive.mark_project(key, "waiting", f"resume cap reached ({qid})")
+        a.alerts.append(text)
+        db.audit("aetheris", "limbo_cap", f"{key}: {qid}")
+        note(key, "cap", now)
+        return "cap"
+    if choice in ("cooldown", "not_yet"):
+        a.info.append(f"{title}: idle, limbo rule waits ({choice.replace('_', ' ')})")
+        note(key, choice, now)
+        return choice
+    msg = fix_message(reasons, evidence, verdict == "inconclusive") if kind == "done" else continue_message()
+    why = (f"reported done but the check found: {'; '.join(reasons)}" if kind == "done"
+           else f"idle {int(idle_s / 60)} min, unfinished")
+    ok = await proactive._resume(w, why, a, manager, prompt=msg, sessions=sessions)
+    note(key, "resumed" if ok else "held", now, resumed=ok)
+    if ok:
+        db.audit("aetheris", "limbo_resume", f"{key}: {why}"[:400])
+    return "resumed" if ok else "held"
+
+
+def invariant(limbo_now: set[str], now: float, a) -> list[str]:
+    """Projects in limbo again this tick although the rule acted on them last tick in a way that should have ended
+    it (archived/waiting/resumed and not running now), or that the rule could not handle twice in a row."""
+    st = _state()
+    bad = []
+    for key in limbo_now:
+        e = st.get(key) or {}
+        if e.get("outcome") in ("archived", "waiting", "cap"):
+            bad.append(f"{threads.title(key)} is still in limbo after the rule made it {e['outcome']}")
+        elif e.get("outcome") == "unhandled" and e.get("prev") == "unhandled":
+            bad.append(f"{threads.title(key)} has been in limbo for two ticks without the rule handling it")
+    for b in bad:
+        log.error("limbo invariant: %s", b)
+        db.audit("aetheris", "limbo_invariant", b[:400])
+        a.alerts.append(f"limbo invariant broken: {b}")
+    return bad
