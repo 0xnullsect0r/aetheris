@@ -268,6 +268,18 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
                 ans = (ans + " " + attachments.note(metas, ", not shown here")).strip()
             api.answer_question(pend[-1]["id"], ans)
             return "answered"
+        from . import bgprobe
+        if not w.busy and not w.proc_alive() and bgprobe.is_live(w.session_id or ""):
+            # its session still runs on the worker host, cut off from us by a restart: sending now would start a
+            # second process on that session (ending the running one mid-turn). It gets the message when the turn
+            # ends, as in Discord threads.
+            from .workers import manager
+            note = attachments.note([m for m in (attachments.get(a) for a in images or []) if m], ", not shown here") \
+                if images else ""
+            manager.queue_task(w.id, (text + (" " + note if note else "")).strip())
+            hub.emit(app_hub.project_thread(p), "notice", {"text": "Its agent is in the middle of a turn: it gets "
+                     "your message when that turn ends.", "level": "info"})
+            return "queued"
         if images:
             await w.send(text, images=images)
         else:

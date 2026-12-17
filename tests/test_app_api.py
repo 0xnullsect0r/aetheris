@@ -341,3 +341,26 @@ def test_sse_reset_when_too_far_behind_and_ping():
         finally:
             app_api.PING_S = app_api_ping
     with_client(go)
+
+
+def test_a_message_to_an_agent_still_running_cut_off_by_a_restart_waits_for_its_turn(monkeypatch):
+    """The thread now shows the worker whose session runs on the host (app-live-worker); writing to it must not
+    start a second process on that session (which ends the running one mid-turn): it is queued for the turn's end."""
+    from aetheris import bgprobe
+    fresh()
+    w = add_worker()
+    monkeypatch.setattr(bgprobe, "is_live", lambda sid, now=None: sid == w.session_id)
+    db.kv_set("worker_task_queue", {})
+
+    async def go(c, _b):
+        r = await c.post("/app/v1/threads/project%3Atestproject/messages", json={"text": "also fix the icon"},
+                         headers=H)
+        assert r.status in (200, 202)
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if (db.kv_get("worker_task_queue") or {}).get(w.id):
+                break
+    with_client(go)
+    assert w.sent == [] and (db.kv_get("worker_task_queue") or {}).get(w.id) == ["also fix the icon"]
+    notes = [e["data"]["text"] for e in hub.page("project:testproject")[0] if e["kind"] == "notice"]
+    assert any("gets your message when that turn ends" in n for n in notes)
