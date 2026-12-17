@@ -388,14 +388,22 @@ async def check(bot, manager, now: float | None = None) -> str:
             return "primary down, standby down too"
         return "failed over" if await failover(bot, manager, now - down_since) else "failover failed"
     if not await probe(PRIMARY_HOST):
+        misses = int(st.get("up_misses") or 0) + 1
+        if misses < int(scfg("fail_after") or 3):
+            # one missed probe over a slow or relayed link is not the primary going away: keep its up-time
+            db.kv_set(KV, {**st, "up_misses": misses})
+            return "on standby, primary flaky"
         if st.get("up_since") or st.get("draining") or st.get("failback_sig"):
             # gone again: the standby works on; a failback failure after this is a new episode (reported again)
             db.kv_set(KV, {**st, "up_since": None, "draining": False, "failback_sig": None, "failback_fails": 0,
-                           "failback_next": 0})
+                           "failback_next": 0, "up_misses": misses})
+        elif misses != st.get("up_misses"):
+            db.kv_set(KV, {**st, "up_misses": misses})
         return "on standby, primary down"
     up_since = st.get("up_since") or now
-    if not st.get("up_since"):
-        db.kv_set(KV, {**st, "up_since": up_since})
+    if not st.get("up_since") or st.get("up_misses"):
+        db.kv_set(KV, {**st, "up_since": up_since, "up_misses": 0})
+        st = state()
     if now - up_since < float(scfg("failback_after_s") or 600):
         return "on standby, primary up (waiting)"
     if now < float(st.get("failback_next") or 0):
@@ -415,7 +423,7 @@ async def loop(bot, manager) -> None:
         try:
             what = await check(bot, manager)
             if what not in ("primary up", "on standby, primary down", "on standby, failback backing off",
-                            "on standby, draining for failback"):
+                            "on standby, draining for failback", "on standby, primary flaky"):
                 log.info("failover: %s", what)
         except asyncio.CancelledError:
             raise

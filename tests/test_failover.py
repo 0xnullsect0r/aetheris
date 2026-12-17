@@ -291,7 +291,8 @@ def test_failback_failure_notice_once_per_distinct_error_and_again_after_it_clea
         assert len(reports) == 2
         up[0] = False                                           # the primary drops: the episode ends
         m = FakeManager()
-        asyncio.run(failover.check(None, m, 3000.0))
+        for i in range(3):                                      # fail_after misses in a row = gone again
+            asyncio.run(failover.check(None, m, 3000.0 + 60 * i))
         assert failover.state().get("failback_sig") is None
         failover._failback_failed(None, e2, now=4000.0)         # the same error recurring later: reported again
         assert len(reports) == 3
@@ -334,3 +335,22 @@ def test_sessions_still_running_on_the_standby_block_failback_even_when_no_worke
         assert asyncio.run(failover.check(None, m, t0 + 1060)) == "failed back"
     finally:
         failover._report = orig
+
+
+def test_a_flaky_link_does_not_reset_the_primarys_up_time():
+    """Over a relayed link single probes time out; each one reset the 10-minute up-time, so the failback
+    never came (2026-12-16). Only fail_after misses in a row count as the primary being down again."""
+    up = [False]
+    rig(up)
+    m = FakeManager(FakeWorker("w1", "/srv/w/small"))
+    t0 = 7_000_000.0
+    for i in range(4):
+        asyncio.run(failover.check(None, m, t0 + 60 * i))
+    assert failover.on_standby()
+    seq = [True, False, True, True, False, True, False, True, True, True, True, True]   # flapping
+    results = []
+    for i, ok in enumerate(seq):
+        up[0] = ok
+        results.append(asyncio.run(failover.check(None, m, t0 + 300 + 60 * i)))
+    assert "on standby, primary flaky" in results and "on standby, primary down" not in results
+    assert results.index("failed back") == 10        # 10 min after it first answered: no miss reset the clock
