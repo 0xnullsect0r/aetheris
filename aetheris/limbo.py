@@ -270,7 +270,12 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     res = " ".join((latest["last_result"] or "").split()) if latest["last_result"] else ""
     raw = latest["last_result"] or ""
     kind = classify(raw)
-    idle_s = now - (getattr(w, "last_activity", 0) or now)
+    # the persisted activity: a worker loaded after a restart starts with a fresh in-memory last_activity
+    try:
+        last = latest["last_activity"]
+    except (KeyError, IndexError, TypeError):
+        last = None
+    idle_s = now - (last or getattr(w, "last_activity", 0) or now)
     title = threads.title(key)
     verdict, reasons, evidence = None, [], ""
     if kind == "done":

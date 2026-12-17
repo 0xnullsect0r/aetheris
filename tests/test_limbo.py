@@ -154,3 +154,20 @@ def test_answered_question_reopens_the_project_and_resumes_the_agent(monkeypatch
     asyncio.run(limbo.answered_questions(m, a))
     assert marks == [("proj", "active")] and "answered your open items: go ahead" in sent[0]
     assert db.kv_get(limbo.KV_QUESTIONS) == {}
+
+
+def test_idle_time_comes_from_the_persisted_record_not_the_fresh_in_memory_one(monkeypatch):
+    """After a restart every loaded worker looked active (fresh in-memory last_activity), so the rule waited 20 min
+    even for agents idle for hours."""
+    reset()
+    sent = []
+
+    async def resume(w, why, a, manager, prompt=None, sessions=None):
+        sent.append(prompt)
+        return True
+    monkeypatch.setattr(proactive, "_resume", resume)
+    a = proactive.Audit()
+    w = W(idle=5)                                  # in memory: just loaded
+    out = asyncio.run(limbo.handle(w, {"last_result": "Wrote the parser", "last_activity": NOW - 3 * 3600},
+                                   "proj", a, None, None, NOW))
+    assert out == "resumed" and sent
