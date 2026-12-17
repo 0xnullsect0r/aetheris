@@ -131,3 +131,27 @@ def test_orphaned_session_still_on_the_host_is_working_not_suspended():
     bgprobe.apply([w], {SID: []})
     bgprobe.live_at = time.time() - 3600
     assert app_stream.worker_state(w) == "suspended"
+
+
+def test_thread_shows_the_worker_whose_session_still_runs():
+    """A project whose canonical record is a suspended planner, while its builder's session (cut off by a restart)
+    still runs on the worker host: the thread shows the builder, working."""
+    import time as _t
+    from aetheris import app_api, db
+    from aetheris.workers import manager
+    db.ex("DELETE FROM workers")
+    manager.workers.clear()
+    now = _t.time()
+    for wid, kind, sid, created in (("wplan", "planner", "11111111-aaaa-bbbb-cccc-000000000001", now - 100),
+                                    ("wbld", "builder", "11111111-aaaa-bbbb-cccc-000000000002", now - 50)):
+        db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
+              "VALUES(?,?,?,?,?,?,?,?,?,?)", wid, "ghost-kit-app", "/tmp/ghost-kit-app", kind, sid, None, "suspended",
+              created, "t", 1)
+    bgprobe.live, bgprobe.live_at = {}, 0.0
+    before = app_api.project_worker("ghost-kit-app")
+    bgprobe.live, bgprobe.live_at = {"11111111-aaaa-bbbb-cccc-000000000002": []}, _t.time()
+    w = app_api.project_worker("ghost-kit-app")
+    assert w is not None and w.id == "wbld"
+    assert app_stream.worker_state(w) == "running"
+    assert before is None or before.id in ("wplan", "wbld")
+    bgprobe.live, bgprobe.live_at = {}, 0.0

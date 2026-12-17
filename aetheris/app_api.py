@@ -54,13 +54,22 @@ def _worker_rows(project: str) -> list:
 
 
 def project_worker(project: str):
-    """The project's worker: one with a turn in flight, else its canonical open worker. -> Worker | None."""
+    """The project's worker: one with a turn in flight; else one whose session still runs on the worker host (cut
+    off from us by a restart but working, e.g. a builder while the project's canonical record is its suspended
+    planner); else its canonical open worker. -> Worker | None."""
+    from . import bgprobe
     from .workers import canonical_row, manager
     key = threads.canonical(project)
     busy = [w for w in manager.workers.values() if w.busy and threads.canonical(w.project) == key]
     if busy:
         return busy[-1]
-    r = canonical_row(_worker_rows(project))
+    rows = _worker_rows(project)
+    live = [r for r in rows if r["status"] not in ("stopped", "gone") and bgprobe.is_live(r["session_id"] or "")]
+    if live:
+        w = manager.get_or_load(live[-1]["id"])
+        if w is not None:
+            return w
+    r = canonical_row(rows)
     return manager.get_or_load(r["id"]) if r else None
 
 
