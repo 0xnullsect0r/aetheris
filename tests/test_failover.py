@@ -207,3 +207,27 @@ def test_resume_moved_skips_paused_and_archived_projects_only():
         governor.may_auto_resume = orig
         db.kv_set("project_state", {})
     assert out == ["a"] and sent == [("a", "continue")]
+
+
+def test_a_failed_failback_is_reported_once_and_retried_with_growing_pauses():
+    up = [False]
+    rig(up, pull_rc=1)
+    reports = []
+    orig = failover._report
+    failover._report = lambda bot, text, urgency="normal": reports.append(text)
+    try:
+        m = FakeManager(FakeWorker("w1", "/srv/w/small"))
+        t0 = 4_000_000.0
+        for i in range(4):
+            asyncio.run(failover.check(None, m, t0 + 60 * i))
+        assert failover.on_standby()
+        up[0] = True
+        asyncio.run(failover.check(None, m, t0 + 300))                       # up: wait 10 min
+        assert asyncio.run(failover.check(None, m, t0 + 1000)) == "on standby, failback deferred"
+        assert asyncio.run(failover.check(None, m, t0 + 1060)) == "on standby, failback backing off"
+        assert asyncio.run(failover.check(None, m, t0 + 1000 + 901)) == "on standby, failback deferred"
+        assert sum("copying the standby's work back" in r for r in reports) == 1   # once, not every probe
+        st = failover.state()
+        assert st["failback_fails"] == 2 and st["failback_next"] > t0 + 1901 + 1700  # 15 min, then 30 min
+    finally:
+        failover._report = orig

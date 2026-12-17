@@ -100,13 +100,20 @@ def target(path: str) -> str:
 
 
 def _ssh(cmd: str, timeout: int = 60) -> tuple[int, str]:
-    argv = ["bash", "-c", f"cd {shlex.quote(local_dest())} && {cmd}"] if local_dest() else \
-        ["ssh", *_ssh_opts(), dest(), cmd]
-    try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 124, "timeout"
-    return p.returncode, (p.stdout + p.stderr).strip()
+    """Run cmd on the destination. ssh failing to connect (255) moves to the next address of the destination
+    (mirror.dest_alt) and retries; the rest of this process then uses the address that works."""
+    for _ in range(len(dests())):
+        argv = ["bash", "-c", f"cd {shlex.quote(local_dest())} && {cmd}"] if local_dest() else \
+            ["ssh", *_ssh_opts(), dest(), cmd]
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            rc, out = 124, "timeout"
+        else:
+            rc, out = p.returncode, (p.stdout + p.stderr).strip()
+        if local_dest() or rc not in (255, 124) or not next_dest():
+            return rc, out
+    return rc, out
 
 
 def dest_path(local: str | Path) -> str:

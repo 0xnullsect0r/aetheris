@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -348,4 +349,24 @@ def test_a_pass_running_at_a_takeover_stops_before_the_next_item(monkeypatch):
         assert not Path(str(dest) + str(state)).exists()                      # nothing more was sent
         assert not Path(str(dest) + str(src / "projects/a")).exists()
     finally:
+        config.C["mirror"] = old
+
+
+def test_ssh_moves_to_the_alternate_address_when_the_first_cannot_connect(monkeypatch):
+    src, dest, state, old = setup(full_max_mb=100)
+    seen = []
+    try:
+        config.C["mirror"]["dest"] = "u@lan"
+        config.C["mirror"]["dest_alt"] = ["u@tailnet"]
+        mirror._DEST_I = 0
+
+        def run(argv, **kw):
+            seen.append(argv[-2])
+            rc = 255 if argv[-2] == "u@lan" else 0
+            return types.SimpleNamespace(returncode=rc, stdout="vm\n" if rc == 0 else "", stderr="")
+        monkeypatch.setattr(mirror.subprocess, "run", run)
+        assert mirror._ssh("cat x") == (0, "vm")
+        assert seen == ["u@lan", "u@tailnet"] and mirror.dest() == "u@tailnet"
+    finally:
+        mirror._DEST_I = 0
         config.C["mirror"] = old

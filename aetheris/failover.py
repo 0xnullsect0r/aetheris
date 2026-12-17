@@ -236,7 +236,7 @@ async def failover(bot, manager, down_s: float) -> bool:
     return True
 
 
-async def failback(bot, manager) -> bool:
+async def failback(bot, manager, now: float | None = None) -> bool:
     workers = list(manager.workers.values())
     if any(w.busy for w in workers):
         return False      # never cut a turn; try again next probe
@@ -252,8 +252,8 @@ async def failback(bot, manager) -> bool:
     rc, out = await ssh(PRIMARY_HOST, f"cd {shlex.quote(PRIMARY_DIR)} && {shlex.quote(py)} -m aetheris.mirror pull",
                         float(scfg("pull_timeout_s") or 3600))
     if rc != 0:
-        _report(bot, f"{config.WORKSTATION} is back, but copying the standby's work back to it failed, so the "
-                     f"workers stay on the standby: {out.strip()[-300:]}", "urgent")
+        _failback_failed(bot, f"{config.WORKSTATION} is back, but copying the standby's work back to it failed, so "
+                              f"the workers stay on the standby: {out.strip()[-300:]}", now)
         return False
     try:
         res = json.loads(out.strip().splitlines()[-1])
@@ -261,8 +261,8 @@ async def failback(bot, manager) -> bool:
         res = {}
     rc, out2 = await ssh(scfg("host"), f"echo {shlex.quote(primary_id())} > {MARKER}", 30)
     if rc != 0:
-        _report(bot, f"failback: handing the mirror marker back failed ({out2.strip()[:200]}); workers stay on the "
-                     "standby", "urgent")
+        _failback_failed(bot, f"failback: handing the mirror marker back failed ({out2.strip()[:200]}); workers stay "
+                              "on the standby", now)
         return False
     _point(False)
     now = time.time()
@@ -291,6 +291,25 @@ async def _tick_soon(bot) -> None:
         log.exception("post-failover tick failed")
 
 
+FAILBACK_RETRY_S = (900, 1800, 3600, 7200)   # after a failed failback: wait this long before the next try
+
+
+def _failback_failed(bot, text: str, now: float | None = None) -> None:
+    """A failed failback is reported once per episode (it was retried, and reported, every probe: hundreds of
+    events), and retried with a growing pause; the audit keeps every failure."""
+    now = now or time.time()
+    st = state()
+    n = int(st.get("failback_fails") or 0) + 1
+    wait = FAILBACK_RETRY_S[min(n - 1, len(FAILBACK_RETRY_S) - 1)]
+    db.kv_set(KV, {**st, "failback_fails": n, "failback_next": now + wait})
+    if n == 1:
+        _report(bot, text + f" I keep retrying (next in {wait // 60} min) and only report again when it works.",
+                "urgent")
+    else:
+        db.audit("aetheris", "failback_retry", f"#{n}, next in {wait // 60} min: {text[:300]}")
+        log.warning("failback failed again (#%d), next try in %d min", n, wait // 60)
+
+
 async def check(bot, manager, now: float | None = None) -> str:
     """One probe round. Returns what happened (for logs/tests)."""
     now = now or time.time()
@@ -317,7 +336,9 @@ async def check(bot, manager, now: float | None = None) -> str:
         db.kv_set(KV, {**st, "up_since": up_since})
     if now - up_since < float(scfg("failback_after_s") or 600):
         return "on standby, primary up (waiting)"
-    return "failed back" if await failback(bot, manager) else "on standby, failback deferred"
+    if now < float(st.get("failback_next") or 0):
+        return "on standby, failback backing off"
+    return "failed back" if await failback(bot, manager, now) else "on standby, failback deferred"
 
 
 async def loop(bot, manager) -> None:
@@ -325,7 +346,7 @@ async def loop(bot, manager) -> None:
     while True:
         try:
             what = await check(bot, manager)
-            if what not in ("primary up", "on standby, primary down"):
+            if what not in ("primary up", "on standby, primary down", "on standby, failback backing off"):
                 log.info("failover: %s", what)
         except asyncio.CancelledError:
             raise
