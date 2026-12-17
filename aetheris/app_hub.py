@@ -215,6 +215,32 @@ class Hub:
         more = len(rows) > limit
         return [self.row(r) for r in reversed(rows[:limit])], more
 
+    def search(self, query: str, thread: str | None = None, limit: int = 20, scan: int = 2000) -> list[dict]:
+        """Messages (the owner's, Aetheris's, the workers'; not background inputs) whose text contains `query`
+        (case-insensitive), newest first, across all of history or one thread. SQL narrows by the query as stored
+        (JSON-escaped, so non-ASCII matches too); Python then checks the decoded text. At most `scan` candidate
+        rows are read."""
+        q = (query or "").strip()
+        if len(q) < 3:
+            return []
+        needle = json.dumps(q)[1:-1].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        sql = "SELECT * FROM app_events WHERE kind='message' AND data LIKE ? ESCAPE '\\'"
+        args: list = [f"%{needle}%"]
+        if thread:
+            sql += " AND thread=?"
+            args.append(thread)
+        rows = db.q(sql + " ORDER BY id DESC LIMIT ?", *args, int(scan))
+        out, ql = [], q.lower()
+        for r in rows:
+            ev = self.row(r)
+            d = ev["data"]
+            if d.get("role") not in ("user", "assistant") or ql not in str(d.get("text") or "").lower():
+                continue
+            out.append(ev)
+            if len(out) >= limit:
+                break
+        return out
+
     def since(self, since: int, limit: int = REPLAY_MAX) -> list[dict]:
         return [self.row(r) for r in db.q("SELECT * FROM app_events WHERE id>? ORDER BY id LIMIT ?", int(since),
                                           limit)]

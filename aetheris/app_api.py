@@ -391,7 +391,9 @@ def add_routes(app: web.Application, bot) -> None:
         return web.json_response({"threads": thread_list()})
 
     def _thread(req) -> str | None:
-        t = req.match_info["tid"]
+        return _thread_id(req.match_info["tid"])
+
+    def _thread_id(t: str) -> str | None:
         if t.startswith("project:"):
             t = "project:" + threads.canonical(t[8:])
         return t if is_known(t) else None
@@ -407,6 +409,22 @@ def add_routes(app: web.Application, bot) -> None:
             return err(422, "before and limit must be integers")
         evs, more = hub.page(t, before, max(1, min(limit, 500)))
         return web.json_response({"events": evs, "more": more})
+
+    async def search(req: web.Request):
+        """GET /app/v1/search?q=…[&thread=…][&limit=…]: messages across all history containing q (3+ chars)."""
+        q = (req.query.get("q") or "").strip()
+        if len(q) < 3:
+            return err(422, "q needs at least 3 characters")
+        t = None
+        if req.query.get("thread"):
+            t = _thread_id(req.query["thread"])
+            if not t:
+                return err(404, "unknown thread")
+        try:
+            limit = max(1, min(int(req.query.get("limit") or 20), 50))
+        except ValueError:
+            return err(422, "limit must be an integer")
+        return web.json_response({"events": hub.search(q, t, limit)})
 
     async def messages(req: web.Request):
         t = _thread(req)
@@ -597,7 +615,7 @@ def add_routes(app: web.Application, bot) -> None:
         web.get(P + "/info", info), web.get(P + "/status", status), web.get(P + "/threads", threads_route),
         web.get(P + "/usage", usage_get), web.put(P + "/usage/priority", usage_priority),
         web.post(P + "/usage", usage_post),
-        web.get(P + "/threads/{tid}/events", events), web.post(P + "/threads/{tid}/messages", messages),
+        web.get(P + "/threads/{tid}/events", events), web.get(P + "/search", search), web.post(P + "/threads/{tid}/messages", messages),
         web.post(P + "/threads/{tid}/control", control), web.post(P + "/questions/{qid}/answer", answer),
         web.post(P + "/tts", tts), web.get(P + "/stream", stream), web.post(P + "/attachments", upload),
         web.get(P + "/attachments/{aid}", download)])
