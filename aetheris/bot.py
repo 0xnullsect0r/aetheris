@@ -1730,6 +1730,16 @@ class AetherisBot(discord.Client, Sink):
             if why:
                 budget_note = f" (budget: {why}; started because {OWNER} asked)"
         cwd = config.expand(cwd)
+        from . import failover
+        if failover.on_standby() and cwd not in await failover.present_on_standby([cwd]):
+            # running on the standby: a repo that isn't there can't be worked on (an agent would start in an
+            # empty directory). It starts on the main worker host as soon as the work moves back.
+            governor.enqueue({"kind": "start", "worker_kind": kind, "project": project, "cwd": cwd, "brief": brief,
+                              "thread_id": thread_id, "after_failback": True,
+                              "why": f"its repo is not on the standby host ({config.tilde(cwd)})"})
+            return (f"queued (not started): {threads.title(project)}'s repo {config.tilde(cwd)} is not on the standby "
+                    f"host, where the work runs while {config.WORKSTATION} is unreachable. It starts on "
+                    f"{config.WORKSTATION} automatically once the work moves back.")
         sessions = proactive.recent_sessions()
         pk = self.paused_project_for(project, cwd)
         if pk:

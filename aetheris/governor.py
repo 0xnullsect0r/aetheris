@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import shlex
 import logging
 import time
 from datetime import datetime
@@ -51,18 +52,37 @@ def is_owner() -> bool:
 
 # ---------------------------------------------------------------- usage
 FETCH_PY = r'''
-import json, os, urllib.request
-tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
-try:
-    tok = json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]["accessToken"]
-except Exception:
-    pass
+import json, os, urllib.request, urllib.error
+import shutil, subprocess
+def token():
+    try:
+        return json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]["accessToken"]
+    except Exception:
+        return os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+def fetch(tok):
+    req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+        "Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code"})
+    return json.load(urllib.request.urlopen(req, timeout=20))
+tok = token()
 if not tok:
     print(json.dumps({"error": "no claude login on this host"})); raise SystemExit
-req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
-    "Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code"})
 try:
-    d = json.load(urllib.request.urlopen(req, timeout=20))
+    d = fetch(tok)
+except urllib.error.HTTPError as e:
+    if e.code != 401:
+        print(json.dumps({"error": str(e)[:200]})); raise SystemExit
+    # the login's access token expired (nothing used Claude Code here lately): one tiny call lets Claude Code
+    # refresh its own login (never refreshed by hand: that would rotate the token under running sessions)
+    cli = os.path.expanduser("~/.local/bin/claude")
+    cli = cli if os.path.exists(cli) else shutil.which("claude")
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    if cli:
+        subprocess.run([cli, "-p", "Reply with just: ok", "--model", "haiku"], cwd="/tmp", env=env,
+                       capture_output=True, timeout=120)
+    try:
+        d = fetch(token())
+    except Exception as e2:
+        print(json.dumps({"error": "after refreshing the login: " + str(e2)[:180]})); raise SystemExit
 except Exception as e:
     print(json.dumps({"error": str(e)[:200]})); raise SystemExit
 out = {"limits": [{k: l.get(k) for k in ("kind", "percent_precise", "percent", "resets_at", "scope")}
@@ -112,8 +132,16 @@ async def refresh(force: bool = False) -> dict | None:
     if not force and time.time() - (st.get("fetched_at") or 0) < every:
         return st.get("claude")
     st["fetched_at"] = time.time()
+    script = "python3 - <<'PYEOF'\n" + FETCH_PY + "\nPYEOF"
     try:
-        rc, out = await host.sh("python3 - <<'PYEOF'\n" + FETCH_PY + "\nPYEOF", 40)
+        from . import failover
+        if failover.on_standby():
+            # The owner's usage is read with the main worker host's claude login. The standby runs on a long-lived
+            # token that can't read usage (and may be another account), so never read it there; if the main host
+            # can't be reached, keep the last reading and say why.
+            rc, out = await failover.ssh(failover.PRIMARY_HOST, "cd ~ && bash -lc " + shlex.quote(script), 60)
+        else:
+            rc, out = await host.sh(script, 40)
         d = json.loads(out.strip().splitlines()[-1]) if rc == 0 and out.strip() else {"error": out[-200:]}
     except Exception as e:
         d = {"error": f"{type(e).__name__}: {e}"[:200]}
@@ -443,9 +471,15 @@ def due(now: float | None = None) -> list:
     if not q:
         return []
     q = sorted(q, key=lambda x: (rank(x.get("project")), x.get("at", 0)))    # most important first
+    from . import failover
+    on_standby = failover.on_standby()
+    # starts that waited only because their repo isn't on the standby run once the work is back, whatever
+    # the budget level (they were asked for; the failover held them, not the budget)
+    after = [x for x in q if x.get("after_failback")]
+    q = [x for x in q if not x.get("after_failback")]
     if not st["enabled"] or not st["known"]:
-        return q
-    out = []
+        return ([] if on_standby else after) + q
+    out = [] if on_standby else list(after)
     starts_ok = st["policy"]["new_projects"] == "allow"
     for x in q:
         if x.get("kind") == "start" and (starts_ok or exempt(x.get("project"), now)):

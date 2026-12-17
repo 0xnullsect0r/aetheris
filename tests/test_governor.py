@@ -248,3 +248,39 @@ def test_ordered_priorities_pause_the_rest_until_green_and_resume_by_rank():
         return out
     asyncio.run(go())
     assert resumed == ["kite", "blindspot", "night-owl"] and G.budget_paused() == []
+
+
+def test_starts_held_by_the_failover_run_after_it_even_at_red():
+    from aetheris import failover
+    setup()
+    now = START + 15.5 * H
+    usage(25.7, now)                                         # red: normal starts stay queued
+    G.enqueue({"kind": "start", "project": "pc-only", "after_failback": True, "why": "repo not on standby"}, now=now)
+    G.enqueue({"kind": "start", "project": "other", "why": "budget"}, now=now)
+    orig = failover.on_standby
+    try:
+        failover.on_standby = lambda: True
+        assert G.due(now) == []
+        failover.on_standby = lambda: False
+        assert [x["project"] for x in G.due(now)] == ["pc-only"]
+    finally:
+        failover.on_standby = orig
+
+
+def test_on_the_standby_usage_is_read_with_the_primarys_login(monkeypatch):
+    from aetheris import failover, host
+    setup()
+    calls = []
+
+    async def fake_ssh(target, cmd, timeout=60):
+        calls.append(target)
+        return 0, '{"limits": [{"kind": "weekly_all", "percent_precise": 48.6, "resets_at": "2026-12-20T15:00:00+00:00"}]}'
+
+    async def no_sh(cmd, timeout=60, local=False):
+        raise AssertionError("read on the standby's own token")
+    monkeypatch.setattr(failover, "on_standby", lambda: True)
+    monkeypatch.setattr(failover, "ssh", fake_ssh)
+    monkeypatch.setattr(failover, "PRIMARY_HOST", "primary-host")
+    monkeypatch.setattr(host, "sh", no_sh)
+    u = asyncio.run(G.refresh(force=True))
+    assert u["used"] == 48.6 and calls == ["primary-host"]

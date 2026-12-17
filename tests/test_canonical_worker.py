@@ -134,3 +134,29 @@ def test_self_evolve_queues_for_the_running_builder_instead_of_retiring_it():
     assert out.startswith("queued") and w.id in out, out
     assert db.one("SELECT status FROM workers WHERE id=?", w.id)["status"] == "running"
     assert m.take_queued(w.id) == ["capability X"]
+
+
+def test_on_the_standby_a_start_whose_repo_is_not_there_waits_for_the_failback():
+    """A builder was started on the standby in an empty directory (its repo is primary-only): such starts now
+    queue and run on the primary right after the failback."""
+    from aetheris import failover, governor
+    reset()
+    m = Manager()
+    db.kv_set(governor.KV_QUEUE, [])
+    orig = (failover.on_standby, failover.present_on_standby)
+    failover.on_standby = lambda: True
+
+    async def present(paths):
+        return set()
+    failover.present_on_standby = present
+    try:
+        out = with_manager(m, lambda: make_bot(m).open_worker("builder", "bigrepo", "/tmp/bigrepo", "task", None))
+        assert out.startswith("queued (not started)") and "not on the standby" in out
+        q = governor.queue()
+        assert len(q) == 1 and q[0]["after_failback"] and q[0]["cwd"] == "/tmp/bigrepo"
+        assert governor.due() == []                       # still on the standby: waits
+        failover.on_standby = lambda: False
+        assert [x["project"] for x in governor.due()] == ["bigrepo"]   # back on the primary: runs
+    finally:
+        failover.on_standby, failover.present_on_standby = orig
+        db.kv_set(governor.KV_QUEUE, [])
