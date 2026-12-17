@@ -81,7 +81,8 @@ def parse_ps(text: str) -> dict[str, list[str]]:
 
 async def run_ps() -> str | None:
     if config.WORKER_HOST:
-        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", config.WORKER_HOST, " ".join(_PS)]
+        from . import host
+        argv = ["ssh", *host.ssh_opts(), config.WORKER_HOST, " ".join(_PS)]
     else:
         argv = _PS
     try:

@@ -1,15 +1,28 @@
 """Run shell commands on the worker host (config workers.host): locally, or over ssh when the brain lives elsewhere."""
 import asyncio
 import shlex
+from pathlib import Path
 
 from . import config
+
+
+CONTROL_DIR = Path.home() / ".cache/aetheris-ssh"
+
+
+def ssh_opts(connect: int = 30) -> list[str]:
+    """ssh options for short commands: one shared connection per host (ControlMaster, kept 10 min). Over a lossy
+    relayed link a fresh login took ~30 s and timed out; over the shared connection a command is one round trip.
+    (Long-lived worker sessions keep their own connections, so one dropped master never cuts them all.)"""
+    CONTROL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect}", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=auto", "-o", "ControlPersist=600",
+            "-o", f"ControlPath={CONTROL_DIR}/%C"]
 
 
 def argv(cmd: str, local: bool = False) -> list[str]:
     """argv that runs cmd on the worker host (for long-running streams, e.g. tail -F); local=True: on this host."""
     if config.WORKER_HOST and not local:
-        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
-                config.WORKER_HOST, "cd ~ && bash -lc " + shlex.quote(cmd)]
+        return ["ssh", *ssh_opts(), config.WORKER_HOST, "cd ~ && bash -lc " + shlex.quote(cmd)]
     return ["bash", "-lc", cmd]
 
 

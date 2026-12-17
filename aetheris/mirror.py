@@ -79,7 +79,8 @@ def next_dest() -> bool:
 
 
 def _ssh_opts() -> list[str]:
-    return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=20"]
+    from . import host
+    return host.ssh_opts()      # shared connection: one slow login per 10 min, not one per item
 
 
 def _rsh() -> str:
@@ -323,7 +324,7 @@ def mirror_wip(repo: Path, status: dict) -> dict:
 
 def active_elsewhere() -> str:
     """The host named in the destination's active marker when it is not this one ("" = go ahead)."""
-    rc, out = _ssh(f"cat {REMOTE_DIR}/active 2>/dev/null || true", 30)
+    rc, out = _ssh(f"cat {REMOTE_DIR}/active 2>/dev/null || true", 75)
     if rc != 0:
         raise ConnectionError(out or f"ssh rc {rc}")
     name = out.strip().splitlines()[0].strip() if out.strip() else ""
