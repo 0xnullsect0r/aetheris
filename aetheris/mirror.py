@@ -202,6 +202,37 @@ def _save(name: str, data: dict) -> None:
     tmp.replace(STATE_DIR / name)
 
 
+FULL_RESYNC_S = 6 * 3600   # every item is synced at least this often, changed or not
+
+
+def changed_since(p: Path, t: float, extra_names: list[str] | None = None) -> bool:
+    """Has anything under p (files, and directories: a deletion changes its directory) changed since t? Excluded
+    names are ignored. Returns at the first change: a local walk is quick, an rsync over a slow link isn't."""
+    try:
+        if not p.is_dir():
+            st = os.lstat(p)
+            return max(st.st_mtime, st.st_ctime) > t
+    except OSError:
+        return True
+    names = {e for e in (cfg("exclude") or []) + (extra_names or []) if "/" not in e and "*" not in e}
+    for dirpath, dirnames, filenames in os.walk(p):
+        try:
+            st = os.lstat(dirpath)
+            if max(st.st_mtime, st.st_ctime) > t:
+                return True
+        except OSError:
+            return True
+        dirnames[:] = [d for d in dirnames if d not in names]
+        for f in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, f))
+            except OSError:
+                continue
+            if max(st.st_mtime, st.st_ctime) > t:
+                return True
+    return False
+
+
 def size_mb(repo: Path) -> int:
     """Mirrorable size (excluded artefacts and oversized files left out), cached for SIZE_TTL_S."""
     cache = _load("sizes.json")
@@ -366,6 +397,12 @@ def run_pass() -> dict:
         _save("status.json", status)
         return {"ok": False, "paused_for": other, "stopped_mid_pass": True}
 
+    synced = status.setdefault("synced", {})    # item -> start of the last pass that synced it
+
+    def unchanged(path: Path, extra: list[str] | None = None) -> bool:
+        last = synced.get(str(path))
+        return bool(last) and started - last < FULL_RESYNC_S and not changed_since(path, last - 2, extra)
+
     for sp in cfg("state_paths") or []:
         p = expand(sp)
         if not p.exists():
@@ -373,6 +410,9 @@ def run_pass() -> dict:
         other = taken_over()
         if other:
             return stop(other)
+        if unchanged(p, list(cfg("state_exclude") or [])):
+            items[str(p)] = {"mode": "state", "ok": True, "skipped": "unchanged"}
+            continue
         src = str(p) + ("/" if p.is_dir() else "")
         ex = excludes() + [x for e in cfg("state_exclude") or [] for x in ("--exclude", e)] if p.is_dir() else []
         if p.is_dir() and str(p) in {str(expand(x)) for x in cfg("snapshot_paths") or []}:
@@ -388,6 +428,8 @@ def run_pass() -> dict:
             src = str(snap) + "/"
         rc, out = rsync(src, dest_path(p) + ("/" if p.is_dir() else ""), ex)
         items[str(p)] = {"mode": "state", "ok": rc == 0, "err": "" if rc == 0 else out}
+        if rc == 0:
+            synced[str(p)] = started
 
     limit = int(cfg("full_repo_max_mb") or 0)
     for repo in repos():
@@ -398,9 +440,13 @@ def run_pass() -> dict:
             mb = size_mb(repo)
             if limit and mb > limit:
                 items[str(repo)] = {**mirror_wip(repo, status), "mb": mb}
+            elif unchanged(repo):
+                items[str(repo)] = {"mode": "full", "ok": True, "mb": mb, "skipped": "unchanged"}
             else:
                 rc, out = rsync(str(repo) + "/", dest_path(repo) + "/", excludes())
                 items[str(repo)] = {"mode": "full", "ok": rc == 0, "mb": mb, "err": "" if rc == 0 else out}
+                if rc == 0:
+                    synced[str(repo)] = started
         except Exception as e:     # one bad repo must not stop the rest
             items[str(repo)] = {"mode": "?", "ok": False, "err": f"{type(e).__name__}: {e}"[:300]}
 

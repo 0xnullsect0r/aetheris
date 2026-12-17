@@ -370,3 +370,36 @@ def test_ssh_moves_to_the_alternate_address_when_the_first_cannot_connect(monkey
     finally:
         mirror._DEST_I = 0
         config.C["mirror"] = old
+
+
+def test_unchanged_items_are_skipped_and_changed_ones_synced(monkeypatch):
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        repo = make_repo(src / "projects/app")
+        other = make_repo(src / "projects/other")
+        assert mirror.run_pass()["ok"]
+
+        def stamp(t):
+            st = mirror._load("status.json")
+            st["synced"] = {k: t for k in st["synced"]}
+            mirror._save("status.json", st)
+        sent = []
+        real = mirror.rsync
+        monkeypatch.setattr(mirror, "rsync", lambda s, d, *a, **k: (sent.append(s), real(s, d, *a, **k))[1])
+        time.sleep(2.5)
+        stamp(time.time())                     # everything was synced just now
+        time.sleep(2.5)
+        assert mirror.run_pass()["ok"] and sent == []            # nothing changed: nothing is sent
+        stamp(time.time())
+        time.sleep(2.5)
+        (repo / "a.txt").unlink()                                # a deletion counts (directory time)
+        assert mirror.run_pass()["ok"]
+        assert [x.rstrip("/") for x in sent] == [str(repo)]      # only the changed repo goes
+        assert not (Path(str(dest) + str(repo)) / "a.txt").exists()
+        st = mirror._load("status.json")                         # and everything at least every FULL_RESYNC_S
+        st["synced"] = {k: v - mirror.FULL_RESYNC_S - 5 for k, v in st["synced"].items()}
+        mirror._save("status.json", st)
+        sent.clear()
+        assert mirror.run_pass()["ok"] and str(other) in [x.rstrip("/") for x in sent]
+    finally:
+        config.C["mirror"] = old
