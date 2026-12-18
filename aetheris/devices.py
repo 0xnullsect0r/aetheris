@@ -1,7 +1,8 @@
 """The brain's `device` tool on top of the device channel (device_hub; the app's docs/protocol.md, "Device channel").
 
 Paired desktops (eDEX-DE sessions) keep a channel open through the app; Aetheris asks them to run a command, open
-a URL or app, or take a screenshot. Policy: exec is never silent. Every request shows an approval card on the device
+a URL or app, drive the eDEX-DE interface (ui: its IPC commands), or take a
+screenshot. Policy: exec is never silent. Every request shows an approval card on the device
 and blocks until the device answers or devices.consent_timeout_s passes; only status approved means it ran ('always
 allow' patterns live on the device, never here). device_hub audit-logs every request and its outcome."""
 from __future__ import annotations
@@ -14,7 +15,7 @@ from . import config
 from .device_hub import DeviceError, hub
 
 log = logging.getLogger("aetheris.devices")
-ACTION = {"exec": "exec", "open": "open_url", "screenshot": "screenshot"}   # tool action -> channel action
+ACTION = {"exec": "exec", "open": "open_url", "ui": "ui", "screenshot": "screenshot"}   # tool action -> channel action
 URL_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)                         # https://…, file:…, mailto:…
 
 
@@ -48,6 +49,8 @@ def describe() -> str:
 def channel_args(action: str, args: dict) -> dict:
     if action == "exec":
         return {"command": args["command"], **({"cwd": args["cwd"]} if args.get("cwd") else {})}
+    if action == "ui":
+        return {"command": args["command"]}
     if action == "open":
         t = args["target"].strip()
         return {"url": t} if URL_RE.match(t) else {"app": t}
@@ -88,6 +91,8 @@ def format_result(res: dict) -> str:
         out, err = str(res.get("output") or ""), str(res.get("stderr") or "")
         return (f"{head}\nexit {res.get('exit_code')}\n{out[-mx:]}"
                 + (f"\n[stderr]\n{err[-mx // 4:]}" if err.strip() else ""))
+    if res.get("action") == "ui":
+        return f"{head}\n{str(res.get('output') or res.get('text') or '(no output)')[-mx:]}"
     if res.get("action") == "screenshot":
         att = str(res.get("attachment") or "")
         if att and _show(name, att):

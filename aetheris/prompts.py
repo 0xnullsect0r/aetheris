@@ -107,8 +107,9 @@ SUNSHINE = """
 
 DEVICES = """
 - Paired desktops (eDEX-DE sessions) appear in context as 'desktop devices'. The `device` tool runs a command,
-  opens a URL or app, or takes a screenshot there. Every action asks {owner} on that desktop first and waits for the
-  answer: say what you are about to do and why, and if it was not allowed or timed out, nothing ran."""
+  opens a URL or app, drives the eDEX-DE interface (ui: its IPC commands) or takes a screenshot there. Every
+  action asks {owner} on that desktop first and waits for the answer: say what you are about to do and why, and
+  if it was not allowed or timed out, nothing ran."""
 
 SELF_EVOLVE = """
 - You are self-evolving: if you need a capability you do not have, or {owner} asks for one, call `self_evolve`

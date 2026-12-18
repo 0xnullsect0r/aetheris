@@ -291,13 +291,15 @@ TOOLS = [
     {'name': 'device',
      'description': (f"Act on {config.possessive(OWNER)} paired desktop devices (eDEX-DE sessions), listed in context "
                      "as 'desktop devices'. action: list (online devices and their capabilities) | exec (run command "
-                     "in a shell on device, cwd optional) | open (target: a URL or an app name) | screenshot (the "
+                     "in a shell on device, cwd optional) | open (target: a URL or an app name) | ui (command: an eDEX-DE IPC "
+                     "command such as 'state' or 'toggle settings', answered with its JSON output; program, power and "
+                     "quit commands are refused on the desktop) | screenshot (the "
                      f"image is shown in the main thread). reason: one line for the approval card. Every action shows a consent card on the device and waits "
                      f"for {OWNER}'s answer (or a timeout): if it was not allowed, nothing ran. Unused fields ''."),
      'strict': True,
      'input_schema': {'type': 'object',
                       'additionalProperties': False,
-                      'properties': {'action': {'type': 'string', 'enum': ['list', 'exec', 'open', 'screenshot']},
+                      'properties': {'action': {'type': 'string', 'enum': ['list', 'exec', 'open', 'ui', 'screenshot']},
                                      'device': {'type': 'string'},
                                      'command': {'type': 'string'},
                                      'cwd': {'type': 'string'},
@@ -462,16 +464,16 @@ def _g_device(i):
     a = i.get("action")
     if a == "list":
         return "device_list", {}
-    if a not in ("exec", "open", "screenshot"):
-        raise ValueError("action must be list|exec|open|screenshot")
+    if a not in ("exec", "open", "ui", "screenshot"):
+        raise ValueError("action must be list|exec|open|ui|screenshot")
     if not (i.get("device") or "").strip():
         raise ValueError(f"device is required for {a} (see action=list)")
-    if a == "exec" and not (i.get("command") or "").strip():
-        raise ValueError("exec needs a command")
+    if a in ("exec", "ui") and not (i.get("command") or "").strip():
+        raise ValueError(f"{a} needs a command")
     if a == "open" and not (i.get("target") or "").strip():
         raise ValueError("open needs a target (URL or app)")
     args = {"exec": {"command": i.get("command") or "", "cwd": i.get("cwd") or ""},
-            "open": {"target": i.get("target") or ""}, "screenshot": {}}[a]
+            "open": {"target": i.get("target") or ""}, "ui": {"command": i.get("command") or ""}, "screenshot": {}}[a]
     return f"device_{a}", {"device": i["device"].strip(), **args, "reason": (i.get("reason") or "")[:500]}
 
 

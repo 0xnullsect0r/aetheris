@@ -66,8 +66,17 @@ def test_grouped_mapping_and_timeline_kind():
     assert devices.channel_args("open", {"target": "https://example.com"}) == {"url": "https://example.com"}
     assert devices.channel_args("open", {"target": "firefox"}) == {"app": "firefox"}
     assert devices.channel_args("exec", {"command": "ls", "cwd": ""}) == {"command": "ls"}
+    assert g({"action": "ui", "device": "desk", "command": "toggle settings"}) == \
+        ("device_ui", {"device": "desk", "command": "toggle settings", "reason": ""})
+    assert devices.channel_args("ui", {"command": "state"}) == {"command": "state"}
+    try:
+        g({"action": "ui", "device": "desk", "command": ""})
+        raise AssertionError("ui without a command")
+    except ValueError:
+        pass
     assert app_stream.brain_kind("device", {"action": "exec"}) == "bash"
     assert app_stream.brain_kind("device", {"action": "screenshot"}) == "tool"
+    assert app_stream.brain_kind("device", {"action": "ui"}) == "tool"
 
 
 def test_nothing_online():
@@ -114,6 +123,28 @@ def test_exec_open_screenshot_through_the_channel():
         out = await asyncio.wait_for(t, 5)
         assert att["id"] in out and "main thread" in out
 
+        # ui is refused while the device doesn't report the cap; with it, it goes down the channel like exec
+        out = await tool("ui", command="state")
+        assert out.startswith("ERROR:") and "didn't report that capability" in out
+        ui_dev = {**DEV, "X-Aetheris-Device-Id": "8", "X-Aetheris-Device-Name": "uidesk",
+                  "X-Aetheris-Device-Caps": DEV["X-Aetheris-Device-Caps"] + " ui"}
+        resp2 = await c.get("/app/v1/device/channel", headers={**H, **ui_dev})
+        hello = await read_event(resp2)
+        assert "ui" in hello["data"]["device"]["actions"]
+        t = asyncio.create_task(tool("ui", device="uidesk", command="toggle settings", reason="open settings"))
+        req = await read_event(resp2)
+        assert req["data"]["action"] == "ui" and req["data"]["args"] == {"command": "toggle settings"}
+        await c.post("/app/v1/device/results", headers={**H, **ui_dev},
+                     json={"rid": req["data"]["rid"], "status": "approved", "output": '{"settings": true}'})
+        out = await asyncio.wait_for(t, 5)
+        assert "approved it" in out and '{"settings": true}' in out
+        t = asyncio.create_task(tool("ui", device="uidesk", command="quit"))
+        req = await read_event(resp2)
+        await c.post("/app/v1/device/results", headers={**H, **ui_dev},
+                     json={"rid": req["data"]["rid"], "status": "error", "error": "quit is refused"})
+        assert (await asyncio.wait_for(t, 5)).startswith("ERROR on uidesk: quit is refused")
+        resp2.close()
+
         t = asyncio.create_task(tool("exec", command="false"))
         await answer(c, resp, status="error", error="shell missing")
         assert (await asyncio.wait_for(t, 5)).startswith("ERROR on desk: shell missing")
@@ -125,6 +156,7 @@ def test_exec_open_screenshot_through_the_channel():
     assert shown and shown[0][0] == "main" and shown[0][2]["attachments"][0]["id"] == att["id"]
     acts = [r["action"] for r in db.q("SELECT action FROM audit ORDER BY id")]
     assert "device.exec" in acts and "device.exec.approved" in acts and "device.exec.denied" in acts
+    assert "device.ui" in acts and "device.ui.approved" in acts and "device.ui.error" in acts
     assert "device.open_url.approved" in acts and "device.screenshot.approved" in acts
 
 
