@@ -129,7 +129,7 @@ def make_app(bot) -> web.Application:
         if not r:
             return web.json_response({"error": "unknown worker"}, status=422)
         try:
-            att = await asyncio.to_thread(attachments.save, data, d.get("name"))
+            att = await asyncio.to_thread(attachments.save, data, d.get("name"), True)   # send_image: images only
         except attachments.AttachmentError as e:
             return web.json_response({"error": str(e)}, status=e.status)
         msg = {"role": "assistant", "text": str(d.get("caption") or "")[:4000], "source": "worker",

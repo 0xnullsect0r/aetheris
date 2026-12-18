@@ -44,7 +44,7 @@ def test_store_sniffs_caps_and_writes_a_sidecar():
     assert attachments.sniff(b"\xff\xd8\xff\xe0") == "image/jpeg"
     for bad in (b"<svg xmlns='http://www.w3.org/2000/svg'/>", b"%PDF-1.7", b""):
         try:
-            attachments.save(bad, "x.png")                                  # a name or header never decides
+            attachments.save(bad, "x.png", images_only=True)                # a name or header never decides
             raise AssertionError("stored a non-image")
         except attachments.AttachmentError as e:
             assert e.status == 415
@@ -82,7 +82,7 @@ def test_upload_and_download_routes():
         assert r.status == 201
         a = (await r.json())["attachment"]
         assert a["name"] == "shot.png" and a["mime"] == "image/png" and a["width"] == 40
-        r = await c.post("/app/v1/attachments", data=b"not an image", headers={**H, "Content-Type": "image/png"})
+        r = await c.post("/app/v1/attachments", data=b"\x00\x01 not an image, not text", headers={**H, "Content-Type": "image/png"})
         assert r.status == 415 and "error" in await r.json()
         big = b"\x89PNG\r\n\x1a\n" + b"0" * (attachments.MAX_BYTES + 10)
         assert (await c.post("/app/v1/attachments", data=big, headers=H)).status == 413
