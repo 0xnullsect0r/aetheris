@@ -138,3 +138,30 @@ def test_document_attachments(tmp_path, monkeypatch):
         a = (await r.json())["attachment"]
         assert a["name"] == "my notes.md" and a["mime"] == "text/markdown"
     with_client(go)
+
+
+def test_ui_action_needs_the_ui_cap_and_scope():
+    """Driving the desktop's interface (eDEX-DE 4.0.1): only with the device's "ui" cap and the "ui" scope."""
+    fresh()
+    dhub.conns.clear()
+    dhub.pending.clear()
+    c = dhub.connect(9, "Laptop", "desktop", ["chat", "status", "notify"], ["ui", "notify", "bogus"])
+    assert c.caps == ["ui", "notify"] and c.actions == ["notify"]
+    try:
+        asyncio.run(dhub.request(9, "ui", {"command": "toggle settings"}))
+        raise AssertionError("should refuse without the ui scope")
+    except DeviceError as e:
+        assert "ui scope" in str(e)
+    dhub.disconnect(c)
+    c = dhub.connect(9, "Laptop", "desktop", ["chat", "status", "notify", "ui"], ["ui"])
+    assert c.actions == ["ui"]
+
+    async def go():
+        t = asyncio.create_task(dhub.request(9, "ui", {"command": "state"}, timeout=10))
+        msg = await asyncio.wait_for(c.queue.get(), 5)
+        assert msg["data"]["action"] == "ui" and msg["data"]["args"] == {"command": "state"}
+        assert dhub.result(9, {"rid": msg["data"]["rid"], "status": "approved", "output": '{"preset":"modern"}'}) == (200, "ok")
+        return await t
+    res = asyncio.run(go())
+    assert res["status"] == "approved" and res["output"] == '{"preset":"modern"}'
+    dhub.disconnect(c)

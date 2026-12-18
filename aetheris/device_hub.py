@@ -7,7 +7,9 @@ result (POST device/results). Nothing runs without that answer: exec is never si
 live on the device, not here.
 
 A request is allowed only when the device reported the capability (caps) AND holds the scope for it:
-    exec, open_url, ui -> exec    screenshot, clipboard -> context        notify -> notify
+    exec, open_url -> exec        screenshot, clipboard -> context        notify -> notify
+    ui -> ui   (drive the desktop's own interface: {"command": "<edex-de ipc command>"}; the device reports the cap
+                only while its owner allows it there, and refuses program, power and quit commands)
 
 For the brain's tools (device_list, device_exec, device_open, device_screenshot):
     hub.online()                                     -> [{id, name, kind, caps, scopes, actions, since}]
@@ -26,10 +28,9 @@ from . import db
 
 log = logging.getLogger("aetheris.device_hub")
 
-ACTIONS = ("exec", "open_url", "ui", "screenshot", "clipboard", "notify")
-# ui = an eDEX-DE IPC command (toggle settings, state, ...): it drives the desktop, so it needs the exec scope
-ACTION_SCOPE = {"exec": "exec", "open_url": "exec", "ui": "exec", "screenshot": "context", "clipboard": "context",
-                "notify": "notify"}
+ACTIONS = ("exec", "open_url", "screenshot", "clipboard", "notify", "ui")
+ACTION_SCOPE = {"exec": "exec", "open_url": "exec", "screenshot": "context", "clipboard": "context",
+                "notify": "notify", "ui": "ui"}
 RESULT_STATUSES = ("approved", "denied", "error")
 DEFAULT_TIMEOUT = 300.0          # the owner may be away from the desktop; the brain's tool waits this long
 MAX_TIMEOUT = 1800.0
@@ -168,10 +169,10 @@ def _summary(action: str, args: dict) -> str:
         return f"run `{str(args.get('command', ''))[:300]}`" + (f" in {args['cwd']}" if args.get("cwd") else "")
     if action == "open_url":
         return f"open {str(args.get('url') or args.get('app') or '')[:300]}"
-    if action == "ui":
-        return f"ui `{str(args.get('command', ''))[:300]}`"
     if action == "notify":
         return f"notice: {str(args.get('title', ''))[:120]}"
+    if action == "ui":
+        return f"interface: {str(args.get('command', ''))[:200]}"
     return action
 
 

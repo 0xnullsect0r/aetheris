@@ -126,8 +126,17 @@ def test_exec_open_screenshot_through_the_channel():
         # ui is refused while the device doesn't report the cap; with it, it goes down the channel like exec
         out = await tool("ui", command="state")
         assert out.startswith("ERROR:") and "didn't report that capability" in out
+        # the cap alone (with exec) is not enough: ui needs its own ui scope
+        no_scope = {**DEV, "X-Aetheris-Device-Id": "9", "X-Aetheris-Device-Name": "noscope",
+                    "X-Aetheris-Device-Caps": DEV["X-Aetheris-Device-Caps"] + " ui"}
+        resp3 = await c.get("/app/v1/device/channel", headers={**H, **no_scope})
+        assert "ui" not in (await read_event(resp3))["data"]["device"]["actions"]
+        out = await tool("ui", device="noscope", command="state")
+        assert out.startswith("ERROR:") and "lacks the ui scope" in out
+        resp3.close()
         ui_dev = {**DEV, "X-Aetheris-Device-Id": "8", "X-Aetheris-Device-Name": "uidesk",
-                  "X-Aetheris-Device-Caps": DEV["X-Aetheris-Device-Caps"] + " ui"}
+                  "X-Aetheris-Device-Caps": DEV["X-Aetheris-Device-Caps"] + " ui",
+                  "X-Aetheris-Device-Scopes": DEV["X-Aetheris-Device-Scopes"] + " ui"}
         resp2 = await c.get("/app/v1/device/channel", headers={**H, **ui_dev})
         hello = await read_event(resp2)
         assert "ui" in hello["data"]["device"]["actions"]
