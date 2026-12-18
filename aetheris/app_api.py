@@ -12,13 +12,14 @@ import time
 
 from aiohttp import web
 
-from . import app_hub, app_stream, attachments, config, db, devices, threads
+from . import app_hub, app_stream, attachments, config, db, threads
 from .app_hub import hub
 
 log = logging.getLogger("aetheris.app")
 
 PREFIX = "/app/v1"
 PING_S = 15.0
+STT_MAX = 10 * 1024 * 1024      # an audio upload for POST stt
 MAX_TEXT = 100_000
 MAIN_WHERE = "Aetheris app"
 
@@ -606,14 +607,112 @@ def add_routes(app: web.Application, bot) -> None:
             hub.unsubscribe(sub)
         return resp
 
+    # ---------------------------------------------------------------- devices (docs/protocol.md, "Device channel")
+    def _device(req: web.Request) -> dict | None:
+        """Who the paired device is, as the web app says (X-Aetheris-Device-*). None without an id."""
+        from urllib.parse import unquote
+        h = req.headers
+        did = h.get("X-Aetheris-Device-Id", "")
+        if not did.isdigit():
+            return None
+        return {"id": int(did), "name": unquote(h.get("X-Aetheris-Device-Name", "") or f"device {did}")[:80],
+                "kind": (h.get("X-Aetheris-Device-Kind") or "android")[:20],
+                "scopes": (h.get("X-Aetheris-Device-Scopes") or "").split(),
+                "caps": (h.get("X-Aetheris-Device-Caps") or "").split()}
+
+    async def device_channel(req: web.Request):
+        from .device_hub import hub as dhub
+        d = _device(req)
+        if d is None:
+            return err(400, "device channel: no device (open it through /api/device/channel)")
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
+                                           "X-Accel-Buffering": "no"})
+        c = dhub.connect(d["id"], d["name"], d["kind"], d["scopes"], d["caps"])
+        try:
+            await resp.prepare(req)
+            await resp.write(sse({"ts": time.time(), "thread": "device", "kind": "hello",
+                                  "data": {"device": c.public(), "ping_s": PING_S}}))
+            while True:
+                try:
+                    msg = await asyncio.wait_for(c.queue.get(), PING_S)
+                except asyncio.TimeoutError:
+                    await resp.write(b": ping\n\n")
+                    continue
+                if msg["kind"] == "_close":
+                    break
+                await resp.write(sse({"ts": time.time(), "thread": "device", "kind": msg["kind"],
+                                      "data": msg["data"]}))
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            dhub.disconnect(c)
+        return resp
+
+    async def device_results(req: web.Request):
+        from .device_hub import hub as dhub
+        d = _device(req)
+        if d is None:
+            return err(400, "no device")
+        b = await body(req)
+        if b is None:
+            return err(422, "JSON object required")
+        status, text = dhub.result(d["id"], b)
+        return web.json_response({"ok": True}) if status == 200 else err(status, text)
+
+    async def devices_online(_req):
+        from .device_hub import hub as dhub
+        return web.json_response({"devices": dhub.online()})
+
+    # ---------------------------------------------------------------- speech to text (docs/protocol.md, "Voice")
+    async def stt(req: web.Request):
+        from . import voice
+        if req.content_length is not None and req.content_length > STT_MAX:
+            return err(413, f"audio too large (at most {STT_MAX} bytes)")
+        data = await read_capped(req, STT_MAX)
+        if data is None:
+            return err(413, f"audio too large (at most {STT_MAX} bytes)")
+        if len(data) < 64:
+            return err(422, "audio required (the raw bytes of an ogg, webm, wav, mp3, m4a or flac file)")
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix="aetheris-stt-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            try:
+                samples = await asyncio.to_thread(voice._decode16k, path)
+            except Exception:
+                return err(415, "couldn't decode that audio")
+            if len(samples) < 1600:
+                return web.json_response({"text": "", "seconds": round(len(samples) / 16000, 2),
+                                          "provider": voice.stt_provider()})
+            try:
+                text = await asyncio.to_thread(voice.transcribe, samples)
+            except Exception as e:
+                log.exception("stt failed")
+                return err(503, f"speech recognition failed: {str(e)[:200]}")
+            if req.query.get("cleanup") in ("1", "true") and text.strip():
+                try:
+                    text = await voice.cleanup(text)
+                except Exception:
+                    log.exception("stt cleanup failed; returning the raw transcript")
+            return web.json_response({"text": text.strip(), "seconds": round(len(samples) / 16000, 2),
+                                      "provider": voice.stt_provider()})
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     async def upload(req: web.Request):
         if req.content_length is not None and req.content_length > attachments.MAX_BYTES:
-            return err(413, f"image too large (at most {attachments.MAX_BYTES} bytes)")
+            return err(413, f"too large (at most {attachments.MAX_BYTES} bytes)")
         data = await read_capped(req, attachments.MAX_BYTES)
         if data is None:
-            return err(413, f"image too large (at most {attachments.MAX_BYTES} bytes)")
+            return err(413, f"too large (at most {attachments.MAX_BYTES} bytes)")
         try:
-            att = await asyncio.to_thread(attachments.save, data, req.headers.get("X-Filename"))
+            from urllib.parse import unquote
+            name = req.headers.get("X-Filename")
+            att = await asyncio.to_thread(attachments.save, data, unquote(name) if name else None)
         except attachments.AttachmentError as e:
             return err(e.status, str(e))
         return web.json_response({"attachment": att}, status=201)
@@ -629,7 +728,10 @@ def add_routes(app: web.Application, bot) -> None:
     async def close_streams(_app):
         for s in list(hub.subs):   # open SSE streams end now instead of holding up shutdown
             hub.drop(s)
-        devices.close_all()
+        from .device_hub import hub as dhub
+        for lst in list(dhub.conns.values()):   # device channels too (the devices reconnect to the new process)
+            for c in lst:
+                c.queue.put_nowait({"kind": "_close", "data": {}})
     app.on_shutdown.append(close_streams)
 
     P = PREFIX
@@ -640,8 +742,9 @@ def add_routes(app: web.Application, bot) -> None:
         web.get(P + "/threads/{tid}/events", events), web.get(P + "/search", search), web.post(P + "/threads/{tid}/messages", messages),
         web.post(P + "/threads/{tid}/control", control), web.post(P + "/questions/{qid}/answer", answer),
         web.post(P + "/tts", tts), web.get(P + "/stream", stream), web.post(P + "/attachments", upload),
-        web.get(P + "/attachments/{aid}", download),
-        web.get(P + "/devices/channel", devices.channel_route), web.post(P + "/devices/results", devices.results_route)])
+        web.get(P + "/device/channel", device_channel), web.post(P + "/device/results", device_results),
+        web.get(P + "/devices", devices_online), web.post(P + "/stt", stt),
+        web.get(P + "/attachments/{aid}", download)])
 
 
 async def read_capped(req: web.Request, cap: int) -> bytes | None:

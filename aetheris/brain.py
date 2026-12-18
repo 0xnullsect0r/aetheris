@@ -292,7 +292,7 @@ TOOLS = [
      'description': (f"Act on {config.possessive(OWNER)} paired desktop devices (eDEX-DE sessions), listed in context "
                      "as 'desktop devices'. action: list (online devices and their capabilities) | exec (run command "
                      "in a shell on device, cwd optional) | open (target: a URL or an app name) | screenshot (the "
-                     f"image is shown in the main thread). Every action shows a consent card on the device and waits "
+                     f"image is shown in the main thread). reason: one line for the approval card. Every action shows a consent card on the device and waits "
                      f"for {OWNER}'s answer (or a timeout): if it was not allowed, nothing ran. Unused fields ''."),
      'strict': True,
      'input_schema': {'type': 'object',
@@ -301,8 +301,9 @@ TOOLS = [
                                      'device': {'type': 'string'},
                                      'command': {'type': 'string'},
                                      'cwd': {'type': 'string'},
-                                     'target': {'type': 'string'}},
-                      'required': ['action', 'device', 'command', 'cwd', 'target']}},
+                                     'target': {'type': 'string'},
+                                     'reason': {'type': 'string'}},
+                      'required': ['action', 'device', 'command', 'cwd', 'target', 'reason']}},
     {"type": "web_search_20260318", "name": "web_search", "max_uses": 3},
 ]
 
@@ -471,7 +472,7 @@ def _g_device(i):
         raise ValueError("open needs a target (URL or app)")
     args = {"exec": {"command": i.get("command") or "", "cwd": i.get("cwd") or ""},
             "open": {"target": i.get("target") or ""}, "screenshot": {}}[a]
-    return f"device_{a}", {"device": i["device"].strip(), **args}
+    return f"device_{a}", {"device": i["device"].strip(), **args, "reason": (i.get("reason") or "")[:500]}
 
 
 GROUPED = {"memory": _g_memory, "workers": _g_workers, "pass": _g_pass, "archive": _g_archive, "device": _g_device}
@@ -1175,7 +1176,9 @@ class Brain:
             return devices.describe()
         if name.startswith("device_"):
             args = {k: v for k, v in inp.items() if k != "device"}
-            return await devices.request(inp["device"], name.removeprefix("device_"), args, origin=f"brain:{key}"[:80])
+            reason = args.pop("reason", "")
+            return await devices.request(inp["device"], name.removeprefix("device_"), args, reason=reason,
+                                         actor="aetheris")
         if name == "sunshine":
             a = inp["action"]
             if a == "api":
