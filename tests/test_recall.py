@@ -9,6 +9,7 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
+from datetime import datetime
 
 _SECRETS = Path(tempfile.mkdtemp()) / "aetheris.env"
 _SECRETS.write_text("DISCORD_TOKEN=plainlookingvalue123\nAETHERIS_API_HOST=192.0.2.40\nPVE_PASSWORD=correct horse battery\n")
@@ -18,7 +19,7 @@ import _setup  # noqa: E402,F401
 
 import numpy as np  # noqa: E402
 
-from aetheris import brain as brain_mod, db, recall, threads, transcripts  # noqa: E402
+from aetheris import brain as brain_mod, config, db, recall, threads, transcripts  # noqa: E402
 
 PASTE = "BEGINPASTE " + " ".join(f"word{i} lorem ipsum dolor" for i in range(700)) + " ENDPASTE"  # ~20 KB
 
@@ -145,7 +146,7 @@ def test_incremental_dedupe_filters():
     assert recall.search_hits("quokka migration", source="transcript")
     assert not recall.search_hits("quokka migration", source="audit")
     # date filters
-    assert recall.search_hits("quokka", since=time.strftime("%Y-%m-%d"))
+    assert recall.search_hits("quokka", since=datetime.now(config.TZ).strftime("%Y-%m-%d"))  # dates are in config.TZ
     assert not recall.search_hits("quokka", until="2001-01-01")
     assert "ERROR" in recall.search("quokka", since="last tuesday")
     # deletion propagates
