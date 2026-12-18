@@ -44,6 +44,7 @@ Each integration is off until you enable it, and its tool is only offered to the
 | Proton Pass | `secrets_vault.provider: proton-pass` | `pass-cli` on the worker host, then `bash deploy/pass-setup.sh` |
 | Community watcher | `community_watch.*` | the bot invited to that server with View Channels + Read Message History |
 | Desktop control for builders | `workers.desktop_mcp.*` | e.g. kwin-mcp plus `deploy/kwin-mcp-aetheris` |
+| Desktop devices (`device` tool) | `devices.*` (on by default; nothing happens until a desktop connects) | the app's device channel: the web server relays `GET /app/v1/devices/channel` (SSE) and `POST /app/v1/devices/results` with the device identity in `x-aetheris-device-*` headers; every action needs the owner's consent on the device |
 | Self-evolution | `self_evolve.*`, `deploy.*` | a git checkout at `self_evolve.repo`, `deploy/self-deploy.sh` |
 | Health monitors | `monitors.sites`, `monitors.disks` | - |
 | ElevenLabs TTS | `voice.tts_provider: elevenlabs`, `voice.elevenlabs.*` | `ELEVENLABS_API_KEY` in `.env` |

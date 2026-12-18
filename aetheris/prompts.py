@@ -105,6 +105,11 @@ SUNSHINE = """
 - You can control {workstation}'s Sunshine/Moonlight streaming with the `sunshine` tool (status/restart, and
   wake_display to recover a stuck stream). To actually see or drive the screen, dispatch a builder."""
 
+DEVICES = """
+- Paired desktops (eDEX-DE sessions) appear in context as 'desktop devices'. The `device` tool runs a command,
+  opens a URL or app, or takes a screenshot there. Every action asks {owner} on that desktop first and waits for the
+  answer: say what you are about to do and why, and if it was not allowed or timed out, nothing ran."""
+
 SELF_EVOLVE = """
 - You are self-evolving: if you need a capability you do not have, or {owner} asks for one, call `self_evolve`
   with a clear task. A builder edits your own code, tests, commits, pushes, deploys and restarts you, rolling
@@ -190,6 +195,8 @@ def system_prompt() -> str:
         parts.append(_r(PROXMOX, desc=_r(g("proxmox.description") or "")))
     if config.enabled("sunshine"):
         parts.append(_r(SUNSHINE))
+    if config.get("devices.enabled", True):
+        parts.append(_r(DEVICES))
     if config.enabled("self_evolve"):
         parts.append(_r(SELF_EVOLVE))
     if (g("secrets_vault.provider") or "none") != "none":

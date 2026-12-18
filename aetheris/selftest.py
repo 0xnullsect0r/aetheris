@@ -16,7 +16,8 @@ Safety rules (enforced here, not by convention):
   send/stop/answer are probed with ids that do not exist, the proactive audit runs with act=False.
 - The live DB is written only by: the throwaway memory and promise probes (rows hard-deleted afterwards) and the
   audit rows every brain tool call writes (that is the tool's own behaviour).
-- Sunshine restart/wake_display, community drain, self_evolve launch and archiving a real thread are never run.
+- Sunshine restart/wake_display, community drain, self_evolve launch, archiving a real thread and any real device
+  request (it would ask the owner for consent on the desktop) are never run.
 
 Statuses: ok | slow (over its threshold) | error | partial (worked but incomplete) | inconsistent (two views of
 the same state disagree) | warn (expected-flaky, e.g. a quiet host is off) | skip.
@@ -228,7 +229,7 @@ class SelfTest:
     async def run(self) -> list[Result]:
         for group in (self.memory, self.workers, self.shell_jobs, self.pass_, self.ssh, self.archive,
                       self.transcripts, self.notify_delivery, self.typing, self.proxmox, self.sunshine,
-                      self.community, self.self_evolve, self.voice, self.proactive, self.promises, self.api_mcp,
+                      self.community, self.device, self.self_evolve, self.voice, self.proactive, self.promises, self.api_mcp,
                       self.service, self.unknown):
             try:
                 await group()
@@ -701,6 +702,16 @@ class SelfTest:
             assert not db.q("SELECT 1 FROM community_reports WHERE status='queued'")
             await self.probe("community", "drain(sandbox, empty)", self.tool("community", action="drain"))
             del cm
+
+    async def device(self):
+        if not config.get("devices.enabled", True):
+            self.results.append(Result("device", "*", "skip", 0, "devices not enabled"))
+            return
+        d = lambda a, dev="": self.tool("device", action=a, device=dev, command="true" if a == "exec" else "",  # noqa
+                                        cwd="", target="")
+        await self.probe("device", "list", d("list"), lambda o: o.splitlines()[0][:80])
+        # never a real request: it would put a consent card on the owner's desktop
+        await self.probe("device", "exec(unknown device)", d("exec", "selftest-no-such-device"), expect_error=True)
 
     async def self_evolve(self):
         if not config.enabled("self_evolve"):

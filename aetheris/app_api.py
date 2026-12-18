@@ -12,7 +12,7 @@ import time
 
 from aiohttp import web
 
-from . import app_hub, app_stream, attachments, config, db, threads
+from . import app_hub, app_stream, attachments, config, db, devices, threads
 from .app_hub import hub
 
 log = logging.getLogger("aetheris.app")
@@ -629,6 +629,7 @@ def add_routes(app: web.Application, bot) -> None:
     async def close_streams(_app):
         for s in list(hub.subs):   # open SSE streams end now instead of holding up shutdown
             hub.drop(s)
+        devices.close_all()
     app.on_shutdown.append(close_streams)
 
     P = PREFIX
@@ -639,7 +640,8 @@ def add_routes(app: web.Application, bot) -> None:
         web.get(P + "/threads/{tid}/events", events), web.get(P + "/search", search), web.post(P + "/threads/{tid}/messages", messages),
         web.post(P + "/threads/{tid}/control", control), web.post(P + "/questions/{qid}/answer", answer),
         web.post(P + "/tts", tts), web.get(P + "/stream", stream), web.post(P + "/attachments", upload),
-        web.get(P + "/attachments/{aid}", download)])
+        web.get(P + "/attachments/{aid}", download),
+        web.get(P + "/devices/channel", devices.channel_route), web.post(P + "/devices/results", devices.results_route)])
 
 
 async def read_capped(req: web.Request, cap: int) -> bytes | None:

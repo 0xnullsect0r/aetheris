@@ -360,6 +360,12 @@ limbo:                             # "no suspended limbo": every open project is
   exempt_projects: []              # never handled by the rule (judged by the brain as before)
   live_urls: {}                    # project -> URL that must answer 2xx/3xx before done counts as verified
 
+devices:                           # paired desktops (eDEX-DE) the brain acts on through the app's device channel
+  enabled: true                    # the device tool and the 'desktop devices' context line
+  consent_timeout_s: 300           # a request with no consent answer from the device by then is withdrawn (nothing ran)
+  output_max_chars: 12000          # exec stdout kept in the tool result (the tail)
+  ping_seconds: 15                 # keep-alive comment on an idle channel
+
 storage:                           # one-time renames when upgrading an older install's database
   legacy_renames:
     tables: {}                     # {old_table: new_table}

@@ -60,7 +60,8 @@ def new_turn() -> str:
 
 
 def brain_kind(name: str, inp: dict | None) -> str:
-    if name in BASH_TOOLS or (name == "pass" and (inp or {}).get("action") == "run"):
+    a = (inp or {}).get("action")
+    if name in BASH_TOOLS or (name == "pass" and a == "run") or (name == "device" and a == "exec"):
         return "bash"
     return "tool"
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import app_stream
 from . import availability as av
-from . import config, db, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
+from . import config, db, devices, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
 log = logging.getLogger("aetheris.brain")
@@ -288,6 +288,21 @@ TOOLS = [
                       'additionalProperties': False,
                       'properties': {'action': {'type': 'string', 'enum': ['status', 'pause', 'resume', 'drain']}},
                       'required': ['action']}},
+    {'name': 'device',
+     'description': (f"Act on {config.possessive(OWNER)} paired desktop devices (eDEX-DE sessions), listed in context "
+                     "as 'desktop devices'. action: list (online devices and their capabilities) | exec (run command "
+                     "in a shell on device, cwd optional) | open (target: a URL or an app name) | screenshot (the "
+                     f"image is shown in the main thread). Every action shows a consent card on the device and waits "
+                     f"for {OWNER}'s answer (or a timeout): if it was not allowed, nothing ran. Unused fields ''."),
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'action': {'type': 'string', 'enum': ['list', 'exec', 'open', 'screenshot']},
+                                     'device': {'type': 'string'},
+                                     'command': {'type': 'string'},
+                                     'cwd': {'type': 'string'},
+                                     'target': {'type': 'string'}},
+                      'required': ['action', 'device', 'command', 'cwd', 'target']}},
     {"type": "web_search_20260318", "name": "web_search", "max_uses": 3},
 ]
 
@@ -301,6 +316,7 @@ def _feature_on(name: str) -> bool:
             "sunshine": lambda: config.enabled("sunshine"),
             "self_evolve": lambda: config.enabled("self_evolve"),
             "community": lambda: config.enabled("community_watch"),
+            "device": lambda: bool(config.get("devices.enabled", True)),
             }.get(name, lambda: True)()
 
 
@@ -441,7 +457,24 @@ COMPACT_SUMMARY_TIMEOUT = 120
 COMPACT_TIMEOUT = 180      # whole background compaction
 COMPACT_BACKOFF = 300      # after a failed compaction, don't retry this key for 5 minutes
 
-GROUPED = {"memory": _g_memory, "workers": _g_workers, "pass": _g_pass, "archive": _g_archive}
+def _g_device(i):
+    a = i.get("action")
+    if a == "list":
+        return "device_list", {}
+    if a not in ("exec", "open", "screenshot"):
+        raise ValueError("action must be list|exec|open|screenshot")
+    if not (i.get("device") or "").strip():
+        raise ValueError(f"device is required for {a} (see action=list)")
+    if a == "exec" and not (i.get("command") or "").strip():
+        raise ValueError("exec needs a command")
+    if a == "open" and not (i.get("target") or "").strip():
+        raise ValueError("open needs a target (URL or app)")
+    args = {"exec": {"command": i.get("command") or "", "cwd": i.get("cwd") or ""},
+            "open": {"target": i.get("target") or ""}, "screenshot": {}}[a]
+    return f"device_{a}", {"device": i["device"].strip(), **args}
+
+
+GROUPED = {"memory": _g_memory, "workers": _g_workers, "pass": _g_pass, "archive": _g_archive, "device": _g_device}
 
 
 COMPACT_NOTICE = "-# Compacting my memory, back in a moment."
@@ -459,7 +492,7 @@ def describe_tool(name: str, inp: dict) -> str:
     """Short human label for a running tool call ('ssh web: systemctl status ...')."""
     inp = inp or {}
     arg = inp.get("host") or inp.get("action") or ""
-    detail = inp.get("command") or inp.get("query") or inp.get("task") or inp.get("path") or ""
+    detail = inp.get("command") or inp.get("query") or inp.get("task") or inp.get("path") or inp.get("target") or ""
     s = name + (f" {arg}" if arg else "") + (f": {' '.join(str(detail).split())[:70]}" if detail else "")
     return s
 
@@ -646,6 +679,7 @@ class Brain:
                 f"availability: {a.line()}\n"
                 f"{llm.budget_line()}\n"
                 f"{_governor_line()}\n"
+                + (f"{devices.context_line()}\n" if config.get("devices.enabled", True) else "") +
                 "memories:\n" + ("\n".join(mem_lines) or "(none)") + "\n"
                 "workers:\n" + ("\n".join(workers) or "(none)") + "\n"
                 "background jobs:\n" + ("\n".join(job_lines) or "(none)") + "\n"
@@ -1137,6 +1171,11 @@ class Brain:
             t = max(5, min(int(inp.get("timeout_seconds") or 120), 1800))
             return await jobs.run("ssh", f"{inp['host']}: {inp['command']}",
                                   ssh_access.run(inp["host"], inp["command"], t), key, t, inp.get("background"))
+        if name == "device_list":
+            return devices.describe()
+        if name.startswith("device_"):
+            args = {k: v for k, v in inp.items() if k != "device"}
+            return await devices.request(inp["device"], name.removeprefix("device_"), args, origin=f"brain:{key}"[:80])
         if name == "sunshine":
             a = inp["action"]
             if a == "api":
