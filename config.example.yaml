@@ -360,6 +360,16 @@ limbo:                             # "no suspended limbo": every open project is
   exempt_projects: []              # never handled by the rule (judged by the brain as before)
   live_urls: {}                    # project -> URL that must answer 2xx/3xx before done counts as verified
 
+home_assistant:                    # the house, through the device tool's ha_* actions (REST API)
+  enabled: false
+  url: ""                          # e.g. https://homeassistant.example.com (tried first)
+  lan_url: ""                      # e.g. http://homeassistant.local:8123 (used when url can't be reached)
+  token_ref: ""                    # pass://<Vault>/<Item>/password: a long-lived token, read at call time on the worker
+                                   # host by `pass-cli run` (needs secrets_vault.provider); never stored or logged here
+  timeout_seconds: 20
+  max_chars: 4000                  # cap on one answer (entity lists are cut; narrow the filter)
+  max_lines: 60
+
 devices:                           # paired desktops (eDEX-DE) the brain acts on through the app's device channel
   enabled: true                    # the device tool and the 'desktop devices' context line
   consent_timeout_s: 300           # a request with no consent answer from the device by then is withdrawn (nothing ran)

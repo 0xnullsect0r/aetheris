@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import app_stream
 from . import availability as av
-from . import config, db, devices, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
+from . import config, db, devices, home, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
 log = logging.getLogger("aetheris.brain")
@@ -291,21 +291,39 @@ TOOLS = [
     {'name': 'device',
      'description': (f"Act on {config.possessive(OWNER)} paired desktop devices (eDEX-DE sessions), listed in context "
                      "as 'desktop devices'. action: list (online devices and their capabilities) | exec (run command "
-                     "in a shell on device, cwd optional) | open (target: a URL or an app name) | ui (command: an eDEX-DE IPC "
-                     "command such as 'state' or 'toggle settings', answered with its JSON output; program, power and "
-                     "quit commands are refused on the desktop) | screenshot (the "
-                     f"image is shown in the main thread). reason: one line for the approval card. Every action shows a consent card on the device and waits "
-                     f"for {OWNER}'s answer (or a timeout): if it was not allowed, nothing ran. Unused fields ''."),
+                     "in a shell on device, cwd optional) | open (target: a URL or an app name) | ui (command: an "
+                     "eDEX-DE IPC command such as 'state' or 'toggle settings', answered with its JSON output; "
+                     "program, power and quit commands are refused on the desktop) | screenshot (the image is shown "
+                     "in the main thread). reason: one line for the approval card. Every desktop action shows a "
+                     f"consent card on the device and waits for {OWNER}'s answer (or a timeout): if it was not "
+                     "allowed, nothing ran."
+                     + (" Home Assistant (the house): ha_summary (plain-text status of the house: use it for 'how's "
+                        "the house' questions) | ha_list (filter '' = areas; 'area=kitchen domain=light name=lamp "
+                        "state=on' = entities; 'devices [area=..]' = devices) | ha_state (entity) | ha_call (service "
+                        "domain.service e.g. light.turn_on, climate.set_temperature, media_player.volume_set, "
+                        "notify.<target>; entity and/or data as a JSON object string) | ha_history (entity; filter "
+                        "'hours=N', default 24: state changes and logbook) | ha_scenes | ha_scene (entity scene.x) | "
+                        "ha_assist (command: text for Home Assistant's Assist). Locks, alarm panels, garage/gate/door "
+                        f"covers and anything that opens, unlocks or disarms are refused unless confirm=true, which you "
+                        f"set only after {OWNER} agreed in chat to that exact action." if home.enabled() else "")
+                     + " Unused fields '' (confirm false)."),
      'strict': True,
      'input_schema': {'type': 'object',
                       'additionalProperties': False,
-                      'properties': {'action': {'type': 'string', 'enum': ['list', 'exec', 'open', 'ui', 'screenshot']},
+                      'properties': {'action': {'type': 'string', 'enum': ['list', 'exec', 'open', 'ui', 'screenshot']
+                                                + (['ha_' + a for a in home.ACTIONS] if home.enabled() else [])},
                                      'device': {'type': 'string'},
                                      'command': {'type': 'string'},
                                      'cwd': {'type': 'string'},
                                      'target': {'type': 'string'},
-                                     'reason': {'type': 'string'}},
-                      'required': ['action', 'device', 'command', 'cwd', 'target', 'reason']}},
+                                     'reason': {'type': 'string'},
+                                     'entity': {'type': 'string'},
+                                     'service': {'type': 'string'},
+                                     'data': {'type': 'string'},
+                                     'filter': {'type': 'string'},
+                                     'confirm': {'type': 'boolean'}},
+                      'required': ['action', 'device', 'command', 'cwd', 'target', 'reason', 'entity', 'service',
+                                   'data', 'filter', 'confirm']}},
     {"type": "web_search_20260318", "name": "web_search", "max_uses": 3},
 ]
 
@@ -319,7 +337,7 @@ def _feature_on(name: str) -> bool:
             "sunshine": lambda: config.enabled("sunshine"),
             "self_evolve": lambda: config.enabled("self_evolve"),
             "community": lambda: config.enabled("community_watch"),
-            "device": lambda: bool(config.get("devices.enabled", True)),
+            "device": lambda: bool(config.get("devices.enabled", True)) or home.enabled(),
             }.get(name, lambda: True)()
 
 
@@ -461,7 +479,11 @@ COMPACT_TIMEOUT = 180      # whole background compaction
 COMPACT_BACKOFF = 300      # after a failed compaction, don't retry this key for 5 minutes
 
 def _g_device(i):
-    a = i.get("action")
+    a = i.get("action") or ""
+    if a.startswith("ha_"):
+        return "home_assistant", {"action": a[3:], "entity": i.get("entity") or "", "service": i.get("service") or "",
+                                  "data": i.get("data") or "", "filter": i.get("filter") or "",
+                                  "text": i.get("command") or "", "confirm": bool(i.get("confirm"))}
     if a == "list":
         return "device_list", {}
     if a not in ("exec", "open", "ui", "screenshot"):
@@ -1174,6 +1196,8 @@ class Brain:
             t = max(5, min(int(inp.get("timeout_seconds") or 120), 1800))
             return await jobs.run("ssh", f"{inp['host']}: {inp['command']}",
                                   ssh_access.run(inp["host"], inp["command"], t), key, t, inp.get("background"))
+        if name == "home_assistant":
+            return await home.call(inp["action"], inp)
         if name == "device_list":
             return devices.describe()
         if name.startswith("device_"):

@@ -111,6 +111,12 @@ DEVICES = """
   action asks {owner} on that desktop first and waits for the answer: say what you are about to do and why, and
   if it was not allowed or timed out, nothing ran."""
 
+HOME = """
+- Home Assistant (the house) is behind the `device` tool's ha_* actions: ha_summary for status questions, ha_list /
+  ha_state to find and read entities, ha_call for services. Locks, alarm panels, garage/gate/door covers and
+  anything that opens, unlocks or disarms need confirm=true: set it only after {owner} agreed in chat to that exact
+  action, never on your own."""
+
 SELF_EVOLVE = """
 - You are self-evolving: if you need a capability you do not have, or {owner} asks for one, call `self_evolve`
   with a clear task. A builder edits your own code, tests, commits, pushes, deploys and restarts you, rolling
@@ -198,6 +204,8 @@ def system_prompt() -> str:
         parts.append(_r(SUNSHINE))
     if config.get("devices.enabled", True):
         parts.append(_r(DEVICES))
+    if g("home_assistant.enabled") and (g("home_assistant.url") or g("home_assistant.lan_url")):
+        parts.append(_r(HOME))
     if config.enabled("self_evolve"):
         parts.append(_r(SELF_EVOLVE))
     if (g("secrets_vault.provider") or "none") != "none":
