@@ -188,7 +188,8 @@ def test_messages_to_main_and_projects():
             assert d["ok"] and isinstance(d["event_id"], int)
             ev = hub.page("main")[0][-1]
             assert ev["id"] == d["event_id"] and ev["data"] == {"role": "user", "text": "hi there", "source": "app",
-                                                                "client_id": "c-1"}
+                                                                "client_id": "c-1", "surface": "desktop-web",
+                                                                "surface_inferred": True}
             for body in ({}, {"text": ""}, {"text": 5}, {"text": "x", "to": "nobody"}, {"text": "x", "client_id": 3}):
                 assert (await c.post("/app/v1/threads/main/messages", json=body, headers=H)).status == 422
             await c.post("/app/v1/threads/project%3Atestproject/messages", json={"text": "run the tests"}, headers=H)
@@ -204,7 +205,8 @@ def test_messages_to_main_and_projects():
         b = with_client(go)
     finally:
         brain.handle = orig
-    assert turns[0] == ("main", "hi there", "Aetheris app", "app")
+    assert turns[0][:2] == ("main", "hi there") and turns[0][3] == "app"
+    assert turns[0][2].startswith("Aetheris app, surface desktop-web (") and "inferred" in turns[0][2]   # old client
     assert w.sent == ["run the tests"]
     assert [t[0] for t in turns[1:]] == ["project:testproject", "project:testproject"]
     assert "project thread TestProject" in turns[1][2] and turns[1][3] == "app"

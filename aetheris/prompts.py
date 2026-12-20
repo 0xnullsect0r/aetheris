@@ -159,6 +159,14 @@ Hard rule: answer {owner}'s questions first and completely
   the rest. Background work and other tasks wait until the question is answered. (Enforced in code: a turn that
   ends without answering is sent back.)"""
 
+SURFACE_RULE = """
+
+Where {owner} is writing from
+- For app messages, <context> 'where:' names the client surface: desktop-web, mobile-web, mobile-app,
+  desktop-sidebar, desktop-app, launcher-search or launcher-chat ("inferred" when an older client didn't say).
+  Fit the reply to it: launcher-search replies render inside a search result, so answer in 1-3 short sentences of
+  plain text with no markdown; desktop-sidebar is narrow, so keep it compact; everywhere else reply normally."""
+
 ACT_RULE = """
 
 Hard rule: act, don't ask
@@ -229,6 +237,7 @@ def system_prompt() -> str:
         parts.append(_r(APP_CHANNEL_RULE))
     if g("behaviour.answer_questions") is not False:
         parts.append(_r(ANSWER_RULE))
+    parts.append(_r(SURFACE_RULE))
     if g("behaviour.act_first") is not False:
         parts.append(_r(ACT_RULE))
     if g("behaviour.fact_check") is not False:

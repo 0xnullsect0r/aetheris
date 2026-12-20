@@ -128,7 +128,8 @@ def test_message_with_attachments_reaches_the_brain_and_the_worker():
             r = await c.post("/app/v1/threads/main/messages", json={"text": "", "attachments": [a["id"]]}, headers=H)
             assert r.status == 202
             ev = hub.page("main")[0][-1]
-            assert ev["data"] == {"role": "user", "text": "", "source": "app", "attachments": [a]}
+            assert ev["data"] == {"role": "user", "text": "", "source": "app", "attachments": [a],
+                              "surface": "desktop-web", "surface_inferred": True}
             for bad in ({"attachments": ["att_0000000000000000"]}, {"attachments": "x"},
                         {"text": "", "attachments": []}, {"text": "x", "attachments": [a["id"]] * 9 + ["y"]}):
                 assert (await c.post("/app/v1/threads/main/messages", json=bad, headers=H)).status == 422

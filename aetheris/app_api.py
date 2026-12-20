@@ -12,7 +12,7 @@ import time
 
 from aiohttp import web
 
-from . import app_hub, app_stream, attachments, config, db, threads
+from . import app_hub, app_stream, attachments, config, db, surface, threads
 from .app_hub import hub
 
 log = logging.getLogger("aetheris.app")
@@ -226,7 +226,13 @@ def _addressed(text: str) -> bool:
     return addressed(text)
 
 
-async def to_project(bot, project: str, text: str, to: str, images: list[str] | None = None) -> str:
+def main_where(surf: str = "", inferred: bool = False) -> str:
+    """The 'where:' of an app message to Aetheris: the app plus the client surface it came from."""
+    return MAIN_WHERE + (f", surface {surface.where(surf, inferred)}" if surf else "")
+
+
+async def to_project(bot, project: str, text: str, to: str, images: list[str] | None = None,
+                     surf: str = "", inferred: bool = False) -> str:
     """A message in a project thread: like writing in its Discord thread (the worker gets it, a pending question
     is answered, a paused project resumes), or to Aetheris with this project as context. images: attachment ids
     (image blocks for the brain or the worker; a pending question's answer can only be text, so it names them)."""
@@ -253,7 +259,7 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
     if to == "aetheris" or _addressed(text) or (w is None and not is_paused(p)):
         tid = threads.thread_for(p)
         key = f"thread:{tid}" if tid else f"project:{p}"
-        where = (f"{MAIN_WHERE}, project thread {title(p)}" + (f" (worker {w.id})" if w else "")
+        where = (f"{main_where(surf, inferred)}, project thread {title(p)}" + (f" (worker {w.id})" if w else "")
                  + "; your reply is shown in that thread")
         return await brain_turn(key, text, where, images)
     with app_hub.origin("app"):
@@ -472,19 +478,25 @@ def add_routes(app: web.Application, bot) -> None:
         cid = d.get("client_id")
         if cid is not None and not isinstance(cid, str):
             return err(422, "client_id must be a string")
+        try:
+            surf, inferred = surface.resolve(d.get("surface"), req.headers)
+        except surface.Invalid as e:
+            return err(422, str(e))
         if bot is None:
             return err(503, "not ready")
         text = txt.strip()
-        data = {"role": "user", "text": text, "source": "app"}
+        data = {"role": "user", "text": text, "source": "app", "surface": surf}
+        if inferred:
+            data["surface_inferred"] = True
         if cid:
             data["client_id"] = cid[:200]
         if ids:
             data["attachments"] = [attachments.public(m) for m in metas]
         ev = hub.emit(t, "message", data)
         if t == "main":
-            _track(bot, brain_turn("main", text, MAIN_WHERE, ids))
+            _track(bot, brain_turn("main", text, main_where(surf, inferred), ids))
         else:
-            _track(bot, to_project(bot, t[8:], text, to, ids))
+            _track(bot, to_project(bot, t[8:], text, to, ids, surf, inferred))
         return web.json_response({"ok": True, "event_id": ev["id"] if ev else None}, status=202)
 
     async def control(req: web.Request):
