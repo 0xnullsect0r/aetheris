@@ -80,7 +80,8 @@ DEFAULTS: dict = {
         "builder_notes": "",           # appended to every builder's system prompt
         # failover: when `host` stops answering, workers move to this standby (it holds an aetheris.mirror copy)
         "standby": {"host": "", "remote_dir": "", "id": "standby", "primary_id": "", "probe_s": 60,
-                    "probe_timeout_s": 45, "fail_after": 3, "failback_after_s": 600, "pull_timeout_s": 3600},
+                    "probe_timeout_s": 45, "fail_after": 3, "failback_after_s": 0, "failback_probes": 2,
+                    "pull_timeout_s": 3600},
         "desktop_mcp": {"enabled": False, "name": "desktop", "command": "", "args": [], "notes": ""},
     },
     "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
@@ -89,6 +90,7 @@ DEFAULTS: dict = {
     # thinking so the app can show it.
     "app": {"retention_days": 90, "stream_thinking": True},
     "behaviour": {
+        "act_first": True,             # hard rule: fix/do it and report after; ask only for money or the irreversible
         "fact_check": True,            # hard rule in the prompt + code: unchecked status claims are sent back to verify
         "fact_check_rule": "",         # optional replacement text for that rule (empty = the built-in one)
         "ack_first": True,             # the first line of a reply says what is about to happen
@@ -162,7 +164,8 @@ DEFAULTS: dict = {
                  "password_file": "~/.config/sunshine/password.txt",
                  "units": ["app-dev.lizardbyte.app.Sunshine", "sunshine"]},
     "secrets_vault": {"provider": "none", "env_file": "~/.config/aetheris/pass.env", "vital_pattern": DEFAULT_VITAL,
-                      "local": False},   # True: pass-cli runs on the brain's host, not the worker host
+                      "local": False,    # True: pass-cli runs on the brain's host, not the worker host
+                      "write_notes": ""},  # how agents write to the vault (told to the brain and every builder)
     "monitors": {"enabled": True, "interval_minutes": 15, "sites": {}, "disks": {}},
     "community_watch": {
         "enabled": False,

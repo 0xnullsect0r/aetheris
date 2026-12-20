@@ -341,7 +341,7 @@ async def _tick_soon(bot) -> None:
         log.exception("post-failover tick failed")
 
 
-FAILBACK_RETRY_S = (900, 1800, 3600, 7200)   # after a failed failback: wait this long before the next try
+FAILBACK_RETRY_S = (60, 120, 300, 600)   # after a failed failback: retry soon (queued work waits on the move)
 
 
 def _signature(text: str) -> str:
@@ -355,7 +355,8 @@ def _failback_failed(bot, text: str, now: float | None = None) -> None:
     """A failed failback goes to the main conversation once per distinct failure: the same error is not repeated
     (it was retried, and reported, every probe: dozens to hundreds of identical events); a different error is
     reported; the episode ends (and a recurrence is reported again) when a failback succeeds or the primary
-    drops again. Retries pause 15, 30, 60, then 120 min; the audit keeps every failure."""
+    drops again. Retries pause 1, 2, 5, then 10 min (work queued for the primary waits on the move); the audit keeps
+    every failure."""
     now = now or time.time()
     st = state()
     n = int(st.get("failback_fails") or 0) + 1
@@ -398,15 +399,17 @@ async def check(bot, manager, now: float | None = None) -> str:
         if st.get("up_since") or st.get("draining") or st.get("failback_sig"):
             # gone again: the standby works on; a failback failure after this is a new episode (reported again)
             db.kv_set(KV, {**st, "up_since": None, "draining": False, "failback_sig": None, "failback_fails": 0,
-                           "failback_next": 0, "up_misses": misses})
+                           "failback_next": 0, "up_misses": misses, "up_count": 0})
         elif misses != st.get("up_misses"):
             db.kv_set(KV, {**st, "up_misses": misses})
         return "on standby, primary down"
     up_since = st.get("up_since") or now
-    if not st.get("up_since") or st.get("up_misses"):
-        db.kv_set(KV, {**st, "up_since": up_since, "up_misses": 0})
-        st = state()
-    if now - up_since < float(scfg("failback_after_s") or 600):
+    up_count = int(st.get("up_count") or 0) + 1
+    db.kv_set(KV, {**st, "up_since": up_since, "up_misses": 0, "up_count": up_count})
+    st = state()
+    # back = answering a couple of probes in a row (not one lucky probe over a flaky link); then move at once, so
+    # the work queued for the primary starts there (it used to wait 10 more minutes)
+    if up_count < int(scfg("failback_probes") or 2) or now - up_since < float(scfg("failback_after_s") or 0):
         return "on standby, primary up (waiting)"
     if now < float(st.get("failback_next") or 0):
         return "on standby, failback backing off"

@@ -79,7 +79,8 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
     probe_s: 60                    # probe interval
     probe_timeout_s: 45            # the first connect over a lossy link can take ~30 s (later probes reuse it)
     fail_after: 3                  # failed probes in a row before failing over
-    failback_after_s: 600          # `host` must answer this long before the work moves back
+    failback_probes: 2             # `host` answering this many probes in a row = back: the work moves back at once
+    failback_after_s: 0            # optional extra wait (s) after it answers before moving back
     pull_timeout_s: 3600           # copying the standby's work back (`python -m aetheris.mirror pull` on `host`)
   desktop_mcp:                     # optional desktop-control MCP server for builders
     enabled: false
@@ -99,6 +100,8 @@ app:                               # the Aetheris app (Android + web): /app/v1/*
   stream_thinking: true            # ask the API for summarized thinking so the app can show it while it streams
 
 behaviour:                         # the generic rules, enforced in code where possible
+  act_first: true                  # hard rule: fix/do it and report afterwards (restart its own service if needed);
+                                   # ask only for money not granted or the truly irreversible
   fact_check: true                 # hard rule: state only what a tool checked this turn; code sends an unchecked
                                    #   status claim ("X is running", "I've sent it") back once to be verified
   fact_check_rule: ""              # optional replacement text for that rule (empty = built-in)
@@ -217,6 +220,8 @@ secrets_vault:                     # the `pass` tool; the assistant never sees s
   local: false                     # true: pass-cli runs on the brain's own host (works when the worker host is down;
                                    # install pass-cli there and put the agent token in env_file, mode 600)
   # vital_pattern: regex of item names that always need your OK (default: banks, identity, email, 2FA, ...)
+  write_notes: ""                  # how agents write to the vault, told to the brain and every builder, e.g.
+                                   # "use ~/.local/bin/pass-cli-writer on the brain host (one vault only)"
 
 monitors:                          # cheap health checks; alert on change
   enabled: true

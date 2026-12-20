@@ -154,13 +154,15 @@ TOOLS = [
         "rule: never state a thread's state from memory or records, run this first) | rename (project + text=new "
         "name: renames the project and its thread) | budget (the weekly Claude usage governor; text = status | "
         "refresh | 'set N%' (the owner's own usage figure) | override [hours] (with project: never throttled) | "
-        "clear-override | queue | clear-queue). cwd: project "
+        "clear-override | queue | clear-queue) | restart_self (text = why: restart your own service to apply a fix; "
+        "it happens once no turn is running, never mid-turn; do it yourself when a fix needs it, don't ask first). "
+        "cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
-                                                             "budget"]},
+                                                             "budget", "restart_self"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
         "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
     {'name': 'run_shell',
@@ -399,6 +401,8 @@ def _g_workers(i):
                                 "thread_id": i.get("thread_id")}
     if a == "verify_threads":
         return "verify_threads", {}
+    if a == "restart_self":
+        return "restart_self", {"reason": (i.get("text") or "").strip() or "the brain restarted itself"}
     if a == "budget":
         return "budget", {"text": i.get("text") or "status", "project": i.get("project")}
     if a == "rename":
@@ -1196,6 +1200,13 @@ class Brain:
             t = max(5, min(int(inp.get("timeout_seconds") or 120), 1800))
             return await jobs.run("ssh", f"{inp['host']}: {inp['command']}",
                                   ssh_access.run(inp["host"], inp["command"], t), key, t, inp.get("background"))
+        if name == "restart_self":
+            if not hasattr(self.bot, "request_restart"):
+                return "ERROR: this service can't restart itself here"
+            r = self.bot.request_restart(f"self: {inp['reason']}"[:300])
+            return ("restart already scheduled" if r.get("already") else "restart scheduled") + (
+                ": it happens as soon as no turn is running (this one included). Tell the owner it is restarting to "
+                "apply the fix; after the restart, check the fix with a tool before calling it working.")
         if name == "home_assistant":
             return await home.call(inp["action"], inp)
         if name == "device_list":

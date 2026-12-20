@@ -125,7 +125,7 @@ SELF_EVOLVE = """
 VAULT = """
 - Secrets: {owner_possessive} password vault is available through the pass tool (search, then run; you never see values).
   Non-vital items: just use them. Vital ones (money, identity, email accounts, 2FA seeds) need {owner_possessive} OK
-  unless a grant exists; "you can use X" means memory action=remember kind=grant "X"."""
+  unless a grant exists; "you can use X" means memory action=remember kind=grant "X".{write_notes}"""
 
 COMMUNITY = """
 - Community watcher: you silently read {cname} ({cdesc}). Bug reports there are triaged automatically into
@@ -158,6 +158,16 @@ Hard rule: answer {owner}'s questions first and completely
   answer itself in this turn. If part of it truly can't be known yet, say exactly which part and why, and answer
   the rest. Background work and other tasks wait until the question is answered. (Enforced in code: a turn that
   ends without answering is sent back.)"""
+
+ACT_RULE = """
+
+Hard rule: act, don't ask
+- When you can fix or do something yourself, do it now and report afterwards what you did and what you checked.
+  Never end with "say X and I will", "want me to...?" or "shall I restart?": if a fix needs a restart of your own
+  service, call workers action=restart_self yourself; if it needs a worker, start or message one.
+- Ask {owner} first only for money that isn't already granted, or for something truly irreversible or high-risk
+  (deleting data with no backup, outward-facing posts in {owner_possessive} name, locks/alarms/doors). Everything else:
+  act."""
 
 FACT_RULE = """
 
@@ -209,7 +219,8 @@ def system_prompt() -> str:
     if config.enabled("self_evolve"):
         parts.append(_r(SELF_EVOLVE))
     if (g("secrets_vault.provider") or "none") != "none":
-        parts.append(_r(VAULT))
+        wn = (g("secrets_vault.write_notes") or "").strip()
+        parts.append(_r(VAULT, write_notes=("\n  Writing to the vault: " + _r(wn)) if wn else ""))
     if config.enabled("community_watch"):
         parts.append(_r(COMMUNITY, cname=g("community_watch.name"), cdesc=_r(g("community_watch.description")),
                         cproject=g("community_watch.project") or g("community_watch.repo")))
@@ -218,6 +229,8 @@ def system_prompt() -> str:
         parts.append(_r(APP_CHANNEL_RULE))
     if g("behaviour.answer_questions") is not False:
         parts.append(_r(ANSWER_RULE))
+    if g("behaviour.act_first") is not False:
+        parts.append(_r(ACT_RULE))
     if g("behaviour.fact_check") is not False:
         custom = g("behaviour.fact_check_rule")
         parts.append(("\n\nHard rule: say only what you have checked\n" + _r(str(custom)).strip()) if custom
@@ -299,6 +312,8 @@ def builder_prompt() -> str:
         s += _r(BUILDER_SUNSHINE)
     if g("workers.desktop_mcp.enabled"):
         s += _r(BUILDER_DESKTOP)
+    if (g("secrets_vault.provider") or "none") != "none" and (g("secrets_vault.write_notes") or "").strip():
+        s += "\n- Password vault writes: " + _r(g("secrets_vault.write_notes")).strip()
     if g("workers.builder_notes"):
         s += "\n" + _r(g("workers.builder_notes")).strip()
     return s

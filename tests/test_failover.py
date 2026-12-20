@@ -59,8 +59,13 @@ class FakeManager:
 RESUMED = []
 
 
-def rig(primary_up, standby_up=True, pull_rc=0):
+PULL_RC: list = []      # set to override the copy-back's exit code mid-test
+
+
+def rig(primary_up, standby_up=True, pull_rc=0, failback_after_s=600):
     calls = []
+    PULL_RC.clear()
+    pull_rc0 = pull_rc
     RESUMED.clear()
 
     async def resume_moved(bot, manager, ids, prompt, delay):
@@ -71,7 +76,7 @@ def rig(primary_up, standby_up=True, pull_rc=0):
     config.WORKER_HOST, config.REMOTE_AETHERIS_DIR = "pc", "/srv/w/aetheris"
     config.C.setdefault("workers", {})["standby"] = {"host": "u@standby", "remote_dir": "/opt/aetheris",
                                                      "id": "standby", "primary_id": "pc", "fail_after": 3,
-                                                     "failback_after_s": 600}
+                                                     "failback_after_s": failback_after_s}
     db.kv_set(failover.KV, {})
     import time as _t
     db.ex("DELETE FROM workers WHERE id IN ('w1','w2')")
@@ -85,6 +90,7 @@ def rig(primary_up, standby_up=True, pull_rc=0):
     async def ssh(target, cmd, timeout=60):
         calls.append((target, cmd))
         if "mirror pull" in cmd:
+            pull_rc = PULL_RC[0] if PULL_RC else pull_rc0
             return pull_rc, '{"ok": true, "replaced": 2, "backup_dir": "/b"}' if pull_rc == 0 else "boom"
         return 0, ""
 
@@ -228,11 +234,11 @@ def test_a_failed_failback_is_reported_once_and_retried_with_growing_pauses():
         up[0] = True
         asyncio.run(failover.check(None, m, t0 + 300))                       # up: wait 10 min
         assert asyncio.run(failover.check(None, m, t0 + 1000)) == "on standby, failback deferred"
-        assert asyncio.run(failover.check(None, m, t0 + 1060)) == "on standby, failback backing off"
-        assert asyncio.run(failover.check(None, m, t0 + 1000 + 901)) == "on standby, failback deferred"
+        assert asyncio.run(failover.check(None, m, t0 + 1030)) == "on standby, failback backing off"
+        assert asyncio.run(failover.check(None, m, t0 + 1065)) == "on standby, failback deferred"
         assert sum("copying the standby's work back" in r for r in reports) == 1   # once, not every probe
         st = failover.state()
-        assert st["failback_fails"] == 2 and st["failback_next"] > t0 + 1901 + 1700  # 15 min, then 30 min
+        assert st["failback_fails"] == 2 and st["failback_next"] >= t0 + 1065 + 119  # 1 min, then 2 min
     finally:
         failover._report = orig
 
@@ -354,3 +360,23 @@ def test_a_flaky_link_does_not_reset_the_primarys_up_time():
         results.append(asyncio.run(failover.check(None, m, t0 + 300 + 60 * i)))
     assert "on standby, primary flaky" in results and "on standby, primary down" not in results
     assert results.index("failed back") == 10        # 10 min after it first answered: no miss reset the clock
+
+
+def test_failback_at_once_when_the_primary_answers_and_quick_retry():
+    """The primary answering two probes in a row is enough: the work moves back at once (queued work starts there),
+    and a failed copy-back is retried within minutes, not after 15-120 min."""
+    up = [False]
+    rig(up, pull_rc=1, failback_after_s=0)
+    m = FakeManager(FakeWorker("w1", "/srv/w/small"))
+    t0 = 3_000_000.0
+    for i in range(3):
+        asyncio.run(failover.check(None, m, t0 + 60 * i))
+    assert failover.on_standby()
+    up[0] = True
+    assert asyncio.run(failover.check(None, m, t0 + 300)) == "on standby, primary up (waiting)"
+    assert asyncio.run(failover.check(None, m, t0 + 360)) == "on standby, failback deferred"   # 2nd probe: moves
+    assert failover.state()["failback_next"] <= t0 + 360 + 60 + 5
+    assert asyncio.run(failover.check(None, m, t0 + 390)) == "on standby, failback backing off"
+    PULL_RC.append(0)                                        # the copy-back works now
+    assert asyncio.run(failover.check(None, m, t0 + 430)) == "failed back"
+    assert not failover.on_standby()
