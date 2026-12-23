@@ -15,7 +15,11 @@ from . import config
 from .device_hub import DeviceError, hub
 
 log = logging.getLogger("aetheris.devices")
-ACTION = {"exec": "exec", "open": "open_url", "ui": "ui", "screenshot": "screenshot"}   # tool action -> channel action
+ACTION = {"exec": "exec", "open": "open_url", "ui": "ui", "screenshot": "screenshot",   # tool action -> channel action
+          "phone": "phone", "voice": "voice"}
+PHONE_ACTIONS = ("timer", "alarm", "call", "text", "open_app", "media", "navigate", "flashlight", "volume", "dnd",
+                 "settings_panel", "read_notifications", "contacts")
+VOICE_ACTIONS = ("end", "open_thread", "ask_unlock")
 URL_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)                         # https://…, file:…, mailto:…
 
 
@@ -27,12 +31,18 @@ def _desktops() -> list[dict]:
     return [d for d in hub.online() if d.get("kind") == "desktop"]
 
 
+def _phones() -> list[dict]:
+    return [d for d in hub.online() if d.get("kind") == "android" and ({"phone", "voice"} & set(d.get("actions", [])))]
+
+
 def context_line() -> str:
-    ds = _desktops()
-    if not ds:
-        return "desktop devices: none online"
-    return "desktop devices (device tool; every action needs the owner's consent on the device): " + "; ".join(
-        f"{d['name']} [{', '.join(d['actions']) or 'nothing allowed'}]" for d in ds)
+    ds, ps = _desktops(), _phones()
+    out = ("desktop devices (device tool; every action needs the owner's consent on the device): " + "; ".join(
+        f"{d['name']} [{', '.join(d['actions']) or 'nothing allowed'}]" for d in ds)) if ds else "desktop devices: none online"
+    if ps:
+        out += ("; phones with the voice assistant (device tool phone/voice actions; calls and texts are confirmed by "
+                "voice on the phone): " + "; ".join(f"{d['name']} [{', '.join(d['actions'])}]" for d in ps))
+    return out
 
 
 def describe() -> str:
@@ -47,6 +57,15 @@ def describe() -> str:
 
 
 def channel_args(action: str, args: dict) -> dict:
+    if action == "phone":
+        import json
+        try:
+            data = json.loads(args.get("data") or "{}")
+        except ValueError:
+            data = {}
+        return {"action": args["command"], **(data if isinstance(data, dict) else {})}
+    if action == "voice":
+        return {"action": args["command"], **({"thread": args["target"]} if args.get("target") else {})}
     if action == "exec":
         return {"command": args["command"], **({"cwd": args["cwd"]} if args.get("cwd") else {})}
     if action == "ui":
@@ -91,6 +110,9 @@ def format_result(res: dict) -> str:
         out, err = str(res.get("output") or ""), str(res.get("stderr") or "")
         return (f"{head}\nexit {res.get('exit_code')}\n{out[-mx:]}"
                 + (f"\n[stderr]\n{err[-mx // 4:]}" if err.strip() else ""))
+    if res.get("action") in ("phone", "voice"):
+        # The phone says what it did (or what Ari answered), in a line it also spoke.
+        return f"{name}: {res.get('output') or 'done'}"
     if res.get("action") == "ui":
         return f"{head}\n{str(res.get('output') or res.get('text') or '(no output)')[-mx:]}"
     if res.get("action") == "screenshot":

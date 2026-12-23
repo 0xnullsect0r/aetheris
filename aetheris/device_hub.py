@@ -28,9 +28,12 @@ from . import db
 
 log = logging.getLogger("aetheris.device_hub")
 
-ACTIONS = ("exec", "open_url", "screenshot", "clipboard", "notify", "ui")
+ACTIONS = ("exec", "open_url", "screenshot", "clipboard", "notify", "ui", "phone", "voice")
 ACTION_SCOPE = {"exec": "exec", "open_url": "exec", "screenshot": "context", "clipboard": "context",
-                "notify": "notify", "ui": "ui"}
+                "notify": "notify", "ui": "ui",
+                # The phone assistant: phone actions (timers, calls, texts, ...) need the owner's "phone" grant;
+                # voice actions only steer the running voice session (end, open a thread, ask to unlock).
+                "phone": "phone", "voice": "chat"}
 RESULT_STATUSES = ("approved", "denied", "error")
 DEFAULT_TIMEOUT = 300.0          # the owner may be away from the desktop; the brain's tool waits this long
 MAX_TIMEOUT = 1800.0
@@ -173,6 +176,9 @@ def _summary(action: str, args: dict) -> str:
         return f"notice: {str(args.get('title', ''))[:120]}"
     if action == "ui":
         return f"interface: {str(args.get('command', ''))[:200]}"
+    if action in ("phone", "voice"):
+        rest = {k: v for k, v in args.items() if k != "action"}
+        return f"{action} {args.get('action', '')} {str(rest)[:200] if rest else ''}".strip()
     return action
 
 
