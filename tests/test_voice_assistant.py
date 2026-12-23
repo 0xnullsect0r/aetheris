@@ -245,7 +245,7 @@ def test_every_assistant_stt_and_tts_call_is_logged(monkeypatch, caplog):
     monkeypatch.setattr(voice, "_decode16k", lambda path: np.zeros(32000, dtype=np.float32))
     monkeypatch.setattr(voice, "STT_API", {**voice.STT_API, "elevenlabs": lambda wav: ""})
     monkeypatch.setattr(voice, "_wav16k", lambda s: b"wav")
-    monkeypatch.setattr(voice, "_elevenlabs_synth", lambda text, voice_id=None, model=None: (np.zeros(2400, np.float32), 24000))
+    monkeypatch.setattr(voice, "_elevenlabs_synth", lambda text, **kw: (np.zeros(2400, np.float32), 24000))
     monkeypatch.setattr(voice.config, "VOICE_ENABLED", True, raising=False)
     caplog.set_level(logging.INFO, logger="aetheris.app")
 
