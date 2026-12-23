@@ -39,6 +39,8 @@ def reset(limbo_rule: bool = False):
 def add(m: Manager, project, status="idle", turns=1, kind="builder", result="did things", busy=False,
         proc=False) -> FW:
     wid = "w" + uuid.uuid4().hex[:4]
+    while db.one("SELECT 1 FROM workers WHERE id=?", wid):   # 4 hex like real ids: avoid a random collision
+        wid = "w" + uuid.uuid4().hex[:4]
     db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns,last_result) "
           "VALUES(?,?,?,?,?,?,?,?,?,?,?)", wid, project, f"/tmp/{project}", kind, str(uuid.uuid4()), 100,
           status, time.time(), "task " + project, turns, result)
