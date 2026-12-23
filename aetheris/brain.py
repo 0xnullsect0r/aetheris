@@ -32,6 +32,14 @@ CLAIM_RX = re.compile(
     r"healthy|up|stopped|merged|pushed|published|released)\b|\bI(?:'ve| have)\s+(?:sent|delivered|restarted|"
     r"resumed|deployed|fixed|unlocked|resolved|checked|verified|confirmed)\b|\bI'm (?:now )?(?:unlocking|restarting|"
     r"deploying|fixing|sending|resuming|rebooting|installing|merging|pushing)\b[^.!?\n]*\bnow\b", re.I)
+VOICE_SESSION_SUFFIX = ":voice"
+
+
+def is_voice(where: str) -> bool:
+    """A turn from the phone's voice assistant (its where: line names the voice-assistant surface)."""
+    return "surface voice-assistant" in (where or "")
+
+
 FACT_CHECK_NUDGE = ("(system fact-check, not from the owner) Your reply states as fact: \"{claim}\", but you ran no "
                     "tool this turn, so it is not checked. Verify it now with your tools (workers action=list, "
                     "job_status, run_shell, ssh...) and answer from what they return, or rewrite the reply to say "
@@ -843,6 +851,8 @@ class Brain:
         return value is "" (nothing more to send). images: attachment ids the owner sent with text (image blocks
         of this turn's user message; history keeps a text stand-in)."""
         app_thread = app_stream.brain_input(key, text, where)   # the app's view of this turn (None: app off)
+        if key == "main" and is_voice(where):
+            return await self._handle_voice(key, text, where, app_thread, on_progress)
         lock = self.locks.setdefault(key, asyncio.Lock())
         self.activity[key] = "waiting for the previous message to finish" if lock.locked() else "thinking"
         # Compaction holds the lock only for its final splice (a DB read+write). If a reply would wait on it,
@@ -877,6 +887,81 @@ class Brain:
                 self.__dict__.get("app_turns", {}).pop(key, None)
                 if self.needs_compact(self._load(key)):
                     self.schedule_compact(key)  # background; never delays this or the next reply
+                self.schedule_precompact(key)
+
+    async def _handle_voice(self, key: str, text: str, where: str, app_thread, on_progress) -> str:
+        """A spoken turn from the phone's voice assistant (surface voice-assistant) comes first: it doesn't wait for
+        whatever main is doing (a long turn, a long tool call, a compaction). It runs at once in main's own side
+        session: the same brain, tools and history (the exchange is mirrored into main's history, and main's session
+        hears about it at its next turn), in a Claude Code session kept small so it starts fast and never compacts
+        in the middle. Main's running turn carries on untouched, so nothing is cancelled half-done."""
+        from . import sub_brain
+        sk = key + VOICE_SESSION_SUFFIX
+        lock = self.locks.setdefault(sk, asyncio.Lock())
+        if not sub_brain.enabled():
+            # The API path has no session to compact and no subscription CLI to start; it still waits for main.
+            async with self.locks.setdefault(key, asyncio.Lock()):
+                return await self._dispatch_turn(key, text, where, on_progress, False, None)
+        t0 = time.time()
+        async with lock:
+            self.inflight[sk] = time.time()
+            self.activity[sk] = "answering by voice"
+            em = app_stream.BrainTurn(key, app_thread, False) if app_thread else None
+            self.__dict__.setdefault("app_turns", {})[sk] = em
+            busy = self.locks.get(key) is not None and self.locks[key].locked()
+            try:
+                from . import governor
+                governor.OWNER.set(True)
+                try:
+                    reply = await sub_brain.turn(self, key, text, where, on_progress, False, session_key=sk, voice=True)
+                except sub_brain.Unavailable as e:
+                    db.audit("aetheris", "voice_fallback", f"{e}"[:300])
+                    log.warning("voice side session unavailable (%s); the normal main turn takes it", e)
+                    self.__dict__.get("app_turns", {}).pop(sk, None)
+                    async with self.locks.setdefault(key, asyncio.Lock()):
+                        self.__dict__.setdefault("app_turns", {})[key] = em
+                        try:
+                            return await self._dispatch_turn(key, text, where, on_progress, False, None)
+                        finally:
+                            self.__dict__.get("app_turns", {}).pop(key, None)
+                except BaseException:
+                    if em:
+                        em.end("interrupted")
+                    raise
+                db.audit("aetheris", "voice_turn", f"{time.time() - t0:.1f} s{', main was busy' if busy else ''}")
+                try:
+                    proactive.capture_promises(self._last_text.get(sk, ""), key, None)
+                except Exception:
+                    log.debug("promise capture failed", exc_info=True)
+                return reply
+            finally:
+                self.inflight.pop(sk, None)
+                self.activity.pop(sk, None)
+                self.__dict__.get("app_turns", {}).pop(sk, None)
+
+    def schedule_precompact(self, key: str, idle_s: float = 20.0) -> None:
+        """After a turn: if main's Claude Code session is near the size where Claude Code compacts it by itself
+        (inside a turn: 60 s of waiting), compact it now in the background, once main has been idle a little."""
+        from . import sub_brain
+        if key != "main" or not sub_brain.needs_precompact(key) or key in self.__dict__.setdefault("_precompacting", set()):
+            return
+        self._precompacting.add(key)
+
+        async def later():
+            try:
+                await asyncio.sleep(idle_s)
+                lock = self.locks.setdefault(key, asyncio.Lock())
+                if lock.locked() or not sub_brain.needs_precompact(key):
+                    return
+                async with lock:
+                    self.activity[key] = "tidying up its memory (compacting)"
+                    try:
+                        await sub_brain.precompact(key)
+                    finally:
+                        self.activity.pop(key, None)
+            finally:
+                self._precompacting.discard(key)
+        asyncio.get_running_loop().create_task(later())
 
     async def _dispatch_turn(self, key, text, where, on_progress, auto_ack, images):
         """brain.backend: subscription runs the turn on the owner's Claude subscription (sub_brain); if it can't

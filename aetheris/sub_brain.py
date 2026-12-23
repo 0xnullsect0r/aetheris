@@ -32,6 +32,12 @@ LIMIT_RX = re.compile(r"usage limit|hit your (?:weekly|session|5-hour|daily)?\s*
 AUTH_RX = re.compile(r"invalid api key|not logged in|please run /login|authentication|oauth|unauthori[sz]ed|\b401\b",
                      re.I)
 MAX_NUDGES = 3          # follow-up guard messages per turn (answer-first, fact-check, echo)
+# A session's context size (tokens) after its last turn, by session key: Claude Code compacts a session by itself
+# near its limit, inside a turn, and that took 60 s of a voice turn (2026-12-22 21:40). Main is compacted ahead of
+# that while idle (PRECOMPACT_TOKENS); the voice session restarts small instead (VOICE_SESSION_TOKENS).
+_context: dict[str, int] = {}
+PRECOMPACT_TOKENS = 120_000
+VOICE_SESSION_TOKENS = 50_000
 SEED_MESSAGES = 14      # mirror messages replayed as context when a new session has to start
 
 
@@ -171,30 +177,34 @@ LOST_SESSION_RX = re.compile(r"No conversation found|session[^.\n]{0,40}not foun
 
 
 async def turn(brain, key: str, text: str, where: str, on_progress=None, auto_ack: bool = False,
-               images: list[str] | None = None) -> str:
+               images: list[str] | None = None, session_key: str | None = None, voice: bool = False) -> str:
     """One brain turn on the subscription. Same contract as Brain._turn: returns the final text ('' if it was
     already sent as progress). images: attachment ids sent with the message (image blocks of the first message).
     Raises Unavailable when the subscription can't serve it. A session Claude Code no longer has (e.g. the CLI
     moved to another host, or its files were cleaned up) is not an outage: the turn reruns at once in a fresh
-    session, seeded from Aetheris's own history."""
+    session, seeded from Aetheris's own history. session_key: the Claude Code session (and app turn) to use, when it
+    isn't the conversation's own (the voice assistant's side session of main); voice: a spoken turn (no answer-first
+    nudge: a spoken reply is short, and every nudge is another round trip the owner waits through)."""
+    sk = session_key or key
     try:
-        return await _turn_once(brain, key, text, where, on_progress, auto_ack, images)
+        return await _turn_once(brain, key, text, where, on_progress, auto_ack, images, sk, voice)
     except Unavailable as e:
-        if not (_sessions().get(key) is None and LOST_SESSION_RX.search(str(e))):
+        if not (_sessions().get(sk) is None and LOST_SESSION_RX.search(str(e))):
             raise
-        db.audit("aetheris", "sub_session_lost", f"{key}: {str(e)[:200]}; rerunning in a fresh session")
-        log.warning("subscription session for %s is gone (%s); fresh session", key, e)
-        return await _turn_once(brain, key, text, where, on_progress, auto_ack, images)
+        db.audit("aetheris", "sub_session_lost", f"{sk}: {str(e)[:200]}; rerunning in a fresh session")
+        log.warning("subscription session for %s is gone (%s); fresh session", sk, e)
+        return await _turn_once(brain, key, text, where, on_progress, auto_ack, images, sk, voice)
 
 
 async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, auto_ack: bool = False,
-                     images: list[str] | None = None) -> str:
+                     images: list[str] | None = None, sk: str | None = None, voice: bool = False) -> str:
     from . import brain as B
     try:
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, tool
     except ImportError as e:
         raise Unavailable(f"claude-agent-sdk not installed: {e}")
-    em = brain.__dict__.get("app_turns", {}).get(key)
+    sk = sk or key
+    em = brain.__dict__.get("app_turns", {}).get(sk)
     evidence: list[str] = []
     checked: set[str] = set()
     tools_used = [0]
@@ -202,7 +212,7 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
     def make(t):
         async def handler(args):
             u = types.SimpleNamespace(name=t["name"], input=dict(args or {}), id=f"sub{time.time_ns()}")
-            brain.activity[key] = B.describe_tool(u.name, u.input)[:200]
+            brain.activity[sk] = B.describe_tool(u.name, u.input)[:200]
             out = await brain._checked_tool(u, key, evidence, checked)
             tools_used[0] += 1
             if not out.startswith("ERROR: not sent. (system fact-check"):
@@ -216,14 +226,15 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
     global _last_tools
     _last_tools = {t.name: t for t in sdk_tools}   # for tests: the handlers the model's tool calls reach
     server = create_sdk_mcp_server(name="aetheris", tools=sdk_tools)
-    sid = _sessions().get(key)
+    sid = _sessions().get(sk)
+    model = (config.get("brain.voice_model") if voice else None) or config.get("brain.subscription_model") or config.BRAIN_MODEL
     opts = ClaudeAgentOptions(
         system_prompt=B.SYSTEM, mcp_servers={"aetheris": server}, tools=["WebSearch", "WebFetch"],
         allowed_tools=["WebSearch", "WebFetch"] + [f"mcp__aetheris__{t['name']}" for t in B.TOOLS if "input_schema" in t],
-        permission_mode="bypassPermissions", model=config.get("brain.subscription_model") or config.BRAIN_MODEL,
+        permission_mode="bypassPermissions", model=model,
         resume=sid, setting_sources=[], cwd=str(config.DATA / "sub-brain"),
         max_turns=int(config.get("models.max_tool_rounds") or 14) * 2, cli_path=_cli_wrapper())
-    prompt = brain.context_block(where) + "\n\n" + (text or "")
+    prompt = brain.context_block(where) + "\n\n" + take_side_notes(brain, key, sk) + (text or "")
     if not sid:
         prompt = _seed(brain, key) + prompt
     first: str | list = prompt
@@ -234,7 +245,7 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         if blocks:
             first = [{"type": "text", "text": prompt},
                      {"type": "text", "text": attachments.note(metas, "; shown below")}] + blocks
-    question = B.asks_question(text) if config.get("behaviour.answer_questions", True) else None
+    question = B.asks_question(text) if config.get("behaviour.answer_questions", True) and not voice else None
     owner_turn = not (text or "").lstrip().startswith("(")
     said: list[str] = []
     sent: set[str] = set()
@@ -275,7 +286,8 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                             log.exception("progress send failed")
             elif n == "ResultMessage":
                 if getattr(msg, "session_id", None):
-                    _set_session(key, msg.session_id)
+                    _set_session(sk, msg.session_id)
+                _note_context(sk, msg)
                 detail = " ".join(str(x) for x in ([msg.result] + list(getattr(msg, "errors", None) or [])) if x)
                 if msg.is_error:
                     if getattr(msg, "api_error_status", None) == 429 or LIMIT_RX.search(detail):
@@ -283,7 +295,7 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                     if AUTH_RX.search(detail):
                         raise Unavailable(f"subscription auth: {detail[:200]}")
                     if LOST_SESSION_RX.search(detail):
-                        _set_session(key, None)
+                        _set_session(sk, None)
                     raise Unavailable(f"subscription turn failed: {msg.subtype} {detail[:200]}")
                 if msg.result and LIMIT_RX.search(msg.result) and len(msg.result) < 300 and not last:
                     raise Unavailable(f"subscription limit: {msg.result[:200]}")
@@ -326,7 +338,7 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
     except Exception as e:   # CLI missing, connection errors: the API path takes over
         msg = f"{type(e).__name__}: {e}"
         if "resume" in msg.lower() or "session" in msg.lower() or LOST_SESSION_RX.search(msg):
-            _set_session(key, None)   # a lost session: the next turn starts a fresh one (seeded from records)
+            _set_session(sk, None)   # a lost session: the next turn starts a fresh one (seeded from records)
         raise Unavailable(msg[:300])
     if key == "main" and not owner_turn and final and B.worker_echo(final):
         db.audit("aetheris", "dm_echo_blocked", f"{key}: reply repeats a worker (subscription)")
@@ -337,10 +349,77 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                                              {"type": "text", "text": text or "(no text)"}]})
     msgs.append({"role": "assistant", "content": [{"type": "text", "text": final or "(no reply)"}]})
     brain._save(key, msgs)
-    brain._last_text[key] = "\n".join(sent | ({final} if final else set()))
+    brain._last_text[sk] = "\n".join(sent | ({final} if final else set()))
+    if sk != key:
+        # The main session didn't see this exchange: it hears about it at its next turn.
+        brain.__dict__.setdefault("side_notes", {}).setdefault(key, []).append(
+            f"[{time.strftime('%H:%M')} by voice] {config.OWNER}: {(text or '')[:500]} / you: {(final or '(no reply)')[:800]}")
+        if _context.get(sk, 0) > int(config.get("brain.voice_session_tokens") or VOICE_SESSION_TOKENS):
+            _set_session(sk, None)      # start the next spoken turn in a fresh, small session (seeded from records)
+            db.audit("aetheris", "voice_session_reset", f"{sk}: {_context.get(sk)} tokens")
     db.audit("aetheris", "sub_turn", f"{key}: {tools_used[0]} tool call(s), session {(_sessions().get(key) or '')[:8]}")
     if em:   # the app shows the reply and closes the turn (as the API path does); without this, app turns
         em.end("done", final)   # ended with no reply and no turn_end; nothing to say = no reply (not "Done.")
     if final and final in sent:
         return ""
     return final or "Done."
+
+
+def _note_context(sk: str, msg) -> None:
+    """The session's context size after this turn: the turn's input tokens per model call (a turn with tool rounds
+    makes several calls, each about the size of the context)."""
+    u = getattr(msg, "usage", None) or {}
+    calls = max(1, int(getattr(msg, "num_turns", 1) or 1))
+    total = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    if total:
+        _context[sk] = total // calls
+
+
+def take_side_notes(brain, key: str, sk: str) -> str:
+    """What was said by voice (in main's side session) since main's own session last ran, once."""
+    if sk != key:
+        return ""
+    notes = brain.__dict__.get("side_notes", {}).pop(key, None)
+    if not notes:
+        return ""
+    return ("<said-by-voice>\n(said in the voice assistant since your last turn here; you answered from a side "
+            "session, so this is news to this conversation)\n" + "\n".join(notes[-20:]) + "\n</said-by-voice>\n\n")
+
+
+def needs_precompact(key: str) -> bool:
+    return enabled() and _context.get(key, 0) > int(config.get("brain.precompact_tokens") or PRECOMPACT_TOKENS) \
+        and bool(_sessions().get(key))
+
+
+async def precompact(key: str, timeout: float = 300) -> bool:
+    """Compact the conversation's Claude Code session now (the caller holds its lock, while idle), so Claude Code
+    doesn't do it by itself in the middle of a turn someone is waiting for."""
+    try:
+        from claude_agent_sdk import ClaudeAgentOptions
+    except ImportError:
+        return False
+    sid = _sessions().get(key)
+    if not sid:
+        return False
+    from . import brain as B
+    opts = ClaudeAgentOptions(system_prompt=B.SYSTEM, permission_mode="bypassPermissions", resume=sid,
+                              model=config.get("brain.subscription_model") or config.BRAIN_MODEL, setting_sources=[],
+                              cwd=str(config.DATA / "sub-brain"), max_turns=1, cli_path=_cli_wrapper())
+    t0 = time.time()
+
+    async def go():
+        async with _client_factory(opts) as client:
+            await client.query("/compact")
+            async for msg in client.receive_response():
+                if type(msg).__name__ == "ResultMessage" and getattr(msg, "session_id", None):
+                    _set_session(key, msg.session_id)
+    try:
+        await asyncio.wait_for(go(), timeout)
+    except Exception as e:
+        log.warning("pre-compaction of %s failed: %s", key, e)
+        db.audit("aetheris", "sub_precompact_failed", f"{key}: {str(e)[:200]}")
+        return False
+    before = _context.pop(key, 0)
+    db.audit("aetheris", "sub_precompact", f"{key}: {before} tokens, {time.time() - t0:.0f} s while idle")
+    log.info("pre-compacted the %s session (%d tokens) in %.0f s", key, before, time.time() - t0)
+    return True
