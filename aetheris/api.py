@@ -69,6 +69,13 @@ def make_app(bot) -> web.Application:
         raise SystemExit("AETHERIS_API_TOKEN is required when the API is not bound to loopback")
     app = web.Application(middlewares=[_auth])
 
+    async def _warm_voice(_app):
+        # The phone assistant's speech model, loaded in the background so its first turn doesn't wait 2–3 s for it.
+        if getattr(config, "VOICE_ENABLED", False):
+            from . import voice
+            asyncio.get_running_loop().run_in_executor(None, voice.warm_assistant)
+    app.on_startup.append(_warm_voice)
+
     async def ask(req: web.Request):
         d = await req.json()
         qid = "q" + secrets.token_hex(3)

@@ -77,6 +77,7 @@ def test_assistant_tts_profile_george_then_kokoro_fallback(monkeypatch):
         assert r.status == 200 and r.headers["X-Aetheris-Voice-Provider"] == "kokoro" and r.headers["X-Aetheris-Voice-Fallback"] == "1"
         assert (await c.post("/app/v1/tts", headers=H, json={"text": "hi", "profile": "radio"})).status == 422
     with_client(go)
+    voice._down.clear()
     assert ("el", "JBFqnCBsd6RMkjVDRZzb", "eleven_flash_v2_5") in calls and ("kokoro", "bm_george") in calls
     # The voice is a runtime setting, not a rebuild.
     voice.set_setting("assistant.voice_id", "otherVoiceId123")
@@ -124,3 +125,69 @@ def test_phone_actions_need_the_phone_grant_voice_needs_chat():
     assert c.actions == ["phone", "voice"]
     assert "phones with the voice assistant" in devices.context_line()
     dhub.disconnect(c)
+
+
+def test_the_name_is_spoken_his_way_per_provider(monkeypatch):
+    fresh()
+    voice._down.clear()
+    said = {}
+    monkeypatch.setattr(voice, "_elevenlabs_synth", lambda text, voice_id=None, model=None: (said.__setitem__("el", text), (np.zeros(10, np.float32), 24000))[1])
+
+    class K:
+        def create(self, text, voice, speed, lang):
+            said["kokoro"] = text
+            return np.zeros(10, np.float32), 24000
+    monkeypatch.setattr(voice, "_kokoro", lambda: K())
+    voice.synth_profile("I'm Aetheris. AETHERIS works.", "assistant")
+    assert said["el"] == "I'm uh-THEER-iss. uh-THEER-iss works."
+    voice.set_setting("assistant.tts_provider", "kokoro")
+    voice.synth_profile("I'm Aetheris.", "assistant")
+    assert said["kokoro"] == "I'm Utheeris."          # espeak: ʌθˈiəɹɪs
+    voice.set_setting("assistant.kokoro_pronounce", "Aetheris=Ah-theer-iss;Sam=Samuel")
+    voice.synth_profile("Aetheris calls Sam, not Samantha.", "assistant")
+    assert said["kokoro"] == "Ah-theer-iss calls Samuel, not Samantha."
+    for k in ("assistant.tts_provider", "assistant.kokoro_pronounce"):
+        voice.set_setting(k, None)
+    assert voice.pronounce("Aetheris", "") == "Aetheris"
+
+
+def test_a_refusing_provider_is_skipped_for_a_while(monkeypatch):
+    fresh()
+    voice._down.clear()
+    calls = []
+
+    def el(text, voice_id=None, model=None):
+        calls.append(text)
+        raise RuntimeError('HTTP 401 from https://api.elevenlabs.io/v1/text-to-speech/x: {"detail":{"status":"detected_unusual_activity"}}')
+
+    class K:
+        def create(self, text, voice, speed, lang):
+            return np.zeros(10, np.float32), 24000
+    monkeypatch.setattr(voice, "_elevenlabs_synth", el)
+    monkeypatch.setattr(voice, "_kokoro", lambda: K())
+    assert voice.synth_profile("one", "assistant")[2] == "kokoro"
+    assert voice.synth_profile("two", "assistant")[2] == "kokoro"
+    assert calls == ["one"]                     # the second turn didn't wait for ElevenLabs again
+    stt = []
+    monkeypatch.setattr(voice, "STT_API", {**voice.STT_API, "elevenlabs": lambda wav: stt.append(1) or "x"})
+    monkeypatch.setattr(voice, "_wav16k", lambda s: b"wav")
+    monkeypatch.setattr(voice, "_local_stt", lambda samples, model=None: f"local {model}")
+    assert voice.transcribe_profile(np.zeros(10, np.float32), "assistant") == ("local base.en", "faster-whisper")
+    assert stt == []                            # ElevenLabs is down for STT too
+    voice._down.clear()
+    assert voice.transcribe_profile(np.zeros(10, np.float32), "assistant") == ("x", "elevenlabs")
+    # A plain error (a timeout) doesn't mark it down.
+    monkeypatch.setattr(voice, "STT_API", {**voice.STT_API, "elevenlabs": lambda wav: (_ for _ in ()).throw(TimeoutError("slow"))})
+    voice.transcribe_profile(np.zeros(10, np.float32), "assistant")
+    assert not voice._is_down("elevenlabs")
+
+
+def test_the_event_stream_opens_with_bytes_at_once():
+    fresh()
+
+    async def go(c, _b):
+        r = await c.get("/app/v1/stream", headers=H)
+        first = await asyncio.wait_for(r.content.readline(), 2)
+        assert first == b": connected\n"
+        r.close()
+    with_client(go)

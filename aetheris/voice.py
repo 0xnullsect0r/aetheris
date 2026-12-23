@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 import tempfile
 import urllib.request
 from functools import lru_cache
@@ -37,11 +38,21 @@ SETTABLE = {"tts_provider": TTS_PROVIDERS, "stt_provider": STT_PROVIDERS, "stt_c
             "deepgram.model": None, "openai.model": None, "language": None, "fallback_local": ("true", "false"),
             # The phone's voice assistant (profile "assistant"): its own voice, so Discord voice is left alone.
             "assistant.tts_provider": TTS_PROVIDERS, "assistant.voice_id": None, "assistant.model": None,
-            "assistant.kokoro_voice": None, "assistant.stt_provider": STT_PROVIDERS}
+            "assistant.kokoro_voice": None, "assistant.stt_provider": STT_PROVIDERS,
+            "assistant.local_stt_model": None, "assistant.pronounce": None, "assistant.kokoro_pronounce": None}
 # The voice assistant's defaults: ElevenLabs "George" (warm British), Flash for low latency; Kokoro bm_george as the
 # fallback so a fallback doesn't sound like a different person; Scribe for speech to text. All runtime-settable.
+# local_stt_model: the assistant's on-VM recogniser (the fallback, or the provider). base.en: 1.4 s for a 3.7 s clip on
+# the VM's 4 vCPUs against small.en's 4.7 s, with the same words. pronounce / kokoro_pronounce: "Word=spoken form"
+# pairs (";"-separated) applied before ElevenLabs / Kokoro speak; the owner says the name "uh-THEER-iss", which
+# espeak (Kokoro's phonemizer) only gets from "Utheeris" (ʌθˈiəɹɪs; "Aetheris" itself reads EE-ther-iss).
 ASSISTANT = {"tts_provider": "elevenlabs", "voice_id": "JBFqnCBsd6RMkjVDRZzb", "model": "eleven_flash_v2_5",
-             "kokoro_voice": "bm_george", "stt_provider": "elevenlabs"}
+             "kokoro_voice": "bm_george", "stt_provider": "elevenlabs", "local_stt_model": "base.en",
+             "pronounce": "Aetheris=uh-THEER-iss", "kokoro_pronounce": "Aetheris=Utheeris"}
+# A provider that refused us (bad key, quota, account disabled) is skipped for this long, so each voice turn doesn't
+# first wait for a call that will fail again.
+DOWN_S = 600
+_down: dict[str, float] = {}
 PROFILES = ("assistant",)
 OVERRIDES_KV = "voice_settings"
 
@@ -76,7 +87,7 @@ def set_setting(key: str, value: str | None) -> str:
             raise ValueError(f"{key} must be one of {'|'.join(allowed)}")
         o[key] = (v.lower() == "true") if allowed == ("true", "false") else (v.lower() if allowed else v)
     db.kv_set(OVERRIDES_KV, o)
-    if key in ("stt_model",):
+    if key in ("stt_model", "assistant.local_stt_model"):
         _whisper.cache_clear()
     return status()
 
@@ -136,10 +147,10 @@ def _kokoro():
     return Kokoro(str(config.MODELS / KOKORO_FILES[0]), str(config.MODELS / KOKORO_FILES[1]))
 
 
-@lru_cache(maxsize=1)
-def _whisper():
+@lru_cache(maxsize=2)
+def _whisper(name: str | None = None):
     from faster_whisper import WhisperModel
-    return WhisperModel(setting("stt_model", config.STT_MODEL), device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4,
+    return WhisperModel(name or setting("stt_model", config.STT_MODEL), device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4,
                         download_root=str(config.MODELS / "whisper"))
 
 
@@ -183,6 +194,31 @@ def _profile(profile: str | None, key: str):
     return setting(f"{profile}.{key}", ASSISTANT[key]) if profile == "assistant" else None
 
 
+def pronounce(text: str, pairs: str | None) -> str:
+    """Apply "Word=spoken form;Other=…" to text before it is spoken (whole words, any case); the text shown stays."""
+    for pair in (pairs or "").split(";"):
+        word, _, said = pair.partition("=")
+        if word.strip() and said.strip():
+            text = re.sub(rf"\b{re.escape(word.strip())}\b", said.strip(), text, flags=re.I)
+    return text
+
+
+def _refused(e: BaseException) -> bool:
+    """An answer that won't change on a retry: auth, payment, quota, a disabled account."""
+    m = str(e)
+    return any(f"HTTP {c} " in m for c in (401, 402, 403, 429)) or "detected_unusual_activity" in m or "quota" in m.lower()
+
+
+def _is_down(provider: str) -> bool:
+    return _down.get(provider, 0) > time.time()
+
+
+def _mark(provider: str, e: BaseException) -> None:
+    if _refused(e):
+        _down[provider] = time.time() + DOWN_S
+        log.warning("%s refused the request; skipping it for %d s", provider, DOWN_S)
+
+
 def synth_profile(text: str, profile: str | None = None):
     """Like synth, for a voice profile. -> (samples, sample rate, the provider that answered). profile None = the
     general voice (as synth); "assistant" = the phone assistant's voice and fallback."""
@@ -196,15 +232,17 @@ def synth_profile(text: str, profile: str | None = None):
                     raise
                 log.exception("elevenlabs tts failed; falling back to kokoro")
         return (*_kokoro_synth(text), "kokoro")
-    if _profile(profile, "tts_provider") == "elevenlabs":
+    if _profile(profile, "tts_provider") == "elevenlabs" and not _is_down("elevenlabs"):
         try:
-            return (*_elevenlabs_synth(text, voice_id=_profile(profile, "voice_id"), model=_profile(profile, "model")),
-                    "elevenlabs")
-        except Exception:
+            return (*_elevenlabs_synth(pronounce(text, _profile(profile, "pronounce")), voice_id=_profile(profile, "voice_id"),
+                                       model=_profile(profile, "model")), "elevenlabs")
+        except Exception as e:
             if not setting("fallback_local", True):
                 raise
+            _mark("elevenlabs", e)
             log.exception("assistant elevenlabs tts failed; falling back to kokoro")
-    return (*_kokoro().create(text, voice=_profile(profile, "kokoro_voice"), speed=1.0, lang="en-gb"), "kokoro")
+    return (*_kokoro().create(pronounce(text, _profile(profile, "kokoro_pronounce")), voice=_profile(profile, "kokoro_voice"),
+                              speed=1.0, lang="en-gb"), "kokoro")
 
 
 def synth(text: str):
@@ -261,8 +299,8 @@ def _decode16k(path: str):
     return np.frombuffer(raw, dtype=np.float32)
 
 
-def _local_stt(samples) -> str:
-    segs, _info = _whisper().transcribe(samples, beam_size=1, vad_filter=True, language=setting("language", "en"))
+def _local_stt(samples, model: str | None = None) -> str:
+    segs, _info = _whisper(model).transcribe(samples, beam_size=1, vad_filter=True, language=setting("language", "en"))
     return " ".join(s.text.strip() for s in segs).strip()
 
 
@@ -332,14 +370,23 @@ def transcribe_profile(samples, profile: str | None = None) -> tuple[str, str]:
     if profile is None:
         return transcribe(samples), stt_provider()
     p = _profile(profile, "stt_provider")
-    if p != "faster-whisper":
+    if p != "faster-whisper" and not _is_down(p):
         try:
             return STT_API[p](_wav16k(samples)), p
-        except Exception:
+        except Exception as e:
             if not setting("fallback_local", True):
                 raise
+            _mark(p, e)
             log.exception("%s stt failed; falling back to faster-whisper", p)
-    return _local_stt(samples), "faster-whisper"
+    return _local_stt(samples, _profile(profile, "local_stt_model")), "faster-whisper"
+
+
+def warm_assistant() -> None:
+    """Load the assistant's local recogniser now (2–3 s), so the first voice turn doesn't wait for it."""
+    try:
+        _whisper(_profile("assistant", "local_stt_model"))
+    except Exception:
+        log.exception("couldn't load the assistant's speech model")
 
 
 def transcribe(samples) -> str:

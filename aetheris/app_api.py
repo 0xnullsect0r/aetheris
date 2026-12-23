@@ -610,6 +610,9 @@ def add_routes(app: web.Application, bot) -> None:
         sub = hub.subscribe()   # before the replay, so nothing falls between replay and live
         try:
             await resp.prepare(req)
+            # Bytes at once: until the first ping (15 s) a proxy may hold the headers back, and the voice assistant
+            # waits for this stream before it sends.
+            await resp.write(b": connected\n\n")
             last = 0
             if since_id is not None:
                 top = hub.max_id()
