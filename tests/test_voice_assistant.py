@@ -54,7 +54,7 @@ def test_assistant_tts_profile_george_then_kokoro_fallback(monkeypatch):
     fresh()
     calls = []
 
-    def el(text, voice_id=None, model=None):
+    def el(text, voice_id=None, model=None, speed=None):
         calls.append(("el", voice_id, model))
         if os.environ.get("_EL_FAIL"):
             raise RuntimeError("quota")
@@ -131,7 +131,7 @@ def test_the_name_is_spoken_his_way_per_provider(monkeypatch):
     fresh()
     voice._down.clear()
     said = {}
-    monkeypatch.setattr(voice, "_elevenlabs_synth", lambda text, voice_id=None, model=None: (said.__setitem__("el", text), (np.zeros(10, np.float32), 24000))[1])
+    monkeypatch.setattr(voice, "_elevenlabs_synth", lambda text, voice_id=None, model=None, speed=None: (said.__setitem__("el", text), (np.zeros(10, np.float32), 24000))[1])
 
     class K:
         def create(self, text, voice, speed, lang):
@@ -156,7 +156,7 @@ def test_a_refusing_provider_is_skipped_for_a_while(monkeypatch):
     voice._down.clear()
     calls = []
 
-    def el(text, voice_id=None, model=None):
+    def el(text, voice_id=None, model=None, speed=None):
         calls.append(text)
         raise RuntimeError('HTTP 401 from https://api.elevenlabs.io/v1/text-to-speech/x: {"detail":{"status":"detected_unusual_activity"}}')
 
@@ -191,3 +191,47 @@ def test_the_event_stream_opens_with_bytes_at_once():
         assert first == b": connected\n"
         r.close()
     with_client(go)
+
+
+def test_assistant_speed_setting_and_clamps():
+    from aetheris import db, voice
+    db.kv_set(voice.OVERRIDES_KV, {})
+    assert voice.assistant_speed("elevenlabs") == 1.12 and voice.assistant_speed("kokoro") == 1.12
+    voice.set_setting("assistant.speed", "1.15")
+    assert voice.assistant_speed("elevenlabs") == 1.15
+    voice.set_setting("assistant.speed", "1.4")
+    assert voice.assistant_speed("elevenlabs") == 1.2 and voice.assistant_speed("kokoro") == 1.4   # per-engine clamp
+    for bad in ("fast", "3"):
+        try:
+            voice.set_setting("assistant.speed", bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    voice.set_setting("assistant.speed", "")                         # 'assistant.speed=' resets it
+    assert voice.assistant_speed("elevenlabs") == 1.12
+    sent = {}
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"\x00\x00" * 10
+
+    def fake_open(req, timeout=0):
+        import json as _j
+        sent.update(_j.loads(req.data))
+        return Resp()
+    import urllib.request
+    real, key = urllib.request.urlopen, voice._key
+    urllib.request.urlopen, voice._key = fake_open, lambda p: "k"
+    try:
+        voice.set_setting("assistant.speed", "1.15")
+        voice.synth_profile("hello", "assistant")
+    finally:
+        urllib.request.urlopen, voice._key = real, key
+        voice.set_setting("assistant.speed", "")
+    assert sent["voice_settings"]["speed"] == 1.15

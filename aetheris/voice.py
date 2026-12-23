@@ -39,7 +39,9 @@ SETTABLE = {"tts_provider": TTS_PROVIDERS, "stt_provider": STT_PROVIDERS, "stt_c
             # The phone's voice assistant (profile "assistant"): its own voice, so Discord voice is left alone.
             "assistant.tts_provider": TTS_PROVIDERS, "assistant.voice_id": None, "assistant.model": None,
             "assistant.kokoro_voice": None, "assistant.stt_provider": STT_PROVIDERS,
-            "assistant.local_stt_model": None, "assistant.pronounce": None, "assistant.kokoro_pronounce": None}
+            "assistant.local_stt_model": None, "assistant.pronounce": None, "assistant.kokoro_pronounce": None,
+            "assistant.speed": None}
+FLOAT_KEYS = {"assistant.speed": (0.5, 2.0)}      # accepted range; each engine clamps further (see assistant_speed)
 # The voice assistant's defaults: ElevenLabs "George" (warm British), Flash for low latency; Kokoro bm_george as the
 # fallback so a fallback doesn't sound like a different person; Scribe for speech to text. All runtime-settable.
 # local_stt_model: the assistant's on-VM recogniser (the fallback, or the provider). base.en: 1.4 s for a 3.7 s clip on
@@ -48,7 +50,10 @@ SETTABLE = {"tts_provider": TTS_PROVIDERS, "stt_provider": STT_PROVIDERS, "stt_c
 # espeak (Kokoro's phonemizer) only gets from "Utheeris" (ʌθˈiəɹɪs; "Aetheris" itself reads EE-ther-iss).
 ASSISTANT = {"tts_provider": "elevenlabs", "voice_id": "JBFqnCBsd6RMkjVDRZzb", "model": "eleven_flash_v2_5",
              "kokoro_voice": "bm_george", "stt_provider": "elevenlabs", "local_stt_model": "base.en",
-             "pronounce": "Aetheris=uh-THEER-iss", "kokoro_pronounce": "Aetheris=Utheeris"}
+             "pronounce": "Aetheris=uh-THEER-iss", "kokoro_pronounce": "Aetheris=Utheeris",
+             # speaking rate: ElevenLabs voice_settings.speed (it accepts 0.7-1.2) and Kokoro's speed (0.7-1.5)
+             "speed": 1.12}
+SPEED_RANGE = {"elevenlabs": (0.7, 1.2), "kokoro": (0.7, 1.5)}
 # A provider that refused us (bad key, quota, account disabled) is skipped for this long, so each voice turn doesn't
 # first wait for a call that will fail again.
 DOWN_S = 600
@@ -83,6 +88,17 @@ def set_setting(key: str, value: str | None) -> str:
     else:
         allowed = SETTABLE[key]
         v = str(value).strip()
+        if key in FLOAT_KEYS:
+            lo, hi = FLOAT_KEYS[key]
+            try:
+                f = float(v)
+            except ValueError:
+                raise ValueError(f"{key} must be a number ({lo}-{hi})") from None
+            if not lo <= f <= hi:
+                raise ValueError(f"{key} must be between {lo} and {hi}")
+            o[key] = f
+            db.kv_set(OVERRIDES_KV, o)
+            return status()
         if allowed and v.lower() not in allowed:
             raise ValueError(f"{key} must be one of {'|'.join(allowed)}")
         o[key] = (v.lower() == "true") if allowed == ("true", "false") else (v.lower() if allowed else v)
@@ -170,7 +186,17 @@ def _kokoro_synth(text: str):
     return _kokoro().create(text, voice=setting("tts_voice", config.TTS_VOICE), speed=1.0, lang="en-gb")
 
 
-def _elevenlabs_synth(text: str, voice_id: str | None = None, model: str | None = None):
+def assistant_speed(engine: str) -> float:
+    """The assistant's speaking rate for one engine, clamped to what that engine accepts."""
+    try:
+        f = float(_profile("assistant", "speed"))
+    except (TypeError, ValueError):
+        f = ASSISTANT["speed"]
+    lo, hi = SPEED_RANGE[engine]
+    return max(lo, min(hi, f))
+
+
+def _elevenlabs_synth(text: str, voice_id: str | None = None, model: str | None = None, speed: float | None = None):
     """ElevenLabs TTS as raw 24 kHz 16-bit mono PCM -> (float32 samples, 24000). voice_id/model: a profile's
     (default: voice.elevenlabs.*)."""
     import json
@@ -182,7 +208,8 @@ def _elevenlabs_synth(text: str, voice_id: str | None = None, model: str | None 
     vid = voice_id or setting("elevenlabs.voice_id")
     body = {"text": text, "model_id": model or setting("elevenlabs.model")}
     vs = {k: v for k, v in (setting("elevenlabs.voice_settings") or {}).items() if v is not None}
-    if vs:
+    if speed is not None:
+        vs["speed"] = speed
         body["voice_settings"] = vs
     raw = _http(f"https://api.elevenlabs.io/v1/text-to-speech/{vid}?output_format=pcm_24000",
                 json.dumps(body).encode(), {"xi-api-key": key, "Content-Type": "application/json",
@@ -235,14 +262,15 @@ def synth_profile(text: str, profile: str | None = None):
     if _profile(profile, "tts_provider") == "elevenlabs" and not _is_down("elevenlabs"):
         try:
             return (*_elevenlabs_synth(pronounce(text, _profile(profile, "pronounce")), voice_id=_profile(profile, "voice_id"),
-                                       model=_profile(profile, "model")), "elevenlabs")
+                                       model=_profile(profile, "model"), speed=assistant_speed("elevenlabs")),
+                    "elevenlabs")
         except Exception as e:
             if not setting("fallback_local", True):
                 raise
             _mark("elevenlabs", e)
             log.exception("assistant elevenlabs tts failed; falling back to kokoro")
     return (*_kokoro().create(pronounce(text, _profile(profile, "kokoro_pronounce")), voice=_profile(profile, "kokoro_voice"),
-                              speed=1.0, lang="en-gb"), "kokoro")
+                              speed=assistant_speed("kokoro"), lang="en-gb"), "kokoro")
 
 
 def synth(text: str):
