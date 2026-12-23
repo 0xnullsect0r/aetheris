@@ -66,7 +66,8 @@ DEFAULTS: dict = {
               "backend": "api",          # subscription = brain turns on the owner's Claude subscription (Agent SDK)
               "fallback_to_api": True,   # subscription unavailable (usage limit, auth) -> the API, within its cap
               "subscription_model": "", "claude_cli": "",
-              "subscription_host": ""},  # run the brain's Claude Code on this ssh host (its subscription login)
+              "subscription_host": "",   # run the brain's Claude Code on this ssh host (its subscription login)
+              "voice_model": "", "voice_session_tokens": 50000, "precompact_tokens": 120000},
     "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},
     "workers": {
         "host": "",                    # ssh alias of the machine that runs Claude Code workers; "" = this one
@@ -189,7 +190,7 @@ DEFAULTS: dict = {
     "selfcheck": {"enabled": True, "hour": 3},
     "verify": {"screenshot_cmd": ""},   # verify_threads: a command on the worker host that screenshots the live
                                         # desktop showing Discord and prints the image path ("" = API check only)
-    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 30},
+    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 10},
     # Continuous copy of the worker host's sessions, repos and state onto a standby host (python -m aetheris.mirror,
     # run on the worker host by deploy/aetheris-mirror.timer). dest: ssh target; dest_root: prefix on the
     # destination ("" = same absolute paths). Repos over full_repo_max_mb are copied as work in progress only.

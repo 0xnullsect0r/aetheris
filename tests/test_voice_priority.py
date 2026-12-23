@@ -41,7 +41,7 @@ def test_a_spoken_turn_doesnt_wait_for_main_and_main_hears_about_it():
     db.kv_set("sub_sessions", {"main": "main-sess"})
     sub_brain._context.clear()
     log = []
-    script = [[AssistantMessage(TextBlock("Hello, Ari.")), result("Hello, Ari.", "voice-sess")]]
+    script = [[AssistantMessage(TextBlock("Hello there.")), result("Hello there.", "voice-sess")]]
     b = make_brain(script, log)
     orig = (sub_brain._client_factory, llm.create)
 
@@ -56,10 +56,10 @@ def test_a_spoken_turn_doesnt_wait_for_main_and_main_hears_about_it():
         out, took = asyncio.run(go())
     finally:
         sub_brain._client_factory, llm.create = orig
-    assert out == "Hello, Ari." and took < 2
+    assert out == "Hello there." and took < 2
     assert log[0][2] is None                                   # its own session, not main's
     assert db.kv_get("sub_sessions") == {"main": "main-sess", "main:voice": "voice-sess"}
-    assert b._load("main")[-1]["content"][0]["text"] == "Hello, Ari."    # mirrored into main's history
+    assert b._load("main")[-1]["content"][0]["text"] == "Hello there."    # mirrored into main's history
     assert db.one("SELECT detail FROM audit WHERE action='voice_turn' ORDER BY id DESC")["detail"].endswith("main was busy")
     # main's own session hears about it, once, at its next turn
     log2 = []

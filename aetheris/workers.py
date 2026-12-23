@@ -319,7 +319,8 @@ class Worker:
             remote = (f"{reap_cmd(self.session_id)}; "
                       f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
                       f"/tmp/aetheris-{self.id}-mcp.json && cd {shlex.quote(self.cwd)} && "
-                      f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} exec "
+                      f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
+                      f"AETHERIS_WORKER_ID={shlex.quote(self.id)} exec "
                       + " ".join(shlex.quote(c) for c in self._cmd()))
             argv, run_cwd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", config.WORKER_HOST, remote], None
         else:

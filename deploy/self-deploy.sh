@@ -17,7 +17,7 @@ cfg() { (cd "$SRC" && "$PY" -m aetheris.config get "$1" 2>/dev/null); }
 VM="${AETHERIS_DEPLOY_TARGET:-$(cfg deploy.target)}"
 API="${AETHERIS_DEPLOY_API_URL:-$(cfg deploy.api_url)}"; API="${API:-http://127.0.0.1:8787}"
 WAIT="${AETHERIS_DEPLOY_WAIT:-$(cfg deploy.wait_seconds)}"; WAIT="${WAIT:-900}"
-WCAP="$(cfg deploy.wait_for_workers_minutes)"; WCAP="${WCAP:-30}"
+WCAP="$(cfg deploy.wait_for_workers_minutes)"; WCAP="${WCAP:-10}"
 # the brain also waits up to WCAP minutes for worker turns: wait at least that long (plus slack) for its restart
 [ "$WAIT" -lt $((WCAP * 60 + 120)) ] && WAIT=$((WCAP * 60 + 120))
 CONF="${AETHERIS_DEPLOY_CONFIG:-$HOME/.config/aetheris/config.yaml}"
@@ -69,8 +69,11 @@ R 'cd ~/aetheris && .venv/bin/python -m aetheris.config check' || echo "[self-de
 # the brain; we never force it. Old builds without /restart: wait on /busy, and an unanswered /busy (frozen
 # event loop, timeout) means busy, never idle.
 curl_api() { R "curl -sk -m5 -H 'X-Aetheris-Token: $TOK' $API$1" 2>/dev/null; }
+# the builder running this deploy is never waited for (its turn can't end while it waits): the brain matches it by
+# AETHERIS_WORKER_ID or by working in this source checkout
+SRC_ABS=$(realpath -m "$SRC")
 before=$(curl_api /health_info)
-r=$(R "curl -sk -m5 -o /dev/null -w '%{http_code}' -X POST -H 'X-Aetheris-Token: $TOK' -H 'Content-Type: application/json' -d '{\"reason\":\"self-deploy\"}' $API/restart" 2>/dev/null)
+r=$(R "curl -sk -m5 -o /dev/null -w '%{http_code}' -X POST -H 'X-Aetheris-Token: $TOK' -H 'Content-Type: application/json' -d '{\"reason\":\"self-deploy\",\"source\":\"$SRC_ABS\",\"exclude_workers\":[\"${AETHERIS_WORKER_ID:-}\"]}' $API/restart" 2>/dev/null)
 if [ "$r" = 200 ]; then
   echo "[self-deploy] restart queued in the brain (runs when idle)"
   waited=0; restarted=

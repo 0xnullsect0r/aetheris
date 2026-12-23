@@ -275,6 +275,9 @@ brain:                             # long conversations: compaction (the full hi
   claude_cli: ""                   # Claude Code CLI to use if the SDK's bundled one is missing ("" = claude on PATH)
   subscription_host: ""            # run the brain's Claude Code on this ssh host, using its existing `claude` login
                                    # (e.g. the worker host); "" = here, with CLAUDE_CODE_OAUTH_TOKEN
+  voice_model: ""                  # model for voice-assistant turns ("" = subscription_model / the brain's model)
+  voice_session_tokens: 50000      # the voice side session starts fresh above this context size (stays fast)
+  precompact_tokens: 120000        # main's subscription session is compacted while idle above this size
 
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns
@@ -287,8 +290,9 @@ deploy:                            # used by deploy/self-deploy.sh
                                    # restarts itself only when no turn/message/compaction is in flight (never
                                    # mid-turn); if it is still busy then, the restart stays queued in the brain.
   unit: aetheris                   # systemd --user unit the brain restarts itself with
-  wait_for_workers_minutes: 30     # the self-restart also waits this long for worker turns in flight (a restart
-                                   # cuts them off); after that only the brain's own turns block it
+  wait_for_workers_minutes: 10     # the self-restart also waits this long for worker turns in flight (a restart
+                                   # cuts them off); after that only the brain's own turns block it. The builder
+                                   # running the deploy is never waited for; /busy lists which turns still hold it
 
 mirror:                            # continuous copy of the worker host's work onto a standby host, so losing the
                                    # worker host loses minutes of work at most. Runs ON THE WORKER HOST:

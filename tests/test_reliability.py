@@ -422,3 +422,31 @@ def test_worker_wait_never_uses_the_whole_restart_window():
         bot_mod.manager.workers.clear()
         bot_mod.manager.workers.update(orig_workers)
         bot_mod.RESTART_CMD, bot_mod.RESTART_IDLE_SECONDS, bot_mod.config.get = orig_cmd, orig_idle, orig_get
+
+
+def test_restart_never_waits_for_the_worker_running_the_deploy():
+    """The deploying builder's turn can't end while it waits for the restart: matched by id or by working in the
+    deployed checkout, it never holds the restart (it used to hold every self-deploy for the whole worker cap)."""
+    from aetheris import bot as botmod
+    from aetheris.workers import manager
+
+    class W:
+        def __init__(self, wid, cwd, busy=True):
+            self.id, self.cwd, self.busy = wid, cwd, busy
+    saved = dict(manager.workers)
+    manager.workers.clear()
+    manager.workers.update({"wdep": W("wdep", "/srv/build/aetheris-src"), "wtil": W("wtil", "~/aetheris-src/"),
+                            "woth": W("woth", "/srv/build/other")})
+    try:
+        dw = botmod.AetherisBot.deploying_workers
+        assert dw("/srv/build/aetheris-src") == {"wdep", "wtil"}
+        assert dw("", ["woth"]) == {"woth"}
+        assert dw("") == set()
+        b = botmod.AetherisBot.__new__(botmod.AetherisBot)
+        b.busy = lambda: {"messages": 0, "turns": {}, "compacting": [], "workers": ["wdep", "woth"]}
+        assert not b.is_idle(workers_too=True, exclude={"wdep"})          # another worker's turn still holds it
+        assert b.is_idle(workers_too=True, exclude={"wdep", "woth"})
+        assert b.is_idle(workers_too=False)
+    finally:
+        manager.workers.clear()
+        manager.workers.update(saved)

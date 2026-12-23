@@ -203,6 +203,8 @@ def make_app(bot) -> web.Application:
         """Deploy gate: in-flight brain turns / owner messages being handled / background compactions."""
         b = bot.busy() if hasattr(bot, "busy") else {"messages": 0, "turns": {}, "compacting": []}
         b["idle"] = not (b["messages"] or b["turns"] or b["compacting"])
+        if hasattr(bot, "restart_wait"):
+            b.update(bot.restart_wait())   # idle covers brain turns only; these say which worker turns still hold it
         return web.json_response(b)
 
     async def restart(req: web.Request):
@@ -213,8 +215,10 @@ def make_app(bot) -> web.Application:
             body = {}
         if not hasattr(bot, "request_restart"):
             return web.json_response({"error": "unsupported"}, status=501)
-        return web.json_response(bot.request_restart(str(body.get("reason") or "deploy"),
-                                                     float(body.get("max_wait") or 6 * 3600)))
+        ex = body.get("exclude_workers") or []
+        return web.json_response(bot.request_restart(
+            str(body.get("reason") or "deploy"), float(body.get("max_wait") or 6 * 3600),
+            source=str(body.get("source") or ""), exclude_workers=[str(x) for x in ex if x] if isinstance(ex, list) else []))
 
     async def health_info(_req):
         from .version import version as _ver

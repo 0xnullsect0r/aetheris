@@ -748,23 +748,55 @@ class AetherisBot(discord.Client, Sink):
                 "workers": [w.id for w in manager.workers.values() if w.busy],   # worker turns in flight
                 "restart_pending": bool(getattr(self, "_restart_task", None) and not self._restart_task.done())}
 
-    def is_idle(self, workers_too: bool = False) -> bool:
-        """No brain turn, owner message or compaction in flight (and, with workers_too, no worker turn: a restart
-        cuts a worker's turn off too, its output during the restart is lost)."""
+    def is_idle(self, workers_too: bool = False, exclude=()) -> bool:
+        """No brain turn, owner message or compaction in flight (and, with workers_too, no worker turn except the
+        excluded ones: a restart cuts a worker's turn off too, its output during the restart is lost)."""
         b = self.busy()
-        return not (b["messages"] or b["turns"] or b["compacting"] or (workers_too and b["workers"]))
+        return not (b["messages"] or b["turns"] or b["compacting"]
+                    or (workers_too and [w for w in b["workers"] if w not in set(exclude)]))
 
-    def request_restart(self, reason: str, max_wait: float = RESTART_MAX_WAIT) -> dict:
+    @staticmethod
+    def deploying_workers(source: str = "", ids=()) -> set[str]:
+        """Busy workers that are running the deploy themselves: by id, or working in the deployed source checkout.
+        They can't finish their turn while they wait for the restart, so a restart must never wait for them."""
+        def norm(p: str) -> str:
+            return (p or "").strip().rstrip("/")
+        src = norm(source)
+        out = {i for i in ids if i}
+        if not src:
+            return out
+        for w in manager.workers.values():
+            c = norm(getattr(w, "cwd", ""))
+            if src and c and (c == src or (c.startswith("~/") and src.endswith(c[1:]))
+                              or (src.startswith("~/") and c.endswith(src[1:]))):
+                out.add(w.id)
+        return out
+
+    def request_restart(self, reason: str, max_wait: float = RESTART_MAX_WAIT, source: str = "",
+                        exclude_workers=()) -> dict:
         """Restart this service once nothing is in flight. The idle check and the restart request happen in the
         same event-loop step (no await between them), so no owner message or brain turn can start in between:
         a deploy can never cut a turn off. Idempotent: a second request joins the pending one."""
         t = getattr(self, "_restart_task", None)
         if t and not t.done():
             return {"scheduled": True, "already": True}
-        self._restart_task = asyncio.create_task(self._restart_when_idle(reason, max_wait))
+        self._restart_info = {"since": time.time(), "source": source, "exclude": list(exclude_workers or ())}
+        self._restart_task = asyncio.create_task(self._restart_when_idle(reason, max_wait, source, exclude_workers))
         return {"scheduled": True, "already": False}
 
-    async def _restart_when_idle(self, reason: str, max_wait: float):
+    def restart_wait(self) -> dict:
+        """For /busy: which worker turns hold a pending restart, and until when at most."""
+        info = getattr(self, "_restart_info", None)
+        t = getattr(self, "_restart_task", None)
+        if not info or not t or t.done():
+            return {}
+        cap = info["since"] + float(config.get("deploy.wait_for_workers_minutes") or 0) * 60
+        skip = self.deploying_workers(info["source"], info["exclude"])
+        holding = [w for w in self.busy()["workers"] if w not in skip] if time.time() < cap else []
+        return {"restart_waits_for_workers": holding, "restart_ignores_workers": sorted(skip),
+                "restart_worker_wait_ends": round(cap)}
+
+    async def _restart_when_idle(self, reason: str, max_wait: float, source: str = "", exclude_workers=()):
         start, idle_since = time.time(), None
         # worker turns may hold the restart for at most HALF of this request's window: a request whose max_wait
         # was <= the worker cap never got a chance to restart at all (live: 'never idle for 3s in 1800s')
@@ -773,7 +805,10 @@ class AetherisBot(discord.Client, Sink):
         while True:
             # worker turns are waited for up to deploy.wait_for_workers_minutes; after that only the brain's own
             # turns block the restart (the workers are resumed afterwards by the proactive loop)
-            if self.is_idle(workers_too=time.time() - start < worker_cap):
+            # the worker running this deploy (by id, or in the deployed checkout) is never waited for: its turn
+            # can't end while it waits for this restart (it held every self-deploy for the whole worker cap)
+            if self.is_idle(workers_too=time.time() - start < worker_cap,
+                            exclude=self.deploying_workers(source, exclude_workers)):
                 idle_since = idle_since or time.time()
                 if time.time() - idle_since >= RESTART_IDLE_SECONDS:
                     # still idle at this instant, and nothing below yields to the loop before systemd stops us
