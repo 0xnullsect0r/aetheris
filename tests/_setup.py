@@ -41,9 +41,20 @@ if not os.environ.get("AETHERIS_TEST_SETUP"):
     (tmp / "config.yaml").write_text(CONFIG)
     os.environ["AETHERIS_CONFIG"] = str(tmp / "config.yaml")
     os.environ["AETHERIS_ENV"] = "/nonexistent"
-    os.environ.setdefault("AETHERIS_DATA", tempfile.mkdtemp())
-    os.environ.setdefault("AETHERIS_ARCHIVE", tempfile.mkdtemp())
-    os.environ.setdefault("AETHERIS_TRANSCRIPTS", tempfile.mkdtemp())
+    made = [tmp]
+    for var in ("AETHERIS_DATA", "AETHERIS_ARCHIVE", "AETHERIS_TRANSCRIPTS"):
+        if not os.environ.get(var):
+            os.environ[var] = tempfile.mkdtemp(prefix="aetheris-test-")
+            made.append(Path(os.environ[var]))
+
+    def _cleanup(paths=tuple(made)):
+        # each test file runs in its own process (scripts/test.sh): without this every run left ~6 MB-0.5 GB of
+        # databases and models in /tmp (a RAM-backed /tmp filled up)
+        import shutil
+        for p in paths:
+            shutil.rmtree(p, ignore_errors=True)
+    import atexit
+    atexit.register(_cleanup)
     os.environ.update(DISCORD_GUILD_ID="1", DISCORD_OWNER_ID="9", AETHERIS_WORKER_HOST="", DISCORD_APP_ID="1234")
     for k in ("AETHERIS_API_HOST", "AETHERIS_WORKER_API_URL", "AETHERIS_REMOTE_DIR", "AETHERIS_IGNORE_CHANNELS"):
         os.environ.pop(k, None)
