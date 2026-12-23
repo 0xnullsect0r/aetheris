@@ -255,3 +255,16 @@ def test_every_assistant_stt_and_tts_call_is_logged(monkeypatch, caplog):
     with_client(go)
     assert "stt assistant: 2.0 s of audio (peak 0.000) by elevenlabs" in caplog.text and "(EMPTY)" in caplog.text
     assert "tts assistant: 5 chars by elevenlabs" in caplog.text
+
+
+def test_an_empty_transcript_of_real_speech_is_retried_locally(monkeypatch):
+    fresh()
+    voice._down.clear()
+    monkeypatch.setattr(voice, "STT_API", {**voice.STT_API, "elevenlabs": lambda wav: ""})
+    monkeypatch.setattr(voice, "_wav16k", lambda s: b"wav")
+    monkeypatch.setattr(voice, "_local_stt", lambda samples, model=None: "hello there testing")
+    loud = (np.sin(np.arange(32000) / 5) * 0.3).astype(np.float32)
+    assert voice.transcribe_profile(loud, "assistant") == ("hello there testing", "faster-whisper")
+    quiet = np.zeros(32000, np.float32)                      # silence: empty is the right answer, no second try
+    monkeypatch.setattr(voice, "_local_stt", lambda samples, model=None: (_ for _ in ()).throw(AssertionError("not called")))
+    assert voice.transcribe_profile(quiet, "assistant") == ("", "elevenlabs")

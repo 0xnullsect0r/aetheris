@@ -13,6 +13,8 @@ import asyncio
 import logging
 import os
 import re
+
+import numpy as np
 import time
 import tempfile
 import urllib.request
@@ -57,6 +59,7 @@ SPEED_RANGE = {"elevenlabs": (0.7, 1.2), "kokoro": (0.7, 1.5)}
 # A provider that refused us (bad key, quota, account disabled) is skipped for this long, so each voice turn doesn't
 # first wait for a call that will fail again.
 DOWN_S = 600
+EMPTY_RETRY_PEAK = 0.05   # a clip this loud has speech in it
 _down: dict[str, float] = {}
 PROFILES = ("assistant",)
 OVERRIDES_KV = "voice_settings"
@@ -400,7 +403,15 @@ def transcribe_profile(samples, profile: str | None = None) -> tuple[str, str]:
     p = _profile(profile, "stt_provider")
     if p != "faster-whisper" and not _is_down(p):
         try:
-            return STT_API[p](_wav16k(samples)), p
+            text = STT_API[p](_wav16k(samples))
+            # A clip with clear speech that comes back empty (Scribe did, 2026-12-23 07:20, peak 0.30): ask the local
+            # recogniser before the owner hears "Sorry, I didn't catch that".
+            if not (text or "").strip() and len(samples) and float(np.max(np.abs(samples))) >= EMPTY_RETRY_PEAK:
+                log.warning("%s stt returned nothing for a clip with speech in it; trying faster-whisper", p)
+                local = _local_stt(samples, _profile(profile, "local_stt_model"))
+                if local.strip():
+                    return local, "faster-whisper"
+            return text, p
         except Exception as e:
             if not setting("fallback_local", True):
                 raise
