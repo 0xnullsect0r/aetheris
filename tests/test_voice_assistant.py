@@ -235,3 +235,23 @@ def test_assistant_speed_setting_and_clamps():
         urllib.request.urlopen, voice._key = real, key
         voice.set_setting("assistant.speed", "")
     assert sent["voice_settings"]["speed"] == 1.15
+
+
+def test_every_assistant_stt_and_tts_call_is_logged(monkeypatch, caplog):
+    """A voice turn that never reached the brain, or came back empty, must be visible in the journal."""
+    import logging
+    fresh()
+    voice._down.clear()
+    monkeypatch.setattr(voice, "_decode16k", lambda path: np.zeros(32000, dtype=np.float32))
+    monkeypatch.setattr(voice, "STT_API", {**voice.STT_API, "elevenlabs": lambda wav: ""})
+    monkeypatch.setattr(voice, "_wav16k", lambda s: b"wav")
+    monkeypatch.setattr(voice, "_elevenlabs_synth", lambda text, voice_id=None, model=None: (np.zeros(2400, np.float32), 24000))
+    monkeypatch.setattr(voice.config, "VOICE_ENABLED", True, raising=False)
+    caplog.set_level(logging.INFO, logger="aetheris.app")
+
+    async def go(c, _b):
+        await c.post("/app/v1/stt?profile=assistant", headers={**H, "Content-Type": "audio/wav"}, data=b"RIFF" + b"\0" * 200)
+        await c.post("/app/v1/tts", headers=H, json={"text": "Okay.", "profile": "assistant"})
+    with_client(go)
+    assert "stt assistant: 2.0 s of audio (peak 0.000) by elevenlabs" in caplog.text and "(EMPTY)" in caplog.text
+    assert "tts assistant: 5 chars by elevenlabs" in caplog.text

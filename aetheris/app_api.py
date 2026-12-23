@@ -582,10 +582,12 @@ def add_routes(app: web.Application, bot) -> None:
         profile = d.get("profile")
         if profile is not None and profile not in voice.PROFILES:
             return err(422, "profile must be one of " + ", ".join(voice.PROFILES))
+        t0 = time.time()
         if profile is None:   # the general voice, exactly as before
             path, used = await voice.tts(d["text"][:5000], "ogg"), voice.tts_provider()
         else:
             path, used = await voice.tts_profile(d["text"][:5000], "ogg", profile)
+        log.info("tts %s: %d chars by %s in %.2f s", profile or "default", len(d["text"]), used, time.time() - t0)
         try:
             data = await asyncio.to_thread(lambda: open(path, "rb").read())
         finally:
@@ -719,14 +721,22 @@ def add_routes(app: web.Application, bot) -> None:
             if profile is not None and profile not in voice.PROFILES:
                 return err(422, "profile must be one of " + ", ".join(voice.PROFILES))
             wanted = voice._profile(profile, "stt_provider") or voice.stt_provider()
+            secs = len(samples) / 16000
+            # The level of what was sent: a near-silent clip (a muted or silenced mic) is visible in the log.
+            import numpy as np
+            peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
             if len(samples) < 1600:
-                return web.json_response({"text": "", "seconds": round(len(samples) / 16000, 2),
+                log.info("stt %s: %.2f s of audio, too short: empty", profile or "default", secs)
+                return web.json_response({"text": "", "seconds": round(secs, 2),
                                           "provider": wanted, "fallback": False})
+            t0 = time.time()
             try:
                 text, used = await asyncio.to_thread(voice.transcribe_profile, samples, profile)
             except Exception as e:
-                log.exception("stt failed")
+                log.exception("stt %s failed after %.2f s (%.1f s of audio)", profile or "default", time.time() - t0, secs)
                 return err(503, f"speech recognition failed: {str(e)[:200]}")
+            log.info("stt %s: %.1f s of audio (peak %.3f) by %s in %.2f s -> %d chars%s", profile or "default", secs, peak,
+                     used, time.time() - t0, len(text.strip()), "" if text.strip() else " (EMPTY)")
             if req.query.get("cleanup") in ("1", "true") and text.strip():
                 try:
                     text = await voice.cleanup(text)
