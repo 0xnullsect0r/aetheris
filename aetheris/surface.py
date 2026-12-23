@@ -14,7 +14,7 @@ SURFACES = {
     "desktop-app": "the full desktop app",
     "launcher-search": "the eDEX Launcher search bar ('Ask Aetheris')",
     "launcher-chat": "the eDEX Launcher chat sheet",
-    "voice-assistant": "the Android voice assistant (Ari is talking; the reply is spoken aloud)",
+    "voice-assistant": "the Android voice assistant (the owner is talking; the reply is spoken aloud)",
 }
 STYLE = {
     "launcher-search": "reply in 1-3 short sentences of plain text, no markdown: it renders inside a search result",
@@ -24,7 +24,7 @@ STYLE = {
                         "for anything long or visual, say you'll open the app and call the device tool's voice "
                         "action open_thread; for phone actions (timers, alarms, calls, texts, apps, media, "
                         "navigation) use the device tool's phone action on this phone: it confirms calls and texts "
-                        "with Ari itself; end a finished conversation with voice action end"),
+                        "with the owner itself; end a finished conversation with voice action end"),
 }
 MOBILE_UA = re.compile(r"Mobi|Android|iPhone|iPad|iPod|Windows Phone|Opera Mini", re.I)
 

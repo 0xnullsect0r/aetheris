@@ -111,7 +111,7 @@ def format_result(res: dict) -> str:
         return (f"{head}\nexit {res.get('exit_code')}\n{out[-mx:]}"
                 + (f"\n[stderr]\n{err[-mx // 4:]}" if err.strip() else ""))
     if res.get("action") in ("phone", "voice"):
-        # The phone says what it did (or what Ari answered), in a line it also spoke.
+        # The phone says what it did (or what the owner answered), in a line it also spoke.
         return f"{name}: {res.get('output') or 'done'}"
     if res.get("action") == "ui":
         return f"{head}\n{str(res.get('output') or res.get('text') or '(no output)')[-mx:]}"

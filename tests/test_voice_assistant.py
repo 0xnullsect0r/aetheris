@@ -111,8 +111,8 @@ def test_device_tool_phone_and_voice_actions():
             pass
     assert devices.channel_args("phone", {"command": "text", "data": '{"contact":"Sam","body":"running late"}'}) == {
         "action": "text", "contact": "Sam", "body": "running late"}
-    assert devices.channel_args("voice", {"command": "open_thread", "target": "project:lapboard"}) == {
-        "action": "open_thread", "thread": "project:lapboard"}
+    assert devices.channel_args("voice", {"command": "open_thread", "target": "project:demo"}) == {
+        "action": "open_thread", "thread": "project:demo"}
 
 
 def test_phone_actions_need_the_phone_grant_voice_needs_chat():
