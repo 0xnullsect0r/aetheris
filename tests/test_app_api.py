@@ -286,7 +286,7 @@ async def read_frames(resp, n, timeout=3.0):
     while len(frames) < n and time.time() < end:
         line = (await asyncio.wait_for(resp.content.readline(), timeout)).decode()
         if line == "\n":
-            if cur:
+            if cur and cur != {"comment": "connected"}:   # the stream's opening bytes
                 frames.append(cur)
             cur = {}
             continue
