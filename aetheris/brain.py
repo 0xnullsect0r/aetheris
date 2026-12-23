@@ -296,7 +296,13 @@ TOOLS = [
                      "in a shell on device, cwd optional) | open (target: a URL or an app name) | ui (command: an "
                      "eDEX-DE IPC command such as 'state' or 'toggle settings', answered with its JSON output; "
                      "program, power and quit commands are refused on the desktop) | screenshot (the image is shown "
-                     "in the main thread). reason: one line for the approval card. Every desktop action shows a "
+                     "in the main thread) | phone (on a phone with the voice assistant: command = timer|alarm|call|text|"
+                     "open_app|media|navigate|flashlight|volume|dnd|settings_panel|read_notifications|contacts, data = "
+                     "a JSON object string of its arguments, e.g. timer {\"seconds\":600,\"label\":\"tea\"}, call "
+                     "{\"contact\":\"Sam\"}, text {\"contact\":\"Sam\",\"body\":\"...\"}, media {\"do\":\"pause\"} or "
+                     "{\"query\":\"...\"}, navigate {\"to\":\"home\"}; the phone confirms calls and texts by voice "
+                     "itself) | voice (the running voice conversation: command end, ask_unlock, or open_thread with "
+                     "target main|project:<name>). reason: one line for the approval card. Every desktop action shows a "
                      f"consent card on the device and waits for {OWNER}'s answer (or a timeout): if it was not "
                      "allowed, nothing ran."
                      + (" Home Assistant (the house): ha_summary (plain-text status of the house: use it for 'how's "
@@ -312,7 +318,8 @@ TOOLS = [
      'strict': True,
      'input_schema': {'type': 'object',
                       'additionalProperties': False,
-                      'properties': {'action': {'type': 'string', 'enum': ['list', 'exec', 'open', 'ui', 'screenshot']
+                      'properties': {'action': {'type': 'string', 'enum': ['list', 'exec', 'open', 'ui', 'screenshot',
+                                                                         'phone', 'voice']
                                                 + (['ha_' + a for a in home.ACTIONS] if home.enabled() else [])},
                                      'device': {'type': 'string'},
                                      'command': {'type': 'string'},
@@ -490,16 +497,24 @@ def _g_device(i):
                                   "text": i.get("command") or "", "confirm": bool(i.get("confirm"))}
     if a == "list":
         return "device_list", {}
-    if a not in ("exec", "open", "ui", "screenshot"):
-        raise ValueError("action must be list|exec|open|ui|screenshot")
+    if a not in ("exec", "open", "ui", "screenshot", "phone", "voice"):
+        raise ValueError("action must be list|exec|open|ui|screenshot|phone|voice")
     if not (i.get("device") or "").strip():
         raise ValueError(f"device is required for {a} (see action=list)")
+    if a == "phone" and (i.get("command") or "").strip() not in devices.PHONE_ACTIONS:
+        raise ValueError("phone needs command one of " + "|".join(devices.PHONE_ACTIONS))
+    if a == "voice" and (i.get("command") or "").strip() not in devices.VOICE_ACTIONS:
+        raise ValueError("voice needs command one of " + "|".join(devices.VOICE_ACTIONS))
+    if a == "voice" and i.get("command") == "open_thread" and not (i.get("target") or "").strip():
+        raise ValueError("voice open_thread needs target: main or project:<name>")
     if a in ("exec", "ui") and not (i.get("command") or "").strip():
         raise ValueError(f"{a} needs a command")
     if a == "open" and not (i.get("target") or "").strip():
         raise ValueError("open needs a target (URL or app)")
     args = {"exec": {"command": i.get("command") or "", "cwd": i.get("cwd") or ""},
-            "open": {"target": i.get("target") or ""}, "ui": {"command": i.get("command") or ""}, "screenshot": {}}[a]
+            "open": {"target": i.get("target") or ""}, "ui": {"command": i.get("command") or ""}, "screenshot": {},
+            "phone": {"command": (i.get("command") or "").strip(), "data": i.get("data") or ""},
+            "voice": {"command": (i.get("command") or "").strip(), "target": (i.get("target") or "").strip()}}[a]
     return f"device_{a}", {"device": i["device"].strip(), **args, "reason": (i.get("reason") or "")[:500]}
 
 

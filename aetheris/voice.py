@@ -34,7 +34,15 @@ KEY_ENV = {"elevenlabs": "ELEVENLABS_API_KEY", "deepgram": "DEEPGRAM_API_KEY", "
 SETTABLE = {"tts_provider": TTS_PROVIDERS, "stt_provider": STT_PROVIDERS, "stt_cleanup": ("true", "false"),
             "tts_voice": None, "stt_model": None, "elevenlabs.voice_id": None, "elevenlabs.model": None,
             "elevenlabs.stt_model": None,
-            "deepgram.model": None, "openai.model": None, "language": None, "fallback_local": ("true", "false")}
+            "deepgram.model": None, "openai.model": None, "language": None, "fallback_local": ("true", "false"),
+            # The phone's voice assistant (profile "assistant"): its own voice, so Discord voice is left alone.
+            "assistant.tts_provider": TTS_PROVIDERS, "assistant.voice_id": None, "assistant.model": None,
+            "assistant.kokoro_voice": None, "assistant.stt_provider": STT_PROVIDERS}
+# The voice assistant's defaults: ElevenLabs "George" (warm British), Flash for low latency; Kokoro bm_george as the
+# fallback so a fallback doesn't sound like a different person; Scribe for speech to text. All runtime-settable.
+ASSISTANT = {"tts_provider": "elevenlabs", "voice_id": "JBFqnCBsd6RMkjVDRZzb", "model": "eleven_flash_v2_5",
+             "kokoro_voice": "bm_george", "stt_provider": "elevenlabs"}
+PROFILES = ("assistant",)
 OVERRIDES_KV = "voice_settings"
 
 
@@ -151,16 +159,17 @@ def _kokoro_synth(text: str):
     return _kokoro().create(text, voice=setting("tts_voice", config.TTS_VOICE), speed=1.0, lang="en-gb")
 
 
-def _elevenlabs_synth(text: str):
-    """ElevenLabs TTS as raw 24 kHz 16-bit mono PCM -> (float32 samples, 24000)."""
+def _elevenlabs_synth(text: str, voice_id: str | None = None, model: str | None = None):
+    """ElevenLabs TTS as raw 24 kHz 16-bit mono PCM -> (float32 samples, 24000). voice_id/model: a profile's
+    (default: voice.elevenlabs.*)."""
     import json
 
     import numpy as np
     key = _key("elevenlabs")
     if not key:
         raise RuntimeError("ELEVENLABS_API_KEY is not set")
-    vid = setting("elevenlabs.voice_id")
-    body = {"text": text, "model_id": setting("elevenlabs.model")}
+    vid = voice_id or setting("elevenlabs.voice_id")
+    body = {"text": text, "model_id": model or setting("elevenlabs.model")}
     vs = {k: v for k, v in (setting("elevenlabs.voice_settings") or {}).items() if v is not None}
     if vs:
         body["voice_settings"] = vs
@@ -168,6 +177,34 @@ def _elevenlabs_synth(text: str):
                 json.dumps(body).encode(), {"xi-api-key": key, "Content-Type": "application/json",
                                             "Accept": "audio/pcm"})
     return np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0, 24000
+
+
+def _profile(profile: str | None, key: str):
+    return setting(f"{profile}.{key}", ASSISTANT[key]) if profile == "assistant" else None
+
+
+def synth_profile(text: str, profile: str | None = None):
+    """Like synth, for a voice profile. -> (samples, sample rate, the provider that answered). profile None = the
+    general voice (as synth); "assistant" = the phone assistant's voice and fallback."""
+    if profile is None:
+        p = tts_provider()
+        if p == "elevenlabs":
+            try:
+                return (*_elevenlabs_synth(text), "elevenlabs")
+            except Exception:
+                if not setting("fallback_local", True):
+                    raise
+                log.exception("elevenlabs tts failed; falling back to kokoro")
+        return (*_kokoro_synth(text), "kokoro")
+    if _profile(profile, "tts_provider") == "elevenlabs":
+        try:
+            return (*_elevenlabs_synth(text, voice_id=_profile(profile, "voice_id"), model=_profile(profile, "model")),
+                    "elevenlabs")
+        except Exception:
+            if not setting("fallback_local", True):
+                raise
+            log.exception("assistant elevenlabs tts failed; falling back to kokoro")
+    return (*_kokoro().create(text, voice=_profile(profile, "kokoro_voice"), speed=1.0, lang="en-gb"), "kokoro")
 
 
 def synth(text: str):
@@ -196,6 +233,22 @@ def _tts_file(text: str, fmt: str) -> str:
 
 async def tts(text: str, fmt: str = "ogg") -> str:
     return await asyncio.to_thread(_tts_file, text, fmt)
+
+
+def _tts_file_profile(text: str, fmt: str, profile: str | None) -> tuple[str, str]:
+    import soundfile as sf
+    samples, sr, used = synth_profile(speakable(text), profile)
+    path = tempfile.mktemp(prefix="aetheris-tts-", suffix=".ogg" if fmt == "ogg" else ".wav", dir=str(config.WORK))
+    if fmt == "ogg":
+        sf.write(path, samples, sr, format="OGG", subtype="OPUS")
+    else:
+        sf.write(path, samples, sr)
+    return path, used
+
+
+async def tts_profile(text: str, fmt: str = "ogg", profile: str | None = None) -> tuple[str, str]:
+    """-> (audio file path, the provider that answered)."""
+    return await asyncio.to_thread(_tts_file_profile, text, fmt, profile)
 
 
 def _decode16k(path: str):
@@ -272,6 +325,21 @@ def _elevenlabs_stt(wav: bytes) -> str:
 
 
 STT_API = {"deepgram": _deepgram_stt, "openai": _openai_stt, "elevenlabs": _elevenlabs_stt}
+
+
+def transcribe_profile(samples, profile: str | None = None) -> tuple[str, str]:
+    """Like transcribe, for a voice profile. -> (text, the provider that answered). No profile: exactly transcribe."""
+    if profile is None:
+        return transcribe(samples), stt_provider()
+    p = _profile(profile, "stt_provider")
+    if p != "faster-whisper":
+        try:
+            return STT_API[p](_wav16k(samples)), p
+        except Exception:
+            if not setting("fallback_local", True):
+                raise
+            log.exception("%s stt failed; falling back to faster-whisper", p)
+    return _local_stt(samples), "faster-whisper"
 
 
 def transcribe(samples) -> str:

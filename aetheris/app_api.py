@@ -226,9 +226,10 @@ def _addressed(text: str) -> bool:
     return addressed(text)
 
 
-def main_where(surf: str = "", inferred: bool = False) -> str:
-    """The 'where:' of an app message to Aetheris: the app plus the client surface it came from."""
-    return MAIN_WHERE + (f", surface {surface.where(surf, inferred)}" if surf else "")
+def main_where(surf: str = "", inferred: bool = False, locked: bool | None = None, device: str = "") -> str:
+    """The 'where:' of an app message to Aetheris: the app plus the client surface it came from (and, from the
+    voice assistant, whether the phone is locked and which device it is)."""
+    return MAIN_WHERE + (f", surface {surface.where(surf, inferred, locked, device)}" if surf else "")
 
 
 async def to_project(bot, project: str, text: str, to: str, images: list[str] | None = None,
@@ -482,19 +483,26 @@ def add_routes(app: web.Application, bot) -> None:
             surf, inferred = surface.resolve(d.get("surface"), req.headers)
         except surface.Invalid as e:
             return err(422, str(e))
+        locked = d.get("locked")
+        if locked is not None and not isinstance(locked, bool):
+            return err(422, "locked must be true or false")
+        dev = _device(req)
+        dev_label = f"{dev['name']} (id {dev['id']})" if dev else ""
         if bot is None:
             return err(503, "not ready")
         text = txt.strip()
         data = {"role": "user", "text": text, "source": "app", "surface": surf}
         if inferred:
             data["surface_inferred"] = True
+        if locked is not None:
+            data["locked"] = locked
         if cid:
             data["client_id"] = cid[:200]
         if ids:
             data["attachments"] = [attachments.public(m) for m in metas]
         ev = hub.emit(t, "message", data)
         if t == "main":
-            _track(bot, brain_turn("main", text, main_where(surf, inferred), ids))
+            _track(bot, brain_turn("main", text, main_where(surf, inferred, locked, dev_label), ids))
         else:
             _track(bot, to_project(bot, t[8:], text, to, ids, surf, inferred))
         return web.json_response({"ok": True, "event_id": ev["id"] if ev else None}, status=202)
@@ -571,7 +579,13 @@ def add_routes(app: web.Application, bot) -> None:
         if d is None or not isinstance(d.get("text"), str) or not d["text"].strip():
             return err(422, "text required")
         from . import voice
-        path = await voice.tts(d["text"][:5000], "ogg")
+        profile = d.get("profile")
+        if profile is not None and profile not in voice.PROFILES:
+            return err(422, "profile must be one of " + ", ".join(voice.PROFILES))
+        if profile is None:   # the general voice, exactly as before
+            path, used = await voice.tts(d["text"][:5000], "ogg"), voice.tts_provider()
+        else:
+            path, used = await voice.tts_profile(d["text"][:5000], "ogg", profile)
         try:
             data = await asyncio.to_thread(lambda: open(path, "rb").read())
         finally:
@@ -579,7 +593,11 @@ def add_routes(app: web.Application, bot) -> None:
                 os.unlink(path)
             except OSError:
                 pass
-        return web.Response(body=data, content_type="audio/ogg")
+        # Which voice answered, so the phone can show "fallback voice" (docs/protocol.md, "Voice assistant").
+        wanted = voice._profile(profile, "tts_provider") or voice.tts_provider()
+        return web.Response(body=data, content_type="audio/ogg",
+                            headers={"X-Aetheris-Voice-Provider": used,
+                                     "X-Aetheris-Voice-Fallback": "1" if used != wanted else "0"})
 
     async def stream(req: web.Request):
         since = req.query.get("since") or req.headers.get("Last-Event-ID")
@@ -694,11 +712,15 @@ def add_routes(app: web.Application, bot) -> None:
                 samples = await asyncio.to_thread(voice._decode16k, path)
             except Exception:
                 return err(415, "couldn't decode that audio")
+            profile = req.query.get("profile") or None
+            if profile is not None and profile not in voice.PROFILES:
+                return err(422, "profile must be one of " + ", ".join(voice.PROFILES))
+            wanted = voice._profile(profile, "stt_provider") or voice.stt_provider()
             if len(samples) < 1600:
                 return web.json_response({"text": "", "seconds": round(len(samples) / 16000, 2),
-                                          "provider": voice.stt_provider()})
+                                          "provider": wanted, "fallback": False})
             try:
-                text = await asyncio.to_thread(voice.transcribe, samples)
+                text, used = await asyncio.to_thread(voice.transcribe_profile, samples, profile)
             except Exception as e:
                 log.exception("stt failed")
                 return err(503, f"speech recognition failed: {str(e)[:200]}")
@@ -708,7 +730,7 @@ def add_routes(app: web.Application, bot) -> None:
                 except Exception:
                     log.exception("stt cleanup failed; returning the raw transcript")
             return web.json_response({"text": text.strip(), "seconds": round(len(samples) / 16000, 2),
-                                      "provider": voice.stt_provider()})
+                                      "provider": used, "fallback": used != wanted})
         finally:
             try:
                 os.unlink(path)
