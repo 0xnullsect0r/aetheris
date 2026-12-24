@@ -738,11 +738,18 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     one_per_repo = config.get("behaviour.one_agent_per_repo", True)
     live_by_project: dict[str, str] = {}
     limbo_seen: dict[str, str] = {}
+    open_keys: dict[str, object] = {}      # open project -> its lead worker row (for the closing invariant)
+    busy_keys: set[str] = set()            # a turn in flight (really working)
+    explained: dict[str, str] = {}         # open, not working, but with a recorded reason to wait this tick
     for key, rs in by.items():
         latest = _lead(rs)
-        if latest["status"] in ("stopped", "gone"):
-            continue  # archived, deliberately stopped, or superseded: not an open project
         st = ps.get(key, {})
+        if latest["status"] in ("stopped", "gone"):
+            # deliberately stopped or superseded. Not archived and not paused = still an open project with no agent:
+            # the closing invariant makes sure it gets an answer (it used to be skipped forever)
+            if st.get("state") not in ("done", "paused"):
+                open_keys[key] = latest
+            continue
         if st.get("state") == "paused":   # paused by the owner: never resumed, nudged or reviewed by the loop
             a.info.append(f"{threads.title(key)}: paused (resumes when the owner writes in its thread)")
             continue
@@ -763,6 +770,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         w = manager.get_or_load(latest["id"]) if hasattr(manager, "get_or_load") else manager.get(latest["id"])
         if w is None:
             continue
+        open_keys[key] = latest
         # other open workers of the same kind in the same repo are superseded: retire them (one agent per repo),
         # unless still busy here or an orphan still inside its allowed window (it may be mid-deploy)
         if act and one_per_repo and hasattr(manager, "retire"):
@@ -793,15 +801,28 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                     db.kv_set("stall_told", (told + [flag])[-50:])
             else:
                 a.info.append(f"{threads.title(key)}: working ({bw.activity()})")
+            busy_keys.add(key)
             continue
+        orphan_idle = False
         if state == "orphaned":
-            if getattr(w, "relaying", None) and w.relaying():
-                # still running on the host and its output is relayed live into its thread: leave it alone
-                # (resuming it would start a second process on the same session)
-                a.info.append(f"{threads.title(key)}: working (re-attached after a restart; {w.activity()})")
-                continue
-            age = now - interrupted.get(w.id, now)
             quiet = await session_quiet_s(w.session_id)
+            if getattr(w, "relaying", None) and w.relaying():
+                if quiet is None or quiet < ORPHAN_QUIET_S:
+                    # still working on the host and its output is relayed live into its thread: leave it alone
+                    # (resuming it would start a second process on the same session)
+                    a.info.append(f"{threads.title(key)}: working (re-attached after a restart; {w.activity()})")
+                    busy_keys.add(key)
+                    continue
+                # re-attached, but its session has been quiet: the process is only waiting for input between
+                # turns (it used to count as "working" forever after a restart). Handle it like an idle agent.
+                orphan_idle = True
+                if w.id in interrupted:
+                    interrupted.pop(w.id, None)
+                    cur_int = db.kv_get("interrupted_workers", {}) or {}
+                    if cur_int.pop(w.id, None) is not None and act:
+                        db.kv_set("interrupted_workers", cur_int)
+        if state == "orphaned" and not orphan_idle:
+            age = now - interrupted.get(w.id, now)
             if quiet is not None and quiet >= ORPHAN_QUIET_S:
                 a.info.append(f"{threads.title(key)}: cut off by a restart and its session log has not changed for "
                               f"{int(quiet / 60)} min (stalled)")
@@ -809,9 +830,11 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if age < ORPHAN_GRACE_S or not act:
                 a.info.append(f"{threads.title(key)}: {w.id} orphaned by a restart, still running on {WS} "
                               f"({int(age / 60)} min; resumed when it ends or after {ORPHAN_GRACE_S // 60} min)")
+                explained[key] = "orphaned by a restart, its session is still writing"
                 continue
-            await _resume(w, f"orphaned by a {config.NAME} restart for {int(age / 60)} min (output was lost)", a,
-                          manager, sessions=sessions)
+            if await _resume(w, f"orphaned by a {config.NAME} restart for {int(age / 60)} min (output was lost)", a,
+                             manager, sessions=sessions):
+                busy_keys.add(key)
             continue
         if any(r["id"] in pending for r in rs):
             a.info.append(f"{threads.title(key)}: waiting on the owner's answer to a worker question"
@@ -845,15 +868,17 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                                  f"owner; asked them ({qid})")
                 continue
             a.info.append(f"{threads.title(key)}: planner idle, waiting on the owner in its thread")
+            explained[key] = f"planner idle under {NUDGE_IDLE_S // 60} min (asks the owner then)"
             continue
         if sessions is None:
             a.info.append(f"{threads.title(key)}: not checked ({WS} {pc.get('state') or 'unreachable'}, can't resume)")
+            explained[key] = f"{WS} unreachable"
             continue
         if latest["id"] in interrupted or latest["status"] == "exited":
             why = f"{config.NAME} restarted mid-turn" if latest["id"] in interrupted else "the worker process exited"
-            if act:
-                await _resume(w, why, a, manager, sessions=sessions)
-            else:
+            if act and await _resume(w, why, a, manager, sessions=sessions):
+                busy_keys.add(key)
+            elif not act:
                 a.review.append(f"{threads.title(key)}: {w.id} interrupted ({why}); would be resumed")
             continue
         from . import limbo
@@ -875,14 +900,16 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             idle_s = now - (getattr(w, "last_activity", 0) or now)
             if idle_s >= NUDGE_IDLE_S:
                 if act:
-                    await _resume(w, f"idle {int(idle_s / 60)} min with the task unfinished", a, manager,
-                                  prompt=NUDGE_PROMPT, sessions=sessions)
+                    if await _resume(w, f"idle {int(idle_s / 60)} min with the task unfinished", a, manager,
+                                     prompt=NUDGE_PROMPT, sessions=sessions):
+                        busy_keys.add(key)
                 else:
                     a.review.append(f"{threads.title(key)}: {w.id} idle {int(idle_s / 60)} min, unfinished; would "
                                     "be restarted")
                 continue
             a.info.append(f"{threads.title(key)}: {w.id} idle {int(idle_s / 60)} min (restarted if still idle at "
                           f"{NUDGE_IDLE_S // 60} min)")
+            explained[key] = "just went idle (legacy path)"
             continue
         r = rv.get(key, {})
         n = r.get("n", 0) if r.get("sig") == sig else 0
@@ -890,6 +917,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if r.get("sig") == sig and now - r.get("ts", 0) < max(gap, TICK_S - 30):
             a.info.append(f"{threads.title(key)}: idle (reviewed, next look in "
                           f"{int((r['ts'] + gap - now) / 60)} min)")
+            explained[key] = "reviewed by the brain (legacy path)"
             continue
         res = res if len(res) <= 900 else "…" + res[-900:]
         age = int((now - (latest["created"] or now)) / 3600)
@@ -910,9 +938,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                         f"{config.tilde(w.cwd)}, live state {state}, {latest['turns']} turns, started {age}h ago, "
                         f"{what}. Task: {(latest['task'] or '')[:200]}. Last result: {res or '(none)'}")
         a.reviewed_keys.append(key)
+        explained[key] = "handed to the brain for review (legacy path)"
         if bookkeeping:
             rv[key] = {"sig": sig, "ts": now, "n": n + 1}
     a.open_projects = list(live_by_project)
+    if act:
+        closing_invariant(open_keys, busy_keys, explained, manager, a, now)
     if limbo_seen:
         log.info("limbo rule: %d project(s): %s", len(limbo_seen),
                  ", ".join(f"{threads.title(k)}={v}" for k, v in sorted(limbo_seen.items())))
@@ -1012,6 +1043,53 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         db.kv_set("proactive_notes", seen)
     await _verify(a, manager)
     return a
+
+
+def disposition(key: str, now: float, latest=None) -> str | None:
+    """Why an open, not-working project may sit this tick, or None: archived, waiting with a pending question, or a
+    next step sent (resumed recently) / about to be (idle under limbo.idle_minutes)."""
+    from . import limbo
+    st = (db.kv_get("project_state", {}) or {}).get(key) or {}
+    if st.get("state") in ("done", "paused"):
+        return st["state"]
+    if limbo.pending_question(key):
+        return "waiting on the owner's answer"
+    e = (db.kv_get(limbo.KV, {}) or {}).get(key) or {}
+    if e.get("outcome") in ("resumed", "cooldown") and now - (e.get("at") or 0) < 2 * TICK_S:
+        return "next step sent"
+    if e.get("outcome") == "not_yet" and now - (e.get("at") or 0) < 2 * TICK_S:
+        return "just went idle; next step at limbo.idle_minutes"
+    if e.get("outcome") == "standby" and latest is not None and e.get("sig") == row_sig(latest):
+        return "done for now (pinned); the owner was asked what is next"
+    return None
+
+
+def closing_invariant(open_keys: dict, busy_keys: set, explained: dict, manager, a, now: float) -> list[str]:
+    """Hard rule after every tick: every open project (not archived, not paused) without a running agent is
+    archived, has a next step sent, or waits on the owner with one pending question. Anything else is answered
+    here, at once: the owner is asked once what should happen, and it is marked waiting."""
+    from . import limbo
+    fixed = []
+    for key, latest in open_keys.items():
+        w = manager.get(latest["id"]) if manager is not None else None
+        if key in busy_keys or key in explained or (w is not None and w.busy) or disposition(key, now, latest):
+            continue
+        res = " ".join((latest["last_result"] or "").split())
+        tail = res[-500:] or "(no result yet)"
+        status = latest["status"]
+        text = (f"{threads.title(key)} has no agent working and nothing queued (its agent is {status}; last result: "
+                f"{tail}). What should happen next: give it a task, or archive it?")
+        qid = limbo.create_question(latest["id"], text, key)
+        mark_project(key, "waiting", f"no next step; asked the owner ({qid})", by="rule")
+        ps = db.kv_get("project_state", {}) or {}
+        if key in ps:
+            ps[key]["asked"] = qid
+            db.kv_set("project_state", ps)
+        line = f"{threads.title(key)}: idle with no next step ({status}); asked the owner what next ({qid})"
+        a.actions.append(line)
+        db.audit("aetheris", "proactive_invariant", line[:400])
+        fixed.append(key)
+    return fixed
 
 
 def note_nags(ids: list[int]):

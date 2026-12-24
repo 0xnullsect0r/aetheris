@@ -375,7 +375,7 @@ governor:                          # paces the weekly Claude subscription usage 
 limbo:                             # "no suspended limbo": every open project is running, archived (done, verified)
                                    # or waiting on the owner; enforced by the proactive loop every tick
   enabled: true
-  idle_minutes: 20                 # an unfinished, idle agent is resumed with "continue" after this long
+  idle_minutes: 5                  # an unfinished, idle agent is resumed with "continue" after this long
   resume_cap: 3                    # resumes per project per window; at the cap the project waits on the owner
   window_hours: 6
   cooldown_minutes: 30             # minimum gap between two resumes of one project

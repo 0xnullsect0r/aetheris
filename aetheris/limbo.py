@@ -360,10 +360,14 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         a.review.append(f"{title}: limbo rule would {choice} ({kind}{', ' + verdict if verdict else ''})")
         return "dry:" + choice
     if choice == "standby":
-        a.info.append(f"{title}: done for now and verified; pinned or reopened by the owner, so it stays open "
-                      f"(standby until new work)")
-        if (_state().get(key) or {}).get("outcome") != "standby":
-            db.audit("aetheris", "limbo_standby", f"{key}: {evidence}"[:400])
+        # pinned / reopened by the owner: never archived. Done and verified, so it waits on the owner with one
+        # question (what next?) instead of sitting idle with nobody told
+        qid = create_question(w.id, f"{title} is done for now and stays open ({evidence or 'checked'}): "
+                                    f"{res[-300:] or 'no result text'}. Anything next for it?", key, bot)
+        proactive.mark_project(key, "waiting", f"done for now, stays open; asked what is next ({qid})"[:300], by="rule")
+        _asked(key, qid)
+        a.actions.append(f"{title}: done and verified, pinned so not archived; asked the owner what is next ({qid})")
+        db.audit("aetheris", "limbo_standby", f"{key}: {qid}: {evidence}"[:400])
         note(key, "standby", now)
         st = _state()
         st.setdefault(key, {})["sig"] = proactive.row_sig(latest)

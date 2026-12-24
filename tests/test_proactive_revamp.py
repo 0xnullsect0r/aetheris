@@ -145,3 +145,47 @@ def test_tick_writes_what_it_fixed(monkeypatch):
     run(proactive.tick(Bot(), use_llm=False))
     r = db.one("SELECT detail FROM audit WHERE action='proactive_fixed' ORDER BY id DESC LIMIT 1")
     assert r and "- resumed w1" in r["detail"] and "- archived proj" in r["detail"]
+
+
+def test_no_open_project_is_left_unexplained_after_a_tick(monkeypatch):
+    """Regression for the live failure (20:26): after a restart, agents whose claude process survived were
+    re-attached and counted as working forever; a pinned DONE project, a stopped-but-open project, a long-idle
+    planner and an unfinished idle builder all sat with nothing done. After one tick, every open project must be
+    working, have a next step sent, or wait on the owner with exactly one pending question."""
+    reset()
+    m = Manager()
+    old = time.time() - 3 * 3600
+
+    async def verify(cwd, key, result, now):
+        return "pass", [], "head abc; CI completed/success"
+    monkeypatch.setattr(limbo, "verify", verify)
+
+    async def quiet(sid):
+        return 3600.0                                    # every session log has been quiet for an hour
+    monkeypatch.setattr(proactive, "session_quiet_s", quiet)
+    config.C["limbo"]["pinned_projects"] = ["pinned"]
+    pinned = add(m, "pinned", result="DONE: shipped, pushed, CI green")
+    relayed = add(m, "relayed", result="Committed the parser; next step is the UI")
+    relayed.relaying = lambda: True                    # re-attached after a restart, process idle between turns
+    stopped = add(m, "stopped", status="stopped", result="DONE: wrote the note")
+    proactive.mark_project("stopped", "active", "", by="brain")
+    planner = add(m, "plan", kind="planner", result="Should it run offline?")
+    idle = add(m, "idle", result="Wired the API; the UI is next")
+    for w in (pinned, relayed, stopped, planner, idle):
+        db.ex("UPDATE workers SET last_activity=? WHERE id=?", old, w.id)
+        w.last_activity = old
+    sessions = {relayed.session_id}
+    a = run(proactive.audit(m, **probes(sessions=sessions)))
+    for key in ("pinned", "relayed", "stopped", "plan", "idle"):
+        w = next(x for x in (pinned, relayed, stopped, planner, idle) if x.project == key)
+        latest = db.one("SELECT * FROM workers WHERE id=?", w.id)
+        assert w.busy or proactive.disposition(key, time.time(), latest), (key, a.actions, a.info)
+    assert (db.kv_get("project_state") or {})["pinned"]["state"] == "waiting"        # pinned: asked, not archived
+    assert relayed.busy and idle.busy                                                # next step sent
+    per_project = {}
+    for r in db.q("SELECT q.id, w.project FROM questions q JOIN workers w ON w.id=q.worker_id WHERE q.status='pending'"):
+        per_project[r["project"]] = per_project.get(r["project"], 0) + 1
+    assert all(n == 1 for n in per_project.values()), per_project                    # one question each
+    n_before = sum(per_project.values())
+    run(proactive.audit(m, **probes(sessions=sessions)))                             # a second tick asks nothing new
+    assert db.one("SELECT COUNT(*) n FROM questions WHERE status='pending'")["n"] == n_before

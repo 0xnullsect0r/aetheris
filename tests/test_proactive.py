@@ -260,8 +260,10 @@ def test_skips_running_waiting_done_stopped_planner():
     add(m, "finished")
     proactive.mark_project("finished", "done")
     a = run(proactive.audit(m, **probes()))
-    # marked waiting without a question: the owner is asked once (it can't hang silently); nothing else acts
-    assert a.review == [] and len(a.actions) == 1 and "waits: marked waiting without a question" in a.actions[0]
+    # marked waiting without a question, and a stopped agent in a project that isn't archived: the owner is asked
+    # once each (nothing open may hang silently); nothing else acts
+    assert a.review == [] and len(a.actions) == 2, a.actions
+    assert "waits: marked waiting without a question" in a.actions[0] and "stopped: idle with no next step" in a.actions[1]
     a = run(proactive.audit(m, **probes()))
     assert a.review == [] and a.actions == [], (a.review, a.actions)      # asked once, not every tick
     info = "\n".join(a.info)
