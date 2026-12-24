@@ -183,10 +183,15 @@ def test_promise_linked_to_project_reviewed_on_change_and_escalated():
     a = run(proactive.audit(m, **probes()))
     line = next(x for x in a.review if f"P{pid}" in x)
     assert "2FA code prompt" in line and "changed" in line
-    db.ex("UPDATE promises SET nags=3, created=? WHERE id=?", time.time() - 7200, pid)
+    db.ex("UPDATE promises SET nags=2, created=? WHERE id=?", time.time() - 7200, pid)
     db.kv_set("promise_sigs", {})
     a = run(proactive.audit(m, **probes()))
     assert any(x.startswith("ESCALATED") and f"P{pid}" in x for x in a.review)
+    # past the escalation with nothing moving in its project: dropped with a record, never nagged forever
+    db.ex("UPDATE promises SET nags=3, last_review=0 WHERE id=?", pid)
+    a = run(proactive.audit(m, **probes()))
+    assert any(f"dropped promise P{pid}" in x for x in a.actions)
+    assert db.one("SELECT status FROM promises WHERE id=?", pid)["status"] == "dropped"
 
 
 def test_tick_logs_outcome_and_watchdog_alerts():
@@ -255,7 +260,10 @@ def test_skips_running_waiting_done_stopped_planner():
     add(m, "finished")
     proactive.mark_project("finished", "done")
     a = run(proactive.audit(m, **probes()))
-    assert a.review == [] and a.actions == [], (a.review, a.actions)
+    # marked waiting without a question: the owner is asked once (it can't hang silently); nothing else acts
+    assert a.review == [] and len(a.actions) == 1 and "waits: marked waiting without a question" in a.actions[0]
+    a = run(proactive.audit(m, **probes()))
+    assert a.review == [] and a.actions == [], (a.review, a.actions)      # asked once, not every tick
     info = "\n".join(a.info)
     assert "running: working (" in info and "waiting on the owner's answer" in info and "Play Console" in info
     assert "planner idle" in info

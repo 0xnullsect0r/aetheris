@@ -122,6 +122,7 @@ DEFAULTS: dict = {
         "slow_alert_minutes": 30,      # reachable but commands time out: alert only after this long
         "nudge_idle_minutes": 20,      # an unfinished, non-waiting project idle this long gets its worker restarted
         "orphan_grace_minutes": 45,    # a session orphaned by a restart may finish alone this long, then is resumed
+        "orphan_quiet_minutes": 10,    # ...but its session log quiet this long means nothing runs in it: resume now
         "verify_seconds": 8,           # after a (re)start, check the worker process is really alive this much later
         "stale_alert_minutes": 20,     # watchdog: the loop not ticking this long raises an alert and restarts it
         "judgement_wait_seconds": 120,  # wait this long for a busy main conversation before deferring the review
@@ -226,7 +227,7 @@ DEFAULTS: dict = {
                        "max_chars": 4000, "max_lines": 60},
     "devices": {"enabled": True, "consent_timeout_s": 300, "output_max_chars": 12000, "ping_seconds": 15},
     "limbo": {"enabled": True, "idle_minutes": 20, "resume_cap": 3, "window_hours": 6, "cooldown_minutes": 30,
-              "head_max_age_days": 0, "exempt_projects": [], "live_urls": {}},
+              "head_max_age_days": 0, "exempt_projects": [], "live_urls": {}, "pinned_projects": []},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }
 

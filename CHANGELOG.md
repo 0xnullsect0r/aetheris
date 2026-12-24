@@ -5,6 +5,8 @@ Every commit on `main` is a build: version `<major.minor from pyproject.toml>.<c
 
 ## 2026-12-23
 
+- **0.4.134** `5edd9a3` Sunshine: kwin-virtual-output from source (it existed only as a compiled binary)
+- **0.4.133** `3be8363` Docs and deploy assets for a stranger's install: setup guide, references, changelog, sibling repos
 - **0.4.132** `81c2966` Voice: an empty transcript of a clip with speech in it is retried with the local recogniser
 - **0.4.131** `35c053b` Tests: the stt/tts logging test's ElevenLabs stand-in takes any keyword (speed)
 - **0.4.130** `647d988` Voice: log every stt and tts call (profile, audio length and peak, engine, time, characters; EMPTY marked)

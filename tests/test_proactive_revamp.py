@@ -1,0 +1,147 @@
+"""Offline: the proactive-loop revamp (PLAN-proactive.md). Pinned and owner-reopened projects are never archived
+by the rule (done work waits in standby); a project the rule archived and someone reopens is pinned automatically
+(no flip-flop); waiting holds across new turns with the same result; one question per project; answering resets
+the resume budget; archiving tells the owner once in the app; promises settle on archive; the tick reports what it
+fixed."""
+import asyncio
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _setup  # noqa: E402,F401
+
+from aetheris import app_hub, config, db, limbo, proactive  # noqa: E402
+from test_limbo import NOW, W  # noqa: E402
+from test_proactive import add, probes, reset as preset, run  # noqa: E402
+from aetheris.workers import Manager  # noqa: E402
+
+
+def reset():
+    preset()
+    config.C["limbo"] = {"enabled": True, "idle_minutes": 20, "resume_cap": 3, "window_hours": 6,
+                         "cooldown_minutes": 30, "head_max_age_days": 0, "exempt_projects": [], "live_urls": {},
+                         "pinned_projects": []}
+    for k in (limbo.KV, limbo.KV_QUESTIONS, limbo.KV_PINS, "project_state", "done_notices"):
+        db.kv_set(k, {})
+    db.ex("DELETE FROM questions")
+
+
+def handle(monkeypatch, result, key="proj", check=("pass", [], "head abc")):
+    async def verify(cwd, key_, result_, now):
+        verify.n += 1
+        return check
+    verify.n = 0
+
+    async def resume(w, why, a, manager, prompt=None, sessions=None):
+        return True
+    monkeypatch.setattr(limbo, "verify", verify)
+    monkeypatch.setattr(proactive, "_resume", resume)
+    a = proactive.Audit()
+    out = asyncio.run(limbo.handle(W(project=key), {"last_result": result, "id": "w1"}, key, a, None, None, NOW))
+    return out, a, verify
+
+
+def test_pinned_and_owner_reopened_are_never_archived(monkeypatch):
+    reset()
+    config.C["limbo"]["pinned_projects"] = ["Proj"]
+    out, a, v = handle(monkeypatch, "DONE: shipped and pushed")
+    assert out == "standby" and (db.kv_get("project_state", {}) or {}).get("proj", {}).get("state") != "done"
+    out, a, v = handle(monkeypatch, "DONE: shipped and pushed")
+    assert out == "standby" and v.n == 0                 # unchanged since verified: no new check every tick
+    config.C["limbo"]["pinned_projects"] = []
+    proactive.mark_project("proj", "active", "the owner said keep it open", by="owner")
+    assert handle(monkeypatch, "DONE: another change, pushed")[0] == "standby"
+    proactive.mark_project("proj", "active", "", by="brain")
+    assert handle(monkeypatch, "DONE: yet another change")[0] == "archived"   # nobody pinned it: archived
+
+
+def test_reopening_a_rule_archive_pins_it_no_flip_flop(monkeypatch):
+    reset()
+    assert handle(monkeypatch, "DONE: released")[0] == "archived"
+    assert (db.kv_get("project_state") or {})["proj"]["by"] == "rule"
+    proactive.mark_project("proj", "active", "", by="brain")       # someone reopens it
+    assert limbo.pinned("proj")
+    assert handle(monkeypatch, "DONE: released again")[0] == "standby"   # stays open from now on
+    proactive.mark_project("proj", "done", "the owner archived it", by="app")
+    assert not limbo.pinned("proj")                                   # an explicit archive unpins
+
+
+def test_archive_tells_the_owner_once_in_the_app(monkeypatch):
+    reset()
+    sent = []
+    monkeypatch.setattr(app_hub, "enabled", lambda: True)
+    monkeypatch.setattr(app_hub, "emit", lambda thread, kind, data=None, **k: sent.append((thread, kind, data)))
+    proactive.mark_project("proj", "done", "limbo rule: done verified (head abc; CI completed/success)", by="rule")
+    assert len(sent) == 1 and sent[0][0] == "main" and "Archived **proj**" in sent[0][2]["text"]
+    assert "the check passed" in sent[0][2]["text"]
+    assert "proj" not in (db.kv_get("done_notices") or {})            # told: no "nobody told the owner" alert
+    proactive.mark_project("other", "done", "archived from the app", by="app")
+    assert len(sent) == 1                                              # the owner did it: not echoed back
+
+
+def test_one_question_per_project_and_answer_resets_budget():
+    reset()
+    m = Manager()
+    w = add(m, "proj")
+    q1 = limbo.create_question(w.id, "proj: only you can do X", "proj")
+    q2 = limbo.create_question(w.id, "proj: the audit resumed it 3 times", "proj")
+    assert q1 == q2 and db.one("SELECT COUNT(*) n FROM questions WHERE status='pending'")["n"] == 1
+    db.kv_set(limbo.KV, {"proj": {"resumes": [time.time()] * 3}})
+    db.ex("UPDATE questions SET status='answered', answer='go on' WHERE id=?", q1)
+    a = proactive.Audit()
+    run(limbo.answered_questions(m, a))
+    assert limbo.resumes_of("proj") == [] and (db.kv_get("project_state") or {})["proj"]["by"] == "owner"
+
+
+def test_waiting_holds_across_new_turns_with_the_same_result():
+    reset()
+    m = Manager()
+    w = add(m, "proj", result="OWNER-ONLY: approve the release")
+    proactive.mark_project("proj", "waiting", "approve the release", by="rule")
+    db.ex("UPDATE workers SET turns=turns+3 WHERE id=?", w.id)          # status messages: same result
+    a = run(proactive.audit(m, **probes()))
+    assert any("waiting on the owner" in x for x in a.info)
+    assert not any("resumed" in x for x in a.actions)
+
+
+def test_idle_planner_asks_the_owner_once():
+    reset()
+    m = Manager()
+    p = add(m, "plan", kind="planner", result="Should the app support offline mode?")
+    db.ex("UPDATE workers SET last_activity=? WHERE id=?", time.time() - 3 * 3600, p.id)
+    a = run(proactive.audit(m, **probes()))
+    assert any("planner was idle" in x for x in a.actions)
+    assert db.one("SELECT COUNT(*) n FROM questions WHERE status='pending'")["n"] == 1
+    a = run(proactive.audit(m, **probes()))
+    assert not any("planner was idle" in x for x in a.actions)        # once
+    assert db.one("SELECT COUNT(*) n FROM questions WHERE status='pending'")["n"] == 1
+
+
+def test_promise_settles_when_its_project_is_archived():
+    reset()
+    pid = proactive.promise_add("tell the owner when proj ships", project="proj")
+    proactive.mark_project("proj", "done", "limbo rule: done verified (head abc)", by="rule")
+    lines, _ = proactive.settle_linked_promises()
+    assert any("was archived" in x for x in lines)
+    assert db.one("SELECT status FROM promises WHERE id=?", pid)["status"] == "done"
+
+
+def test_tick_writes_what_it_fixed(monkeypatch):
+    reset()
+    acts = proactive.Audit()
+    acts.actions = ["resumed w1", "archived proj"]
+
+    async def fake_audit(manager):
+        return acts
+
+    class Bot:
+        async def audit_post(self, t):
+            pass
+
+        async def report_to_main(self, t, u):
+            pass
+    monkeypatch.setattr(proactive, "audit", fake_audit)
+    run(proactive.tick(Bot(), use_llm=False))
+    r = db.one("SELECT detail FROM audit WHERE action='proactive_fixed' ORDER BY id DESC LIMIT 1")
+    assert r and "- resumed w1" in r["detail"] and "- archived proj" in r["detail"]

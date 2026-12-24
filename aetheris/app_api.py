@@ -245,7 +245,7 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
         # the owner wrote to an archived project's agent: that is the owner restoring it (agents themselves can
         # never wake an archived project)
         from . import proactive
-        proactive.mark_project(p, "active", "restored: the owner wrote to its agent")
+        proactive.mark_project(p, "active", "restored: the owner wrote to its agent", by="owner")
         hub.emit(app_hub.project_thread(p), "notice", {"text": "Restored from the archive.", "level": "info"})
     from . import governor
     gst = governor.state()
@@ -301,7 +301,7 @@ async def archive(bot, p: str) -> tuple[int, str]:
     running on the worker host (e.g. orphaned by a restart) is ended. An archived project's agents can't run
     (workers.Archived) until it is restored. -> (status, text)."""
     from . import proactive
-    pkey = proactive.mark_project(p, "done", "archived from the app")
+    pkey = proactive.mark_project(p, "done", "archived from the app", by="app")
     dn = db.kv_get("done_notices", {}) or {}
     if dn.pop(pkey, None) is not None:   # the owner did it: nobody needs to tell them it is done
         db.kv_set("done_notices", dn)
@@ -529,7 +529,7 @@ def add_routes(app: web.Application, bot) -> None:
             from . import proactive
             if project_state(p) != "done":
                 return err(409, "not archived")
-            proactive.mark_project(p, "active", "unarchived from the app")
+            proactive.mark_project(p, "active", "unarchived from the app", by="owner")
             out = f"{title(p)} restored"
             hub.emit(t, "notice", {"text": "Restored from the archive.", "level": "info"})
         elif action == "pause":

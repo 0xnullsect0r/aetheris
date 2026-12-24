@@ -193,9 +193,19 @@ def settle_linked_promises() -> tuple[list[str], list[int]]:
     now = time.time()
     lines, expired = [], []
     paused = {k for k, v in (db.kv_get("project_state", {}) or {}).items() if v.get("state") == "paused"}
+    archived = {k: v for k, v in (db.kv_get("project_state", {}) or {}).items() if v.get("state") == "done"}
     for p in db.q("SELECT * FROM promises WHERE status='open'"):
         if p["project"] and threads.canonical(p["project"]) in paused:
             continue   # its worker was stopped by a pause, not finished
+        pk = threads.canonical(p["project"]) if p["project"] else None
+        if pk and pk in archived:
+            # its project was archived (done and verified, or by the owner): the promise is kept, settle it
+            note = archived[pk].get("note") or "archived"
+            promise_resolve(p["id"], f"auto: project {pk} archived ({note})"[:300], "done")
+            lines.append(f"promise delivered: \"{p['text'][:160]}\" (project '{threads.title(pk)}' was archived: "
+                         f"{note[:200]}). It is resolved; tell the owner the outcome ONCE if the archive message "
+                         "didn't already")
+            continue
         if p["worker_id"]:
             w = db.one("SELECT * FROM workers WHERE id=?", p["worker_id"])
             if not w:
@@ -310,28 +320,66 @@ def capture_promises(reply: str, source: str, worker_id: str | None = None) -> l
 
 
 # ---------------------------------------------------------------- project state (done / waiting / active)
-def mark_project(project: str, state: str, note: str = "", until: float | None = None) -> str:
+def mark_project(project: str, state: str, note: str = "", until: float | None = None, by: str = "system") -> str:
+    """Set a project's state. by: who set it (owner | app | brain | rule | system), so the loop's rule never
+    overrides the owner. Archiving tells the owner once in the app (unless the owner archived it); reactivating a
+    project the rule archived pins it (it must stay open, the rule was wrong); an explicit archive unpins it."""
     if state not in ("done", "waiting", "active", "paused"):
         raise ValueError("state must be done|waiting|active|paused")
     key = threads.canonical(project)
     ps = db.kv_get("project_state", {}) or {}
-    ps[key] = {"state": state, "ts": time.time(), "note": note[:300], "sig": _sig(key)}
+    prev = ps.get(key) or {}
+    ps[key] = {"state": state, "ts": time.time(), "note": note[:300], "sig": _sig(key), "by": by}
     if until and state == "paused":
         ps[key]["until"] = until      # a timed pause: the loop resumes it then (pauses used to never end)
-    if state == "done":               # the owner must hear about it (done_notices: alert if nobody told them)
-        dn = db.kv_get("done_notices", {}) or {}
-        dn[key] = time.time()
-        db.kv_set("done_notices", dn)
     db.kv_set("project_state", ps)
-    db.audit("aetheris", "project_mark", f"{key}: {state} {note[:200]}")
+    db.audit("aetheris", "project_mark", f"{key}: {state} by {by} {note[:200]}")
+    from . import limbo
+    if state == "active":
+        limbo.reset(key)              # a reopened project starts with a fresh resume budget
+        if prev.get("state") == "done" and prev.get("by") == "rule":
+            limbo.pin(key, f"reopened by {by} after the audit archived it", by="auto")
+    if state == "done":
+        if by != "rule":
+            limbo.unpin(key)
+        if by not in ("owner", "app") and not tell_archived(key, note, by):
+            dn = db.kv_get("done_notices", {}) or {}   # no app: the brain must mention it (done_notices alert)
+            dn[key] = time.time()
+            db.kv_set("done_notices", dn)
     return key
+
+
+def tell_archived(key: str, note: str, by: str) -> bool:
+    """One message to the owner in the app's main thread (pushed to the phone): which project was archived and on
+    what evidence. -> True if the app took it (that counts as told)."""
+    from . import app_hub
+    if not app_hub.enabled():
+        return False
+    why = note.replace("limbo rule: done verified", "the check passed").strip(" ()") if note else ""
+    text = (f"Archived **{threads.title(key)}**" + (f" ({'the audit: ' if by == 'rule' else ''}{why})" if why else "")
+            + ". Write in its thread to reopen it.")
+    try:
+        app_hub.emit("main", "message", {"role": "assistant", "text": text, "source": "aetheris"})
+    except Exception:
+        log.exception("telling the owner about %s failed", key)
+        return False
+    db.audit("aetheris", "archive_told", f"{key}: {text}"[:400])
+    return True
 
 
 def _sig(project_key: str) -> str:
     rows = [r for r in db.q("SELECT * FROM workers ORDER BY created")
             if threads.canonical(r["project"]) == project_key]
     r = _lead(rows)
-    return f"{r['id']}:{r['turns']}" if r else ""
+    return row_sig(r) if r else ""
+
+
+def row_sig(r) -> str:
+    """A project's waiting signature: its lead worker and a hash of that worker's last result. New turns that leave
+    the result unchanged (a status message, a resume that said the same) keep it; a new result breaks it."""
+    import hashlib
+    h = hashlib.sha1((r["last_result"] or "").strip().encode()).hexdigest()[:10]
+    return f"{r['id']}:{h}"
 
 
 def _lead(rows):
@@ -475,6 +523,7 @@ def _host_line(h: str, st: dict, now: float) -> str:
 # ---------------------------------------------------------------- the audit
 NUDGE_IDLE_S = int(60 * float(P("nudge_idle_minutes") or 20))
 ORPHAN_GRACE_S = int(60 * float(P("orphan_grace_minutes") or 45))
+ORPHAN_QUIET_S = int(60 * float(P("orphan_quiet_minutes") or 10))   # an orphan whose session log is this quiet: resume now
 VERIFY_S = float(P("verify_seconds") if P("verify_seconds") is not None else 8)
 ESCALATE_NAGS = int(config.get("promises.escalate_after_nags") or 2)
 NUDGE_PROMPT = (f"({config.NAME}) Proactive check: your project is unfinished and you have been idle. Continue the "
@@ -697,7 +746,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if st.get("state") == "paused":   # paused by the owner: never resumed, nudged or reviewed by the loop
             a.info.append(f"{threads.title(key)}: paused (resumes when the owner writes in its thread)")
             continue
-        sig = f"{latest['id']}:{latest['turns']}"
+        sig = row_sig(latest)
         if st.get("state") == "done":
             # archived: never resumed, nudged or reviewed, and nothing of it may run. Anything still running
             # (a turn in flight, a copy orphaned by a restart on the worker host) is halted.
@@ -753,7 +802,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 continue
             age = now - interrupted.get(w.id, now)
             quiet = await session_quiet_s(w.session_id)
-            if quiet is not None and quiet >= STALL_S:
+            if quiet is not None and quiet >= ORPHAN_QUIET_S:
                 a.info.append(f"{threads.title(key)}: cut off by a restart and its session log has not changed for "
                               f"{int(quiet / 60)} min (stalled)")
                 age = max(age, ORPHAN_GRACE_S)   # nothing is happening in it: resume now instead of waiting
@@ -765,12 +814,36 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                           manager, sessions=sessions)
             continue
         if any(r["id"] in pending for r in rs):
-            a.info.append(f"{threads.title(key)}: waiting on the owner's answer to a worker question")
+            a.info.append(f"{threads.title(key)}: waiting on the owner's answer to a worker question"
+                          + (f" ({st['note']})" if st.get("state") == "waiting" and st.get("note") else ""))
             continue
         if st.get("state") == "waiting" and st.get("sig") == sig:
+            from . import limbo
+            if act and not st.get("asked") and not limbo.pending_question(key):
+                # marked waiting but nobody was asked anything (e.g. the brain's mark): ask once, so it can't hang
+                text = (st.get("note") or "").strip() or limbo.owner_items(latest["last_result"] or "")
+                qid = limbo.create_question(w.id, f"{threads.title(key)} is waiting on you: {text[:600]}", key)
+                ps2 = db.kv_get("project_state", {}) or {}
+                if key in ps2:
+                    ps2[key]["asked"] = qid
+                    db.kv_set("project_state", ps2)
+                a.actions.append(f"{threads.title(key)}: marked waiting without a question; asked the owner ({qid})")
             a.info.append(f"{threads.title(key)}: waiting on the owner ({st.get('note') or 'marked'})")
             continue
         if w.kind == "planner" and latest["status"] != "exited" and latest["id"] not in interrupted:
+            from . import limbo
+            idle_p = now - (latest["last_activity"] or getattr(w, "last_activity", 0) or now)
+            if act and idle_p >= NUDGE_IDLE_S and not limbo.pending_question(key):
+                # an idle planner waits for the owner: make that a question they see, once, instead of silence
+                tail = " ".join((latest["last_result"] or "").split())[-600:] or "(no result yet)"
+                qid = limbo.create_question(w.id, f"{threads.title(key)}: the planner is waiting for you: {tail}", key)
+                mark_project(key, "waiting", f"planner waiting for the owner ({qid})", by="rule")
+                ps2 = db.kv_get("project_state", {}) or {}
+                ps2.setdefault(key, {})["asked"] = qid
+                db.kv_set("project_state", ps2)
+                a.actions.append(f"{threads.title(key)}: the planner was idle {int(idle_p / 60)} min waiting for the "
+                                 f"owner; asked them ({qid})")
+                continue
             a.info.append(f"{threads.title(key)}: planner idle, waiting on the owner in its thread")
             continue
         if sessions is None:
@@ -896,6 +969,20 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                    + " ".join((lr["last_result"] or "(none)").split())[-300:])
         changed = bool(cur) and psig.get(str(p["id"])) not in (None, cur)
         due = p["due_ts"] and now >= p["due_ts"]
+        working = bool(proj) and (live_by_project.get(proj) or "").endswith(" running")
+        if working and not due:
+            a.info.append("open promise (its project is working on it) " + promise_line(p))
+            if cur:
+                a.promise_sigs[str(p["id"])] = cur
+            continue
+        if act and not changed and (p["nags"] or 0) > ESCALATE_NAGS:
+            # nagged past the escalation and nothing moved: drop it with a record instead of nagging forever
+            promise_resolve(p["id"], f"auto: nagged {p['nags']}x with no progress in its project; dropped", "dropped")
+            a.actions.append(f"dropped promise P{p['id']} after {p['nags']} reminders with no progress: "
+                             f"{p['text'][:120]}")
+            a.alerts.append(f"I dropped a promise nobody acted on after {p['nags']} reminders: {p['text'][:160]} "
+                            "(tell the owner once, plainly)")
+            continue
         if due and act:
             told = db.kv_get("promise_due_told", []) or []
             if p["id"] not in told:
@@ -1071,6 +1158,8 @@ async def tick(bot, use_llm: bool = True) -> Audit:
         note = ("judged by the main conversation" + note) if note else "judged by the main conversation"
     summary = a.summary() + (f" — {note.lstrip('; ')}" if note else "")
     db.audit("aetheris", "proactive_tick", summary[:1500])
+    if a.actions:   # the per-tick report of what the loop fixed by itself
+        db.audit("aetheris", "proactive_fixed", "\n".join(f"- {x}" for x in a.actions)[:3900])
     log.info("proactive tick: %s", summary[:500])
     return a
 

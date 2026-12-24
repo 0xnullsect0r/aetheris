@@ -150,9 +150,10 @@ TOOLS = [
         "task incl. plan path; thread_id null = the project's own thread) | send (worker_id, text) | list | stop "
         "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
-        "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|paused|"
+        "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|pin|unpin|paused|"
         "'paused until <ISO time>' (resumes by itself then): done "
-        "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it; paused = the "
+        "archives the project's thread; waiting = blocked on the owner, so the loop won't restart it; pin / unpin = "
+        "the audit never archives it (projects that stay open; done work then waits in standby); paused = the "
         "owner paused it: workers stop, the thread stays (marked paused) and the owner writing there resumes it; "
         "active on a paused project resumes it) | answer (worker_id = "
         "a pending question id like q1a2b3c, text = the answer: unblocks that worker's ask_human; list shows open "
@@ -1409,10 +1410,17 @@ class Brain:
                 if inp.get("until") and not until:
                     return f"ERROR: can't read the end time {inp['until']!r}; use an ISO date/time"
                 return await self.bot.pause_project(inp["project"], until=until)
+            if inp["state"] in ("pin", "pinned", "unpin", "unpinned"):
+                from . import limbo
+                k = _th.canonical(inp["project"])
+                if inp["state"].startswith("pin"):
+                    new = limbo.pin(k, "pinned by the brain (the owner wants it kept open)", by="brain")
+                    return f"{k} pinned: the audit never archives it" + ("" if new else " (it already was)")
+                return f"{k} unpinned" if limbo.unpin(k) else f"{k} wasn't pinned at runtime (config pins stay)"
             was = ((db.kv_get("project_state", {}) or {}).get(_th.canonical(inp["project"])) or {}).get("state")
             if inp["state"] == "active" and was == "paused":
                 return await self.bot.resume_project(inp["project"])
-            pkey = proactive.mark_project(inp["project"], inp["state"])
+            pkey = proactive.mark_project(inp["project"], inp["state"], by="brain")
             out = f"{pkey} marked {inp['state']}"
             if inp["state"] == "done":
                 from . import threads

@@ -954,7 +954,7 @@ class AetherisBot(discord.Client, Sink):
                 from .workers import is_archived
                 if is_archived(w.project):   # the owner wrote to the archived project's agent: restoring it
                     from . import proactive
-                    proactive.mark_project(w.project, "active", "restored: the owner wrote in its thread")
+                    proactive.mark_project(w.project, "active", "restored: the owner wrote in its thread", by="owner")
                 with app_hub.origin(src):
                     await w.send(text)
                 await self._ack(msg, "📨")  # delivered to the worker; 👀 -> ✅ when it answers

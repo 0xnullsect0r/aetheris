@@ -46,6 +46,68 @@ def exempt(key: str) -> bool:
     return key in {threads.canonical(p) for p in cfg("exempt_projects") or []}
 
 
+# ---------------------------------------------------------------- pins: projects that stay open
+KV_PINS = "project_pins"      # key -> {"why", "by", "ts"}
+
+
+def pinned(key: str) -> bool:
+    """Never archived by the rule: limbo.pinned_projects in config, or pinned at runtime (workers action=mark
+    text=pin, or automatically when a project the rule archived was reopened)."""
+    key = threads.canonical(key)
+    return key in {threads.canonical(p) for p in cfg("pinned_projects") or []} or key in (db.kv_get(KV_PINS, {}) or {})
+
+
+def pin(key: str, why: str, by: str = "owner") -> bool:
+    key = threads.canonical(key)
+    pins = db.kv_get(KV_PINS, {}) or {}
+    if key in pins:
+        return False
+    pins[key] = {"why": why[:200], "by": by, "ts": time.time()}
+    db.kv_set(KV_PINS, pins)
+    db.audit("aetheris", "project_pin", f"{key}: {why}"[:300])
+    return True
+
+
+def unpin(key: str) -> bool:
+    key = threads.canonical(key)
+    pins = db.kv_get(KV_PINS, {}) or {}
+    if pins.pop(key, None) is None:
+        return False
+    db.kv_set(KV_PINS, pins)
+    db.audit("aetheris", "project_unpin", key)
+    return True
+
+
+def pins() -> dict:
+    out = {threads.canonical(p): {"why": "config limbo.pinned_projects", "by": "config"}
+           for p in cfg("pinned_projects") or []}
+    return {**out, **(db.kv_get(KV_PINS, {}) or {})}
+
+
+def reset(key: str) -> None:
+    """A fresh resume budget (the owner answered, reopened or resumed the project)."""
+    st = _state()
+    if key in st and st[key].get("resumes"):
+        st[key]["resumes"] = []
+        _save(st)
+
+
+def pending_question(key: str) -> str | None:
+    """A pending owner question that belongs to this project (raised by the rule, or by one of its agents)."""
+    qs = db.kv_get(KV_QUESTIONS, {}) or {}
+    for qid, q in qs.items():
+        if q.get("key") == key:
+            r = db.one("SELECT status FROM questions WHERE id=?", qid)
+            if r and r["status"] == "pending":
+                return qid
+    wids = [r["id"] for r in db.q("SELECT id, project FROM workers") if threads.canonical(r["project"]) == key]
+    for wid in wids:
+        r = db.one("SELECT id FROM questions WHERE worker_id=? AND status='pending'", wid)
+        if r:
+            return r["id"]
+    return None
+
+
 # ---------------------------------------------------------------- classification (pure)
 def classify(result: str) -> str:
     """done | owner | unfinished, from the agent's last result."""
@@ -147,12 +209,14 @@ async def verify(cwd: str, key: str, result: str, now: float) -> tuple[str, list
 
 
 # ---------------------------------------------------------------- decision (pure)
-def decide(kind: str, verdict: str | None, resumes: list[float], idle_s: float, now: float) -> str:
-    """archive | resume | waiting | cap | cooldown | not_yet"""
+def decide(kind: str, verdict: str | None, resumes: list[float], idle_s: float, now: float,
+           pinned_: bool = False) -> str:
+    """archive | standby | resume | waiting | cap | cooldown | not_yet. pinned_: never archived; done and verified
+    = standby (quiet until new work arrives)."""
     if kind == "owner":
         return "waiting"
     if kind == "done" and verdict == "pass":
-        return "archive"
+        return "standby" if pinned_ else "archive"
     window = float(cfg("window_hours") or 6) * 3600
     recent = [t for t in resumes if now - t < window]
     if kind == "unfinished" and idle_s < float(cfg("idle_minutes") or 20) * 60:
@@ -208,7 +272,10 @@ def resumes_of(key: str) -> list[float]:
 # ---------------------------------------------------------------- acting
 def create_question(worker_id: str, text: str, key: str, bot=None) -> str:
     """A pending question to the owner on behalf of the agent (shown in the app and relayed once); the owner's
-    answer resumes the agent (answered_questions)."""
+    answer resumes the agent (answered_questions). One per project: a question still pending is reused."""
+    old = pending_question(key)
+    if old:
+        return old
     import asyncio
     import json
     import secrets
@@ -253,7 +320,7 @@ async def answered_questions(manager, a) -> None:
         w = manager.get_or_load(q["wid"]) if hasattr(manager, "get_or_load") else manager.get(q["wid"])
         if w is None:
             continue
-        proactive.mark_project(q["key"], "active", "the owner answered its open items")
+        proactive.mark_project(q["key"], "active", "the owner answered its open items", by="owner")
         try:
             await w.send(f"({config.NAME}) {config.OWNER} answered your open items: {r['answer']}\n"
                          "Continue with that now; when the task is finished, reply with one line starting DONE:.")
@@ -278,16 +345,32 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     idle_s = now - (last or getattr(w, "last_activity", 0) or now)
     title = threads.title(key)
     verdict, reasons, evidence = None, [], ""
+    e = _state().get(key) or {}
+    if kind == "done" and e.get("outcome") == "standby" and e.get("sig") == proactive.row_sig(latest):
+        a.info.append(f"{title}: standby (done for now, stays open)")
+        return "standby"          # nothing changed since it was verified: no new check every tick
     if kind == "done":
         verdict, reasons, evidence = await verify(w.cwd, key, raw, now)
-    choice = decide(kind, verdict, resumes_of(key), idle_s, now)
+    st_by = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("by")
+    # the owner set it active: the rule doesn't archive what the owner reopened (they archive it themselves)
+    choice = decide(kind, verdict, resumes_of(key), idle_s, now, pinned(key) or st_by == "owner")
     log.info("limbo: %s (%s): last result %s%s -> %s", title, w.id, kind,
              f", check {verdict}" + (f" ({'; '.join(reasons)})" if reasons else "") if verdict else "", choice)
     if not act:
         a.review.append(f"{title}: limbo rule would {choice} ({kind}{', ' + verdict if verdict else ''})")
         return "dry:" + choice
+    if choice == "standby":
+        a.info.append(f"{title}: done for now and verified; pinned or reopened by the owner, so it stays open "
+                      f"(standby until new work)")
+        if (_state().get(key) or {}).get("outcome") != "standby":
+            db.audit("aetheris", "limbo_standby", f"{key}: {evidence}"[:400])
+        note(key, "standby", now)
+        st = _state()
+        st.setdefault(key, {})["sig"] = proactive.row_sig(latest)
+        _save(st)
+        return "standby"
     if choice == "archive":
-        proactive.mark_project(key, "done", f"limbo rule: done verified ({evidence})"[:300])
+        proactive.mark_project(key, "done", f"limbo rule: done verified ({evidence})"[:300], by="rule")
         a.actions.append(f"archived {title}: its agent reported done and the check passed ({evidence or 'ok'})")
         db.audit("aetheris", "limbo_archive", f"{key}: {evidence}"[:400])
         note(key, "archived", now)
@@ -295,7 +378,8 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     if choice == "waiting":
         items = owner_items(raw)
         qid = create_question(w.id, f"{title}: only you can do what is left: {items}", key, bot)
-        proactive.mark_project(key, "waiting", f"owner-only items ({qid}): {items}"[:300])
+        proactive.mark_project(key, "waiting", f"owner-only items ({qid}): {items}"[:300], by="rule")
+        _asked(key, qid)
         a.alerts.append(f"{title} is waiting on {config.OWNER}: its agent says only {config.OWNER} can do what is "
                         f"left: {items[:300]}")
         db.audit("aetheris", "limbo_waiting", f"{key}: {qid}: {items[:300]}")
@@ -306,7 +390,8 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         text = (f"{title}: the audit resumed its agent {cap} times in {hours:g} h and it is still not finished "
                 f"(last result: {res[-200:] or 'none'}). Should it continue, or be archived?")
         qid = create_question(w.id, text, key, bot)
-        proactive.mark_project(key, "waiting", f"resume cap reached ({qid})")
+        proactive.mark_project(key, "waiting", f"resume cap reached ({qid})", by="rule")
+        _asked(key, qid)
         a.alerts.append(text)
         db.audit("aetheris", "limbo_cap", f"{key}: {qid}")
         note(key, "cap", now)
@@ -325,6 +410,16 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     return "resumed" if ok else "held"
 
 
+def _asked(key: str, qid: str) -> None:
+    ps = db.kv_get("project_state", {}) or {}
+    if key in ps:
+        ps[key]["asked"] = qid
+        db.kv_set("project_state", ps)
+
+
+INVARIANT_REPEAT_S = 24 * 3600
+
+
 def invariant(limbo_now: set[str], now: float, a) -> list[str]:
     """Projects in limbo again this tick although the rule acted on them last tick in a way that should have ended
     it (archived/waiting/resumed and not running now), or that the rule could not handle twice in a row."""
@@ -336,8 +431,13 @@ def invariant(limbo_now: set[str], now: float, a) -> list[str]:
             bad.append(f"{threads.title(key)} is still in limbo after the rule made it {e['outcome']}")
         elif e.get("outcome") == "unhandled" and e.get("prev") == "unhandled":
             bad.append(f"{threads.title(key)} has been in limbo for two ticks without the rule handling it")
+    told = db.kv_get("limbo_invariant_told", {}) or {}
     for b in bad:
         log.error("limbo invariant: %s", b)
-        db.audit("aetheris", "limbo_invariant", b[:400])
-        a.alerts.append(f"limbo invariant broken: {b}")
+        if now - told.get(b, 0) >= INVARIANT_REPEAT_S:   # once a day per finding, not every tick
+            told[b] = now
+            db.audit("aetheris", "limbo_invariant", b[:400])
+            a.alerts.append(f"limbo invariant broken: {b}")
+    if bad:
+        db.kv_set("limbo_invariant_told", {k: v for k, v in told.items() if now - v < 7 * 86400})
     return bad

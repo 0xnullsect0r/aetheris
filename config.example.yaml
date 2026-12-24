@@ -135,6 +135,7 @@ proactive:                         # the audit loop: runs every tick without bei
   slow_alert_minutes: 30           # TCP fine but commands time out = overloaded; alert only after this long
   nudge_idle_minutes: 20           # unfinished, non-waiting project idle this long -> its worker is restarted
   orphan_grace_minutes: 45         # a session orphaned by a restart may finish alone this long, then is resumed
+  orphan_quiet_minutes: 10         # ...but if its session log has been quiet this long, nothing runs in it: resume now
   verify_seconds: 8                # after any (re)start, confirm the worker process is really alive
   stale_alert_minutes: 20          # watchdog: no tick for this long -> alert + loop restarted
   judgement_wait_seconds: 120      # wait for a busy main conversation this long before deferring the review
@@ -380,6 +381,9 @@ limbo:                             # "no suspended limbo": every open project is
   cooldown_minutes: 30             # minimum gap between two resumes of one project
   head_max_age_days: 0             # done needs a commit newer than this (0 = not checked)
   exempt_projects: []              # never handled by the rule (judged by the brain as before)
+  pinned_projects: []              # stay open: never archived by the rule; done work waits in standby. Runtime pins:
+                                   # workers action=mark text=pin|unpin; a project the rule archived and someone
+                                   # reopens is pinned automatically
   live_urls: {}                    # project -> URL that must answer 2xx/3xx before done counts as verified
 
 home_assistant:                    # the house, through the device tool's ha_* actions (REST API)

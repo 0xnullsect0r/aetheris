@@ -83,7 +83,7 @@ def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, r
         return True
     monkeypatch.setattr(limbo, "verify", verify)
     monkeypatch.setattr(proactive, "_resume", resume)
-    monkeypatch.setattr(proactive, "mark_project", lambda k, s, n="", until=None: marks.append((k, s, n)))
+    monkeypatch.setattr(proactive, "mark_project", lambda k, s, n="", until=None, **kw: marks.append((k, s, n)))
     monkeypatch.setattr(limbo, "create_question", lambda wid, text, key, bot=None: questions.append(text) or "q123")
     a = proactive.Audit()
     out = asyncio.run(limbo.handle(W(idle=idle), {"last_result": result}, "proj", a, None, None, NOW))
@@ -138,7 +138,7 @@ def test_invariant_flags_a_project_still_in_limbo_after_the_rule_acted():
 def test_answered_question_reopens_the_project_and_resumes_the_agent(monkeypatch):
     reset()
     marks = []
-    monkeypatch.setattr(proactive, "mark_project", lambda k, s, n="", until=None: marks.append((k, s)))
+    monkeypatch.setattr(proactive, "mark_project", lambda k, s, n="", until=None, **kw: marks.append((k, s)))
     db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created,answer) "
           "VALUES('qlimbo1','w1','x','[]','normal','answered',?,'go ahead')", time.time())
     db.kv_set(limbo.KV_QUESTIONS, {"qlimbo1": {"key": "proj", "wid": "w1"}})
