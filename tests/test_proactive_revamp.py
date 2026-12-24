@@ -189,3 +189,14 @@ def test_no_open_project_is_left_unexplained_after_a_tick(monkeypatch):
     n_before = sum(per_project.values())
     run(proactive.audit(m, **probes(sessions=sessions)))                             # a second tick asks nothing new
     assert db.one("SELECT COUNT(*) n FROM questions WHERE status='pending'")["n"] == n_before
+
+
+def test_an_archive_answer_archives_instead_of_restarting_the_agent():
+    reset()
+    m = Manager()
+    w = add(m, "old", status="stopped", result="DONE: selftest passed")
+    qid = limbo.create_question(w.id, "old has no agent working: what next?", "old")
+    db.ex("UPDATE questions SET status='answered', answer='Archive it (workers mark done).' WHERE id=?", qid)
+    a = proactive.Audit()
+    run(limbo.answered_questions(m, a))
+    assert (db.kv_get("project_state") or {})["old"]["state"] == "done" and w.sent == []

@@ -27,6 +27,7 @@ from . import config, db, threads
 log = logging.getLogger("aetheris.limbo")
 KV = "limbo_state"            # key -> {"resumes": [ts], "outcome": str, "at": ts}
 KV_QUESTIONS = "limbo_questions"   # qid -> {"key", "wid"}
+ARCHIVE_ANSWER_RX = re.compile(r"^\W*(archive|mark (it )?done|close it)\b", re.I)
 
 DONE_RX = re.compile(r"(^|\n)\W*(done|complete|completed|finished)\b", re.I)
 OWNER_RX = re.compile(r"(^|\n)\s*OWNER[- ]ONLY\s*:", re.I)
@@ -317,6 +318,12 @@ async def answered_questions(manager, a) -> None:
             continue
         qs.pop(qid)
         changed = True
+        ans = (r["answer"] or "").strip()
+        if ARCHIVE_ANSWER_RX.match(ans):
+            # "archive it": do exactly that (it used to restart the agent just to be told to archive)
+            proactive.mark_project(q["key"], "done", f"answered: {ans[:200]}", by="brain")
+            a.actions.append(f"{threads.title(q['key'])}: the answer was to archive it; archived")
+            continue
         w = manager.get_or_load(q["wid"]) if hasattr(manager, "get_or_load") else manager.get(q["wid"])
         if w is None:
             continue
