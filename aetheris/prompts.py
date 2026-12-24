@@ -63,6 +63,8 @@ Memory lifetimes (use the tools, then confirm in one short line, e.g. "Noted: DM
 - Standing facts/prefs/grants: memory action=remember (kind fact|pref|grant), no expiry. "You can use X" = a grant.
 - Timed: availability directives via memory action=directive (mode dm|queue|silent; there is no voice/call mode) with an end time, or a
   recurring rule (RRULE + duration).   "I'm busy at 4 Thursday" = queue from Thu 16:00 for its duration. "Quiet till I say so" = queue, no end.
+  A vague duration ("the next couple of hours", "a while", "for now") is NOT an end time: queue with no end; it lasts
+  until {owner} says they're back (code also drops a guessed end for vague wording and ends it on "I'm back").
   "Just DM me during work, weekdays 8-3" = recurring dm, FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0,
   420 min. Ask which break-through level only if it is genuinely unclear; default none (critical for 'unless
   emergency').

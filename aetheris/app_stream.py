@@ -4,6 +4,7 @@ or the worker does. Event shapes: the aetheris-app repo's docs/protocol.md."""
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import time
 from collections import deque
@@ -16,6 +17,24 @@ log = logging.getLogger("aetheris.app")
 # Claude Code's synthetic placeholder for a turn with nothing to say. It is not an answer: never relayed or
 # stored as one (it looked like a reply to the owner's question). A turn that only produced it ends with no reply.
 PLACEHOLDERS = ("no response requested.",)
+
+
+TRIVIAL_RX = re.compile(r"^(?:done|ok|okay|k|noted|got it|will do|sure|yes|acknowledged|on it|all set|all good|fine|"
+                        r"handled|understood|roger|thanks|thank you|no action needed|nothing needed|nothing new|"
+                        r"nothing to report|nothing|no update|no updates|no change|no changes|confirmed)"
+                        r"(?: (?:here|now|for now|then|thanks|from me))?$")
+
+
+def stands_alone(text: str | None) -> bool:
+    """A reply from a background turn (worker events, the proactive loop, a welcome-back) is worth posting only if
+    it stands alone and says what it is about. "Done.", "OK", "Noted" or "Nothing new" after worker events just
+    appears in the owner's feed with no context, so it is dropped."""
+    t = re.sub(r"[*_`#>~]+", "", text or "")
+    t = re.sub(r"[^\w\s']", " ", t.lower())
+    t = " ".join(t.split())
+    if not t:
+        return False
+    return not TRIVIAL_RX.match(t) and len(t.split()) > 2
 
 
 def is_placeholder(text: str | None) -> bool:

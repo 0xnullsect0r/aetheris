@@ -392,6 +392,11 @@ def tell_archived(key: str, note: str, by: str) -> bool:
     from . import app_hub
     if not app_hub.enabled():
         return False
+    if av.route("normal") == "queue":
+        # the owner is away: hold it for the welcome-back brief instead of pushing it now
+        db.ex("INSERT INTO outbox(text,urgency,thread_id,created) VALUES(?,?,?,?)",
+              f"Archived {threads.title(key)}: {note[:300]}", "normal", None, time.time())
+        return True
     why = note.replace("limbo rule: done verified", "the check passed").strip(" ()") if note else ""
     text = (f"Archived **{threads.title(key)}**" + (f" ({'the audit: ' if by == 'rule' else ''}{why})" if why else "")
             + ". Write in its thread to reopen it.")
@@ -1237,7 +1242,8 @@ async def tick(bot, use_llm: bool = True) -> Audit:
                 out, note = "", f"brain step failed: {type(e).__name__}: {e}"[:300]
             if not judged and not note:
                 note = "brain step failed (main conversation error)"
-            if judged and out and not out.upper().startswith("NOTHING"):
+            from . import app_stream as _as
+            if judged and out and not out.upper().startswith("NOTHING") and _as.stands_alone(out):
                 digest = out   # never a failed turn's error text (live: 'budget spent' every 3 min)
     if judged:
         note_nags(a.nag_ids)

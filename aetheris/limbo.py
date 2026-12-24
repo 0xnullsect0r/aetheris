@@ -290,7 +290,7 @@ def create_question(worker_id: str, text: str, key: str, bot=None) -> str:
     db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES(?,?,?,?,?,?,?)",
           qid, worker_id, text, json.dumps([]), "normal", "pending", time.time())
     try:
-        api._app_question(qid, "question", {"qid": qid, "worker_id": worker_id, "project": key, "question": text,
+        api.hold_question_card(qid, {"qid": qid, "worker_id": worker_id, "project": key, "question": text,
                                             "options": [], "urgency": "normal"})
     except Exception:
         log.exception("limbo: app question event failed")

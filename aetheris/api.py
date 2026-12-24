@@ -27,9 +27,50 @@ def answer_question(qid: str, answer: str, by: str = "owner") -> bool:
     ev = _events.get(qid)
     if ev:
         ev.set()
-    _app_question(qid, "question_answered", {"qid": qid, "answer": answer, "by": "owner" if by == "owner" else
-                                             "aetheris"})
+    if qid in (db.kv_get(CARDS_SHOWN, []) or []):   # only a card the owner saw gets its answer shown
+        _app_question(qid, "question_answered", {"qid": qid, "answer": answer, "by": "owner" if by == "owner" else
+                                                 "aetheris"})
     return True
+
+
+CARDS = "question_cards"          # qid -> the card's data, held until the question turns out to be for the owner
+CARDS_SHOWN = "question_cards_shown"
+
+
+def hold_question_card(qid: str, data: dict) -> None:
+    """A new question's app card is held: the orchestrator triages and answers most agent questions itself, and
+    the owner's feed shows a card only for a question that is genuinely theirs (show_question_card)."""
+    cards = db.kv_get(CARDS, {}) or {}
+    cards[qid] = data
+    db.kv_set(CARDS, dict(list(cards.items())[-200:]))
+
+
+def show_question_card(qid: str, force: bool = False) -> bool:
+    """Show a held question card in the app (project thread + main, pushed to the phone) if the question is still
+    pending, wasn't shown yet and the owner is reachable (unavailability holds it; critical breaks through).
+    -> shown now."""
+    r = db.one("SELECT status, urgency FROM questions WHERE id=?", qid)
+    if not r or r["status"] != "pending":
+        return False
+    shown = db.kv_get(CARDS_SHOWN, []) or []
+    if qid in shown:
+        return False
+    from . import availability as av
+    if not force and av.route(r["urgency"] or "normal") == "queue":
+        return False
+    data = (db.kv_get(CARDS, {}) or {}).get(qid)
+    if not data:
+        return False
+    _app_question(qid, "question", data)
+    db.kv_set(CARDS_SHOWN, (shown + [qid])[-300:])
+    db.audit("aetheris", "question_card", qid)
+    return True
+
+
+def show_pending_cards() -> list[str]:
+    """Cards of every pending question that was held (e.g. while the owner was away) and is still open."""
+    return [r["id"] for r in db.q("SELECT id FROM questions WHERE status='pending' ORDER BY created")
+            if show_question_card(r["id"])]
 
 
 def _app_question(qid: str, kind: str, data: dict) -> None:
@@ -84,10 +125,10 @@ def make_app(bot) -> web.Application:
               d.get("urgency", "normal"), "pending", time.time())
         _events[qid] = asyncio.Event()
         r = db.one("SELECT project FROM workers WHERE id=?", d.get("worker_id"))
-        _app_question(qid, "question", {"qid": qid, "worker_id": d.get("worker_id"),
-                                        "project": r["project"] if r else None, "question": d.get("question", ""),
-                                        "options": [str(o) for o in d.get("options") or []],
-                                        "urgency": d.get("urgency", "normal")})
+        hold_question_card(qid, {"qid": qid, "worker_id": d.get("worker_id"),
+                                 "project": r["project"] if r else None, "question": d.get("question", ""),
+                                 "options": [str(o) for o in d.get("options") or []],
+                                 "urgency": d.get("urgency", "normal")})
         asyncio.create_task(bot.post_question(qid))
         return web.json_response({"id": qid})
 

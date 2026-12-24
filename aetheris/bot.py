@@ -14,7 +14,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from . import api, app_hub, availability as av, config, db, failover, host, jobs, llm, outgoing, prompts, relay, threads, voice
+from . import api, app_hub, app_stream, availability as av, config, db, failover, host, jobs, llm, outgoing, prompts, relay, threads, voice
 from .community import CommunityWatcher
 from .guard import SendBlocked, install_guard, is_readonly_guild
 from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
@@ -1676,9 +1676,15 @@ class AetherisBot(discord.Client, Sink):
                                   "they are queued")
             return
         self.__dict__["_main_ok_ts"] = time.time()
-        if not reply or reply.upper().startswith("NOTHING"):
-            return
         qs = [e for e in batch if e["qid"]]
+        # a question still pending after the main conversation's turn is genuinely the owner's (it didn't answer
+        # it itself): only now does its card appear in the app
+        for e in qs:
+            api.show_question_card(e["qid"])
+        if not reply or reply.upper().startswith("NOTHING") or not app_stream.stands_alone(reply):
+            if reply and not reply.upper().startswith("NOTHING"):
+                db.audit(NAME.lower(), "reply_dropped", f"trivial background reply not posted: {reply[:200]}")
+            return
         view = None
         if len(qs) == 1 and qs[0]["options"]:
             view = QuestionView(qs[0]["qid"], qs[0]["options"])
@@ -2257,7 +2263,9 @@ class AetherisBot(discord.Client, Sink):
                 except Exception:
                     log.exception("welcome-back brief failed")
                 if brief and not brain.failed.get("main"):
-                    await self.deliver(brief, av.URGENCIES[max(top, 1)])
+                    if app_stream.stands_alone(brief):
+                        await self.deliver(brief, av.URGENCIES[max(top, 1)])
+                    api.show_pending_cards()      # the questions held while the owner was away
                 else:  # only the main context speaks: keep them held and retry next tick
                     db.ex("UPDATE outbox SET delivered=0 WHERE id IN (%s)" % ",".join("?" * len(queued)),
                           *[r["id"] for r in queued])

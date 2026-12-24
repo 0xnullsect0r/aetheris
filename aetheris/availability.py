@@ -5,6 +5,7 @@ or called in the voice channel (live voice happens only when they join it themse
 is read as 'dm'. Most specific wins: an active one-off directive beats a recurring one, which beats the default (dm).
 Ties go to the most recently created directive.
 """
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -50,10 +51,40 @@ def remember(kind: str, text: str, expires_ts: float | None = None, source: str 
     return mid
 
 
+# "the next couple of hours", "a while", "for now": no real end time. Unavailability with a vague duration lasts
+# until the owner says they are back (a guessed end let held messages through while they were still away).
+VAGUE_RX = re.compile(r"\b(couple|few|several|some (?:time|hours?)|a while|a bit|for now|for a bit|until later|"
+                      r"later today|rest of the (?:day|evening|night)|tonight|maybe|or so|ish)\b", re.I)
+BACK_RX = re.compile(r"^\W*(?:ok(?:ay)?[,!. ]+|hey[,!. ]+)?(?:i'?m|i am|im)?\s*(?:back|here again|available again|"
+                     r"free now)(?:\s+(?:now|again|home|online))?\s*(?:[,.!?;:\u2014-].*)?$", re.I | re.S)
+
+
+def vague(text: str) -> bool:
+    return bool(VAGUE_RX.search(text or ""))
+
+
+def owner_back(text: str) -> list[int]:
+    """The owner said they are back ("I'm back", "back now"): end the open-ended unavailability directives (queue or
+    silent, no end time, not recurring). -> ended ids."""
+    if not BACK_RX.match(text or ""):
+        return []
+    ended = []
+    for r in db.q("SELECT id FROM memories WHERE kind='directive' AND active=1 AND mode IN ('queue','silent') "
+                  "AND end_ts IS NULL AND (rrule IS NULL OR rrule='')"):
+        db.ex("UPDATE memories SET active=0 WHERE id=?", r["id"])
+        ended.append(r["id"])
+    if ended:
+        db.audit("aetheris", "owner_back", f"ended directive(s) {ended}: {text[:120]}")
+    return ended
+
+
 def add_directive(mode: str, text: str, start_ts=None, end_ts=None, rrule=None, duration_min=None,
                   break_through="none", source="") -> int:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
+    if mode in ("queue", "silent") and end_ts and not rrule and vague(text):
+        end_ts = None             # vague duration: until the owner says they're back, never a guessed end
+        text = (text.rstrip(". ") + " (until you say you're back)")[:500]
     if rrule:
         rrulestr(rrule, dtstart=datetime.fromtimestamp(start_ts or time.time(), config.TZ))  # validate
         if not duration_min:

@@ -876,6 +876,8 @@ class Brain:
         return value is "" (nothing more to send). images: attachment ids the owner sent with text (image blocks
         of this turn's user message; history keeps a text stand-in)."""
         app_thread = app_stream.brain_input(key, text, where)   # the app's view of this turn (None: app off)
+        if not where.startswith("background") and not (text or "").lstrip().startswith("("):
+            av.owner_back(text)   # "I'm back": ends an open-ended unavailability before this turn reads <context>
         if key == "main" and is_voice(where):
             return await self._handle_voice(key, text, where, app_thread, on_progress)
         lock = self.locks.setdefault(key, asyncio.Lock())

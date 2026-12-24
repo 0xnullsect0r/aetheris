@@ -150,6 +150,15 @@ def test_ask_and_answer_emit_question_events():
                          headers={"X-Aetheris-Token": WRK})
         qid = (await r.json())["id"]
         await asyncio.sleep(0)
+        # the card is held until the main conversation leaves it for the owner (it answers most itself)
+        assert not [e for e in hub.page("project:testproject")[0] if e["kind"] == "question"]
+        from aetheris import api as api_mod, availability as av_mod
+        orig_route = av_mod.route
+        av_mod.route = lambda urgency, a=None: "dm"
+        try:
+            assert api_mod.show_question_card(qid)
+        finally:
+            av_mod.route = orig_route
         q = [e for e in hub.page("project:testproject")[0] if e["kind"] == "question"][0]["data"]
         assert q == {"qid": qid, "worker_id": "w1a2b", "project": "TestProject", "question": "Ship it?",
                      "options": ["yes", "no"], "urgency": "normal"}

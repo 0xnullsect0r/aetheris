@@ -5,6 +5,9 @@ Every commit on `main` is a build: version `<major.minor from pyproject.toml>.<c
 
 ## 2026-12-23
 
+- **0.4.141** `4e88552` Docs: what a fresh container install looks like (image size, first-start voice download, version), building the image from this repo
+- **0.4.140** `40bf8fb` Limbo: no archive/resume flip-flop when CI is running or the agent is mid-turn
+- **0.4.139** `5bfdd37` Changelog: regenerated
 - **0.4.138** `2ed6b0a` Share: the brain's share tool publishes files and documents on the owner's Share server
 - **0.4.137** `124f96c` Limbo: an answer to archive a project archives it (instead of restarting its agent to be told so)
 - **0.4.136** `f328451` Proactive loop: a closing invariant leaves no open project unexplained; re-attached idle agents are handled
