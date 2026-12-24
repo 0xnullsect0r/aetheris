@@ -30,6 +30,7 @@ in sync with the defaults (`tests/test_config.py`). This page lists the sections
 | `workers` | worker host, remote checkout, Claude binary and model, builder notes, desktop MCP, the failover standby | [workers.md](workers.md) |
 | `api` | the brain's HTTP API bind address and the URL workers use | |
 | `app` | app event retention, thinking stream | [repos.md](repos.md) |
+| `groups` | guest groups: the worker hook on/off, the room Aetheris model | [groups.md](groups.md) |
 | `behaviour` | the built-in rules (answer first, fact check, act first, acks, slow tools) | [behaviour.md](behaviour.md) |
 | `proactive` | the audit loop: interval, auto-resume, digests, alerts | [workers.md](workers.md#proactive-loop) |
 | `promises` | tracking "I'll report back" | |
