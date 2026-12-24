@@ -1,5 +1,7 @@
 # Deployment
 
+The step-by-step guide is [setup.md](setup.md); upgrades and rollback are in [upgrading.md](upgrading.md).
+
 ## Single machine
 
 See the quick start in the README. The systemd user unit is `deploy/aetheris.service` (it runs

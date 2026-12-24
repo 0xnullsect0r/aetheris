@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Match the display to the Moonlight client's resolution; restore it afterwards.
+  sunshine-resolution do    reads SUNSHINE_CLIENT_WIDTH/HEIGHT (and SUNSHINE_CLIENT_FPS)
+  sunshine-resolution undo  restores the saved mode (no-op if nothing is saved)
+Real monitor: uses only modes the monitor advertises (never adds one).
+KWin virtual display (Virtual-sunshine, while the monitor is off, see sunshine-headless): it has
+one fixed mode, so the client's exact size is added as a custom mode, selected, and removed again
+on undo. Always exits 0: a resolution problem must never stop a stream from starting."""
+import json, os, subprocess, sys, time
+STATE = os.path.expanduser("~/.local/state/sunshine-resolution.json")
+VIRTUAL = "Virtual-sunshine"
+
+def log(m): print("sunshine-resolution:", m, flush=True)
+RECORD = os.path.expanduser("~/.local/state/sunshine-resolution.log")
+def record(**kw):
+    """One JSON line per stream start (read by sunshine-stream-check)."""
+    try:
+        os.makedirs(os.path.dirname(RECORD), exist_ok=True)
+        with open(RECORD, "a") as f: f.write(json.dumps({"at": time.time(), **kw}) + "\n")
+    except OSError: pass
+def doctor(*args):
+    return subprocess.run(["kscreen-doctor", *args], capture_output=True, text=True, timeout=15)
+def outputs():
+    r = subprocess.run(["kscreen-doctor", "-j"], capture_output=True, text=True, timeout=10, check=True)
+    # KWin's virtual display reports no "enabled" flag at all: only an explicit False means off.
+    return [o for o in json.loads(r.stdout)["outputs"] if o.get("enabled") is not False and o["connected"]]
+def wh(m): return m["size"]["width"], m["size"]["height"]
+def current(o): return next(m for m in o["modes"] if m["id"] == o["currentModeId"])
+def is_virtual(o): return o["name"] == VIRTUAL
+def pick(modes, w, h):
+    exact = [m for m in modes if wh(m) == (w, h)]
+    same = [m for m in modes if wh(m)[1] >= 900 and abs(wh(m)[0] / wh(m)[1] - w / h) / (w / h) < 0.01]
+    # Exact size, else smallest same-shape mode that is big enough, else largest same-shape one
+    big = [m for m in same if wh(m)[0] >= w]
+    if exact: pool = exact
+    elif big: pool = [m for m in big if wh(m) == min(map(wh, big))]
+    elif same: pool = [m for m in same if wh(m) == max(map(wh, same))]
+    else: return None
+    return min(pool, key=lambda m: abs(m["refreshRate"] - 60))
+def find(name):
+    return next((o for o in outputs() if o["name"] == name), None)
+def set_mode(name, mode_id, want):
+    doctor(f"output.{name}.mode.{mode_id}")
+    for _ in range(20):
+        o = find(name)
+        if o and wh(current(o)) == want:
+            time.sleep(1); return True
+        time.sleep(0.25)
+    return False
+def add_custom(o, w, h, fps):
+    """Add w x h as a custom mode on the virtual display. -> the new mode, or None."""
+    before = {m["id"] for m in o["modes"]}
+    doctor(f"output.{o['name']}.addCustomMode.{w}.{h}.{int(fps * 1000)}.full")
+    for _ in range(20):
+        n = find(o["name"])
+        new = [m for m in (n["modes"] if n else []) if m["id"] not in before and wh(m) == (w, h)]
+        if new: return new[0]
+        time.sleep(0.25)
+    return None
+def remove_customs(name, count):
+    """Remove the custom modes we added (they are the last entries of the custom list)."""
+    for _ in range(count):
+        doctor(f"output.{name}.removeCustomMode.0")
+
+def do():
+    w, h = int(os.environ["SUNSHINE_CLIENT_WIDTH"]), int(os.environ["SUNSHINE_CLIENT_HEIGHT"])
+    fps = float(os.environ.get("SUNSHINE_CLIENT_FPS") or 60) or 60
+    outs = outputs()
+    if len(outs) != 1:
+        record(client=[w, h], fps=fps, displays=[x["name"] for x in outs], result="left alone")
+        return log(f"{len(outs)} active displays, leaving them alone")
+    o = outs[0]; cur = current(o)
+    if wh(cur) == (w, h):
+        record(client=[w, h], fps=fps, display=o["name"], virtual=is_virtual(o), mode=list(wh(cur)), result="already")
+        return log(f"client {w}x{h}: already {wh(cur)}")
+    m = next((m for m in o["modes"] if wh(m) == (w, h)), None) if is_virtual(o) else pick(o["modes"], w, h)
+    added = 0
+    if m is None and is_virtual(o):
+        m = add_custom(o, w, h, fps)
+        if m is None: return log(f"virtual display: could not add a {w}x{h} mode, leaving {wh(cur)}")
+        added = 1
+    if not m: return log(f"no monitor mode shaped like {w}x{h}, leaving {wh(cur)}")
+    log(f"client {w}x{h} -> {wh(m)} (was {wh(cur)}){' [custom mode]' if added else ''}")
+    if not os.path.exists(STATE):   # never overwrite the real original
+        with open(STATE, "w") as f:
+            json.dump({"name": o["name"], "size": wh(cur), "rate": cur["refreshRate"], "custom": added}, f)
+    elif added:
+        s = json.load(open(STATE)); s["custom"] = s.get("custom", 0) + added
+        json.dump(s, open(STATE, "w"))
+    ok = set_mode(o["name"], m["id"], wh(m))
+    if not ok: log("mode change did not take effect")
+    record(client=[w, h], fps=fps, display=o["name"], virtual=is_virtual(o), was=list(wh(cur)), mode=list(wh(m)),
+           custom=bool(added), result="set" if ok else "did not take effect")
+
+def undo():
+    if not os.path.exists(STATE): return
+    s = json.load(open(STATE))
+    o = find(s["name"])
+    if o is None:
+        # The display is gone (e.g. the monitor came back and the virtual display closed): nothing to restore.
+        os.remove(STATE); return log(f"{s['name']} is gone, nothing to restore")
+    c = [m for m in o["modes"] if list(wh(m)) == list(s["size"])]
+    if c:
+        m = min(c, key=lambda m: abs(m["refreshRate"] - s["rate"]))
+        if set_mode(o["name"], m["id"], wh(m)):
+            if s.get("custom"): remove_customs(o["name"], s["custom"])
+            os.remove(STATE); return log(f"restored {wh(m)}")
+    log("could not restore, will retry next time")
+
+try: {"do": do, "undo": undo}[sys.argv[1]]()
+except Exception as e: log(f"error: {e!r}")

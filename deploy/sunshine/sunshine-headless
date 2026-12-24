@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Keep Sunshine streamable while the monitor is disconnected.
+
+Sunshine's kms capture reads the monitor's scanout, so with the monitor powered off there
+is nothing to capture. kwin-virtual-output holds a KWin virtual display open whenever no
+real display is left; this switches Sunshine to `capture = kwin` for that display and back
+to `capture = kms` once the monitor returns. Sunshine reads its config only at startup, so
+every switch restarts it.
+"""
+import os
+import re
+import subprocess
+import sys
+
+HELPER = os.path.expanduser("~/.local/libexec/kwin-virtual-output")
+CONF = os.path.expanduser("~/.config/sunshine/sunshine.conf")
+SUNSHINE = "app-dev.lizardbyte.app.Sunshine.service"
+
+
+def log(message):
+    print("sunshine-headless:", message, flush=True)
+
+
+def configured_capture():
+    with open(CONF) as f:
+        found = re.search(r"^capture\s*=\s*(\S+)", f.read(), re.M)
+    return found.group(1) if found else "kms"    # Sunshine's own default
+
+
+def set_capture(mode):
+    with open(CONF) as f:
+        text = f.read()
+    line = f"capture = {mode}"
+    if re.search(r"^capture\s*=.*$", text, re.M):
+        text = re.sub(r"^capture\s*=.*$", lambda _: line, text, count=1, flags=re.M)
+    else:
+        text = line + "\n" + text
+    temp = CONF + ".headless-tmp"
+    with open(temp, "w") as f:
+        f.write(text)
+    os.chmod(temp, os.stat(CONF).st_mode & 0o777)
+    os.replace(temp, CONF)
+
+
+def main():
+    mode = configured_capture()
+    log(f"Sunshine is configured for capture = {mode}")
+    helper = subprocess.Popen([HELPER], stdout=subprocess.PIPE, text=True)
+    for line in helper.stdout:
+        words = line.split()
+        if words[:1] != ["mode"] or len(words) != 2 or words[1] == mode:
+            continue
+        gone = words[1] == "kwin"
+        log(f"monitor {'gone' if gone else 'back'}: capture = {mode} -> {words[1]}")
+        mode = words[1]
+        set_capture(mode)
+        state = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "ActiveState", "--value", SUNSHINE],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        # Still in its pre-start delay: it will read the new config when it actually starts.
+        if state == "active":
+            subprocess.run(["systemctl", "--user", "restart", SUNSHINE])
+    sys.exit(helper.wait())
+
+
+main()

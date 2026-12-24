@@ -1,0 +1,20 @@
+#!/bin/sh
+# pass-cli with a separate, WRITE-capable Proton Pass agent token (secrets_vault.write_notes tells agents to use it).
+# Aetheris's normal agent session (deploy/pass-setup.sh) is read-only; give this one editor rights on ONE vault only.
+#   1. In Proton Pass, create a second agent token with write access to a single vault.
+#   2. Add PROTON_PASS_WRITER_TOKEN=<token> (and PROTON_PASS_WRITER_EXPIRES=<date>) to ~/.config/aetheris/pass.env.
+#   3. Install: install -m 700 deploy/pass-cli-writer ~/.local/bin/pass-cli-writer
+# It keeps its own HOME so its login never disturbs the read-only agent session.
+set -e
+W="${AETHERIS_PASS_WRITER_HOME:-$HOME/.pw-home}"
+[ -n "${PROTON_PASS_WRITER_TOKEN:-}" ] || { set -a; . "${AETHERIS_PASS_ENV:-$HOME/.config/aetheris/pass.env}"; set +a; }
+[ -n "${PROTON_PASS_WRITER_TOKEN:-}" ] || { echo "pass-cli-writer: no PROTON_PASS_WRITER_TOKEN" >&2; exit 2; }
+PASS_CLI="${PASS_CLI:-$(command -v pass-cli || echo "$HOME/.local/bin/pass-cli")}"
+mkdir -p "$W" && chmod 700 "$W"
+export HOME="$W" XDG_DATA_HOME="$W/.local/share" XDG_CONFIG_HOME="$W/.config"
+export PROTON_PASS_KEY_PROVIDER=fs PROTON_PASS_DISABLE_TELEMETRY=1
+[ -n "${PROTON_PASS_AGENT_REASON:-}" ] || export PROTON_PASS_AGENT_REASON="Aetheris writing a vault item"
+if ! "$PASS_CLI" info >/dev/null 2>&1; then
+  "$PASS_CLI" login --pat "$PROTON_PASS_WRITER_TOKEN" >/dev/null 2>&1
+fi
+exec "$PASS_CLI" "$@"

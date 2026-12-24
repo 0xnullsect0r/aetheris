@@ -1,0 +1,8 @@
+# Optional systemd drop-in: override the brain's API spend caps without editing config.yaml.
+#   mkdir -p ~/.config/systemd/user/aetheris.service.d
+#   cp deploy/aetheris-caps.conf.example ~/.config/systemd/user/aetheris.service.d/caps.conf
+#   systemctl --user daemon-reload   (then restart the brain, e.g. with deploy/self-deploy.sh)
+# Environment variables win over config.yaml (budget.daily_usd / budget.monthly_usd).
+[Service]
+Environment=AETHERIS_DAILY_CAP_USD=5
+Environment=AETHERIS_MONTHLY_CAP_USD=50

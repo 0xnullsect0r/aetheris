@@ -194,6 +194,19 @@ voice:                             # voice notes in the DM + live talk in the vo
   greeting: "Hello, {owner}. I'm listening."
   # The brain can change these at runtime (memory tool, action voice: "tts_provider=elevenlabs"); that override
   # lives in the database until reset ("tts_provider=").
+  # The phone's voice assistant has its own profile (POST /app/v1/tts and /stt with profile=assistant), so the
+  # general voice above is left alone. Defaults are built in; set any of them here (voice.assistant.<key>) or at
+  # runtime ("assistant.speed=1.15"):
+  # assistant:
+  #   tts_provider: elevenlabs     # falls back to Kokoro (kokoro_voice) if ElevenLabs fails or refuses
+  #   voice_id: JBFqnCBsd6RMkjVDRZzb
+  #   model: eleven_flash_v2_5
+  #   kokoro_voice: bm_george
+  #   stt_provider: elevenlabs     # falls back to faster-whisper (local_stt_model)
+  #   local_stt_model: base.en
+  #   speed: 1.12                  # ElevenLabs 0.7-1.2, Kokoro 0.7-1.5
+  #   pronounce: "Aetheris=uh-THEER-iss"        # "Word=spoken form;..." before ElevenLabs speaks
+  #   kokoro_pronounce: "Aetheris=Utheeris"     # the same for Kokoro
 
 ssh:                               # the `ssh` tool (brain and builders). The key must be authorized on each host.
   enabled: false

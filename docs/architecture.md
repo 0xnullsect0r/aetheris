@@ -133,3 +133,16 @@ reminders, workers, pause/resume, the background tick, the proactive loop) witho
 threads do not exist (workers run without a Discord thread), the community watcher is off, and `deliver()` is an app
 message with the same availability routing, outbox and dedupe. `main.py` then requires `AETHERIS_APP_TOKEN`
 instead of the Discord settings.
+
+## Newer subsystems
+
+- **Surfaces** (`surface.py`): every app message carries where it came from; the brain's `where:` line names it and
+  sets the reply style. [voice.md](voice.md#surfaces-where-you-are-writing-from).
+- **Voice priority** (`brain.py`, `sub_brain.py`): spoken turns from the phone assistant run at once in a side session
+  of the main conversation, mirrored into its history.
+- **Devices** (`device_hub.py`, `devices.py`): the device channel and the `device` tool, consent on the device for
+  every action. [integrations.md](integrations.md#devices-desktops-and-phones).
+- **Home Assistant** (`home.py`, `ha_remote.py`): the token stays in `pass-cli run` on the vault host.
+- **Usage governor, limbo rule, failover and mirror** (`governor.py`, `limbo.py`, `failover.py`, `mirror.py`):
+  [workers.md](workers.md).
+

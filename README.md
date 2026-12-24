@@ -1,119 +1,161 @@
 # Aetheris Orchestrator
 
-A proactive personal orchestrator that lives in your Discord. You talk to it by DM, in channels, in per-project threads, or by voice. It remembers what matters (every memory has a lifetime), works out how and when it may reach you, and hands the real work to **Claude Code workers** that run on your Claude subscription.
+A proactive personal orchestrator. You talk to it from a web app, your phone (text, voice, or a hands-free wake
+word), your desktop, or Discord. It remembers what matters, works out how and when it may reach you, acts on your
+machines, your house and your devices, and hands the real work to **Claude Code agents** that run on your Claude
+subscription.
 
-The brain itself is thin and cheap. It is a Claude API tool loop with hard daily and monthly spend caps that routes, remembers and delegates. Planning and building happen in long-lived `claude` CLI sessions (planners and builders), which can ask you questions through Discord buttons and report back when they finish.
+The brain itself is thin. It is a tool loop (on the Anthropic API with hard daily and monthly caps, or on your Claude
+subscription) that routes, remembers, checks and delegates. Planning and building happen in long-lived Claude Code
+sessions (planners and builders) that ask you only what they must and report back when they finish.
 
-Everything specific to one installation lives in two files: `config.yaml` (who you are, your machines, which features are on) and `.env` (secrets). A fresh clone runs after editing those two files. No code changes are needed.
+Everything specific to one installation lives in two files: `config.yaml` (who you are, your machines, which features
+are on) and an env file (secrets). A fresh clone runs after editing those two files; no code changes are needed.
+
+**Set it up:** [docs/setup.md](docs/setup.md) (from zero: container, VM + workstation, or one machine).
 
 ## What it does
 
-- **Conversation everywhere.** The DM is the main chat with the brain. Each project gets one thread in `#projects`, where you talk straight to that project's worker; start a message with the wake word ("Aetheris, ...") to reach the brain instead. Voice messages are transcribed and answered. In the voice channel, Aetheris listens and talks back. Speech is local and free by default (Kokoro TTS, faster-whisper STT); ElevenLabs TTS and Deepgram or OpenAI STT are one setting away, with optional Wispr Flow-style dictation cleanup.
-- **Memory with lifetimes.** Standing facts, preferences and grants ("you can use the NAS login") last until revoked. Notes expire after a default lifetime. Availability directives are timed ("don't call me for an hour") or recurring ("DM only during work, weekdays 8-3", as an RRULE).
-- **Availability engine.** Every outgoing message is routed as DM, queue or silent (it never calls you; voice chat is live only when you join the voice channel yourself). The most specific directive wins, and urgent or critical messages can break through. Messages queued during quiet hours arrive afterwards as a short "welcome back" brief.
-- **Planner → builder workers.** "Help me plan X" opens a planner thread that writes `PLAN.md` with you. A **Build it** button then hands the plan to a builder, which builds, tests and commits on its own, asks you only what it must (`ask_human`, with buttons), and posts milestones (`tell_owner`). Only one agent works in a repository at a time, and the code enforces it.
-- **Proactive loop.** Every few minutes a deterministic audit runs, and the LLM is called only when something needs judgement. It checks projects without a running worker, resumes crashed or mass-stopped workers (and records the root cause), checks host reachability and worker-host load, and nags about open promises. The DM digest is sent only when something changed.
-- **Promises.** "I'll report back when it's done" is captured from replies automatically and tracked until it is delivered or dropped.
-- **Never silent.** Replies start with what is about to happen. A slow tool call the model didn't announce gets an automatic "On it: ..." line. Long shell or ssh jobs detach into background jobs, and you are told when they finish. A restart mid-reply re-runs your message.
-- **Long-term memory.** Hybrid semantic and keyword search (SQLite FTS5 BM25, dense `snowflake-arctic-embed-m-v1.5` vectors, reciprocal-rank fusion) covers every conversation, compaction transcript, archived thread, worker session, audit entry and repo doc, with citations. Secrets are scrubbed before indexing.
-- **Safety rails in code.** Spend caps, an HTTP-level guard that makes every other Discord server read-only, redaction of secret-looking strings from everything posted to Discord, vault items gated on explicit grants, and a startup check against the API's strict-tool limits.
-- **Optional integrations,** each off until configured: SSH to your hosts, the Proxmox VE API, Sunshine/Moonlight control, Proton Pass (secrets injected into commands, with values never shown to the model, and self-healing sessions), a read-only **community watcher** that triages bug reports from another Discord server into builders, desktop control for builders (KWin MCP), and **self-evolution** (a builder extends Aetheris's own code, deploys it, and rolls back automatically if it is unhealthy).
+- **One conversation, every surface.** The [Aetheris app](https://github.com/0xnullsect0r/aetheris-app) (web +
+  Android) shows the main conversation and one thread per project, with each turn's thinking, tool calls and commands
+  Claude Code-style, agents' questions with one-tap answers, and controls (interrupt, pause, resume, stop, archive).
+  The same conversation is reachable from Discord (optional), the eDEX-DE desktop sidebar and the eDEX Launcher. Every
+  message says where it came from (`surface`), and replies fit it: spoken for the voice assistant, three plain
+  sentences for a launcher search, compact for the sidebar.
+- **Planner → builder agents.** "Help me plan X" opens a planner that writes `PLAN.md` with you; a builder then builds,
+  tests and commits on its own, asks only what it must (`ask_human`) and posts milestones (`tell_owner`). One agent per
+  repository, enforced in code; a message to a busy agent is queued for the end of its turn.
+- **Keeps work moving.** A deterministic proactive loop resumes crashed or cut-off agents, checks hosts, nags about
+  open promises and reports only changes. The **limbo rule** keeps every open project running, archived (done and
+  verified against git and CI) or waiting on you. A **usage governor** paces the weekly subscription usage (green to
+  red) and keeps your priority projects running.
+- **Never loses work.** A **mirror** copies the workstation's repos and Claude sessions to a standby every two minutes;
+  if the workstation disappears, the agents fail over to the standby and come back (with a backup of anything replaced)
+  as soon as it answers again. Restarts never cut a turn off.
+- **Acts instead of asking.** It fixes things and reports afterwards (even restarting its own service), asking only
+  for money that isn't granted or for irreversible steps. Every claim about state must come from a tool result in the
+  same turn (a fact check enforced in code).
+- **Memory with lifetimes and a searchable past.** Facts, preferences and grants last until revoked; notes expire;
+  availability directives are timed or recurring. Hybrid semantic + keyword search (BM25 + dense vectors) covers every
+  conversation, transcript, worker session, audit entry and repo doc, with citations; secrets are scrubbed first.
+- **Availability engine.** Every outgoing message is routed as DM, queue or silent; urgent and critical can break
+  through; queued messages arrive as a short brief afterwards. Phone pushes pause while you are chatting at a desktop.
+- **Voice.** Local and free by default (Kokoro, faster-whisper), ElevenLabs, Deepgram or OpenAI one setting away, all
+  changeable at runtime. The phone assistant has its own voice profile and answers spoken turns at once in a side
+  session, so it never waits for a long turn in the main conversation. [docs/voice.md](docs/voice.md).
+- **Devices.** The `device` tool runs commands, opens apps, takes screenshots and drives the eDEX-DE interface on paired
+  desktops, and sets timers, makes calls or sends texts on a paired phone; every action needs your consent on the device.
+- **Integrations, each off until configured:** SSH to your hosts, Proton Pass (secrets injected into commands, values
+  never shown to the model; a separate one-vault write token), Home Assistant (status, scenes, services; locks, alarms
+  and garage doors need your explicit OK), Proxmox VE, Sunshine/Moonlight, desktop control for builders (KWin MCP), a
+  read-only community watcher that triages bug reports into builders, and **self-evolution** (a builder extends
+  Aetheris's own code and deploys it with automatic rollback). [docs/integrations.md](docs/integrations.md).
+- **Safety rails in code.** Spend caps, read-only access to every Discord server but your own, redaction of secrets
+  from everything posted, vault items gated on grants, consent gates on devices and the house, and a startup check
+  against the API's strict-tool limits. [docs/security.md](docs/security.md).
 
-## Quick start
+## Documentation
 
-Requirements: Python 3.13, [uv](https://docs.astral.sh/uv/), the [Claude Code CLI](https://docs.claude.com/en/docs/claude-code) logged in on the machine that will run workers, `ffmpeg` (voice), and a Discord bot.
+| | |
+|---|---|
+| [docs/setup.md](docs/setup.md) | Full setup from zero: container, VM + workstation, single machine; Claude login, Tailscale, the app, Discord, pairing |
+| [docs/reference.md](docs/reference.md) | Every config section and environment variable ([config.example.yaml](config.example.yaml) documents every key) |
+| [docs/workers.md](docs/workers.md) | Planners and builders, the proactive loop, limbo rule, usage governor, restarts, failover and failback |
+| [docs/tools.md](docs/tools.md) | Every brain tool and worker MCP tool (generated from the code) |
+| [docs/integrations.md](docs/integrations.md) | SSH, Proton Pass, Home Assistant, devices, Proxmox, Sunshine, desktop control, community watcher, self-evolution |
+| [docs/voice.md](docs/voice.md) | Voice engines, the assistant profile, surfaces, the phone assistant and wake word, the desktop |
+| [docs/architecture.md](docs/architecture.md) | How the pieces fit: brain, workers, delivery, loop, memory, guards, the app |
+| [docs/behaviour.md](docs/behaviour.md) | The built-in behaviour rules and which are enforced in code |
+| [docs/security.md](docs/security.md) | The security model; [SECURITY.md](SECURITY.md) for reporting problems |
+| [docs/deployment.md](docs/deployment.md), [docs/upgrading.md](docs/upgrading.md) | Deployment layouts, the container, self-deploy, upgrades and rollback |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms and fixes |
+| [docs/repos.md](docs/repos.md) | The sibling repositories and which you need |
+| [CHANGELOG.md](CHANGELOG.md) | Every build |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to work on it |
+
+## The repositories
+
+| Repository | Needed for |
+|---|---|
+| [0xnullsect0r/aetheris](https://github.com/0xnullsect0r/aetheris) (this one): the orchestrator | every install |
+| [0xnullsect0r/aetheris-app](https://github.com/0xnullsect0r/aetheris-app): web + Android app, the all-in-one `docker compose`, the app protocol | the app, the phone assistant (recommended) |
+| [eDEX-OS/eDEX-DE](https://github.com/eDEX-OS/eDEX-DE): desktop environment with the Aetheris sidebar | desktop sidebar and desktop actions |
+| [eDEX-OS/edex-launcher](https://github.com/eDEX-OS/edex-launcher): Android launcher with "Ask Aetheris" | asking from the home screen |
+
+More in [docs/repos.md](docs/repos.md).
+
+## Quick start (one machine, Discord or app)
+
+Requirements: Python 3.13, [uv](https://docs.astral.sh/uv/), the [Claude Code CLI](https://docs.claude.com/en/docs/claude-code)
+logged in on the machine that runs agents, `ffmpeg` for voice.
 
 ```bash
 git clone https://github.com/0xnullsect0r/aetheris.git ~/aetheris && cd ~/aetheris
 uv sync
 mkdir -p ~/.config/aetheris
-cp config.example.yaml ~/.config/aetheris/config.yaml     # edit: owner.name, timezone, environment, features
-cp .env.example ~/.config/aetheris/aetheris.env && chmod 600 ~/.config/aetheris/aetheris.env   # edit: keys and ids
+cp config.example.yaml ~/.config/aetheris/config.yaml     # edit: owner, timezone, environment, features
+cp .env.example ~/.config/aetheris/aetheris.env && chmod 600 ~/.config/aetheris/aetheris.env   # edit: keys and tokens
 .venv/bin/python -m aetheris.config check                 # validates both files
-.venv/bin/aetheris                                        # or install the systemd unit below
-```
-
-On first start it creates an **Aetheris** category in your server with `#projects`, `#audit` and a voice channel. DM the bot to talk to it.
-
-Run it as a service:
-
-```bash
 mkdir -p ~/.config/systemd/user && cp deploy/aetheris.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now aetheris
-loginctl enable-linger "$USER"        # keep it running when you're logged out
-journalctl --user -u aetheris -f
-systemctl --user is-active aetheris   # it is a *user* unit: plain `systemctl is-active aetheris` checks the
-                                      # system scope and reports "inactive" even while it runs
+loginctl enable-linger "$USER"
+systemctl --user is-active aetheris      # a *user* unit: plain `systemctl` checks the system scope
 ```
 
-Creating the Discord bot: in the Developer Portal, create an application and add a bot. Enable the **Message Content** and **Server Members** intents, then invite it to your private server with the `bot` and `applications.commands` scopes and Administrator, or at least channel management and messaging permissions. Put the token, application id, server id and your user id in `.env`.
-
-## Configuration
-
-| File | Holds | Default location |
-|---|---|---|
-| `config.yaml` | persona, owner name and timezone, a free-text description of your environment, standing rules, machines, feature switches, loop tuning | `$AETHERIS_CONFIG`, else `~/.config/aetheris/config.yaml`, else `./config.yaml` |
-| `.env` | `ANTHROPIC_API_KEY`, `DISCORD_*`, `AETHERIS_API_TOKEN`, `AETHERIS_APP_TOKEN` (the app), optional `PROXMOX_*` | `$AETHERIS_ENV`, else `~/.config/aetheris/aetheris.env`, else `./.env` |
-
-[`config.example.yaml`](config.example.yaml) documents every key, and [docs/configuration.md](docs/configuration.md) explains the important ones. Precedence is built-in defaults, then `config.yaml`, then environment variables. `python -m aetheris.config show` prints the merged result.
-
-Two common layouts:
-
-- **Everything on one machine.** Leave `workers.host` empty. The brain, the workers and `run_shell` all run locally.
-- **Always-on brain, separate workstation.** Run the brain on a small VM and the workers on your desktop. Set `workers.host` to the ssh alias of the desktop, `api.host` and `api.worker_url` to an address the desktop can reach (e.g. a Tailscale IP), and `AETHERIS_API_TOKEN`. See [docs/deployment.md](docs/deployment.md).
+Then connect the app ([docs/setup.md](docs/setup.md#layout-b-brain-on-a-vm-agents-on-your-workstation), step 6) or a
+Discord bot ([docs/setup.md](docs/setup.md#discord-optional)). For the all-in-one container, see
+[docs/setup.md](docs/setup.md#layout-a-the-all-in-one-container).
 
 ## Architecture
 
 ```
-Discord ⇄ bot.py ─┬─ brain.py      Claude API tool loop (capped), prompts.py (rules rendered from config)
-                  ├─ availability  memories with lifetimes, directives, routing
-                  ├─ proactive.py  deterministic audit loop, promises, auto-resume, digests
-                  ├─ workers.py    `claude -p --input-format stream-json`, one long-lived process per worker
-                  │    └─ worker_mcp.py  ask_human / tell_owner / ssh / memory_search → api.py
-                  ├─ jobs.py       background jobs for long commands
-                  ├─ recall.py     long-term hybrid search index (+ aetheris-recall CLI and timer)
-                  ├─ community.py  optional read-only watcher (guard.py: read-only everywhere else)
-                  └─ voice*.py     Kokoro TTS, faster-whisper STT, DAVE receive patch for discord-ext-voice-recv
+ app / phone / desktop ─▶ aetheris-app web ─app token─▶ app_api.py  /app/v1: threads, stream, messages, tts, stt,
+ Discord (optional) ───────────────────────────────────▶ bot.py      device channel (device_hub.py), usage, search
+                                                           │
+   brain.py      tool loop on the API (capped) or the subscription (sub_brain.py); prompts.py renders the rules
+   surface.py    where each message came from and the reply style
+   availability  memories with lifetimes, directives, routing           proactive.py  audit loop, promises, auto-resume
+   workers.py    Claude Code workers (`claude -p --input-format stream-json`), one per project
+     └─ worker_mcp.py  ask_human, tell_owner, send_image, memory_search, ssh, ... → api.py
+   governor.py   weekly usage pacing              limbo.py     running / archived / waiting rule
+   failover.py   standby takeover and failback    mirror.py    continuous copy to the standby (on the worker host)
+   recall.py     long-term hybrid search          jobs.py      background jobs for long commands
+   devices.py    the device tool on paired devices                 home.py + ha_remote.py  Home Assistant
+   pass_vault.py Proton Pass                      voice*.py    TTS/STT engines, the assistant profile, Discord voice
+   community.py  read-only watcher (guard.py: read-only everywhere else)
 ```
 
-More in [docs/architecture.md](docs/architecture.md). The built-in behaviour rules, and which of them are enforced in code, are listed in [docs/behaviour.md](docs/behaviour.md).
+More in [docs/architecture.md](docs/architecture.md).
 
-## The app
-
-[Aetheris app](https://github.com/0xnullsect0r/aetheris-app) (Android + web) is a second surface next to Discord, or the only
-one. It shows the main conversation and every project thread with the work behind each turn: streamed thinking,
-every tool call and bash command with its input and output, worker questions with their options, and controls
-(interrupt, stop, pause, resume). Its web server talks to `/app/v1/*` on the API with `AETHERIS_APP_TOKEN`; the
-contract is the app repo's `docs/protocol.md`.
-
-- **With Discord:** set `AETHERIS_APP_TOKEN` in `.env` and point the app's web server at the API (bind `api.host` to an
-  address it can reach; that needs `AETHERIS_API_TOKEN` too). Both surfaces see the same conversation.
-- **Without Discord (headless):** `discord.enabled: false` (or `AETHERIS_DISCORD=0`). No `DISCORD_*` settings are
-  needed; replies, worker questions and deliveries reach you through the app. The [Dockerfile](Dockerfile) runs
-  this way; see [docs/deployment.md](docs/deployment.md#container).
-
-Without `AETHERIS_APP_TOKEN` the app routes do not exist and nothing is recorded for it.
-
-## Slash commands
+## Slash commands (Discord)
 
 `/status` (availability, budget, workers) · `/rules` (active memories) · `/forget <id>` · `/stop [worker|all]` · `/voicechat join|leave` · `/say <text>`
 
-Things to say: "don't call me for the next hour", "I have class weekdays 8 to 3, just DM me unless it's an emergency", "quiet till I say so", "you can use the NAS login", "help me plan X", "build it", "what's running?".
+Things to say anywhere: "don't call me for the next hour", "I have class weekdays 8 to 3, just DM me unless it's an
+emergency", "you can use the NAS login", "help me plan X", "build it", "what's running?", "how's the house?".
 
 ## Development
 
 ```bash
-uv sync                      # includes pytest (dev group)
-scripts/test.sh              # each test file in its own process (they patch module globals)
+uv sync                           # includes pytest (dev group)
+scripts/test.sh                   # each test file in its own process (they patch module globals)
 python3 scripts/check_public.py   # privacy check: no private IPs, Discord ids or home paths in tracked files
+python3 scripts/gen_docs.py       # regenerate docs/tools.md and CHANGELOG.md
 ```
 
-CI runs the tests, the privacy check and gitleaks on every push. See [CONTRIBUTING.md](CONTRIBUTING.md).
+CI runs the tests, the privacy check, the tools reference check and gitleaks on every push. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Security notes
+## Known gaps
 
-Aetheris is built to act autonomously on your machines. Run it in a private Discord server: it only takes orders from `DISCORD_OWNER_ID`, and every other server is read-only at the HTTP layer. Workers run Claude Code with `--permission-mode bypassPermissions`, so give the worker user only the access you want it to have. Read [docs/security.md](docs/security.md) before enabling ssh, the vault, or self-evolution.
+- The share/publish system is not built yet; it will be documented here when it lands.
+- `deploy/sunshine/sunshine-headless` needs a small KWin virtual-output helper that isn't published yet;
+  `sunshine-resolution` works without it.
+- The wake-word model and the Android voice assistant live in the [app repo](https://github.com/0xnullsect0r/aetheris-app),
+  not here.
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE)
+Aetheris is free software: [GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later). If you run a
+modified version as a network service, the AGPL requires you to offer its source to its users. Copyright © 2026 the
+Aetheris contributors.
