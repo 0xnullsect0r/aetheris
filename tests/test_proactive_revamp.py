@@ -200,3 +200,47 @@ def test_an_archive_answer_archives_instead_of_restarting_the_agent():
     a = proactive.Audit()
     run(limbo.answered_questions(m, a))
     assert (db.kv_get("project_state") or {})["old"]["state"] == "done" and w.sent == []
+
+
+def test_no_flip_flop_when_ci_is_running_or_the_agent_is_mid_turn(monkeypatch):
+    """Regression for 21:37: a stale 'archived' outcome made the invariant report limbo after a reopen; a CI run still
+    queued sent the agent back; an agent mid-turn in a long tool call (quiet session log) counted as idle; a held
+    resume made the closing invariant ask the owner."""
+    reset()
+    # 1. stale outcome: the rule archived it long ago, the project was reopened since -> no invariant alert
+    db.kv_set(limbo.KV, {"proj": {"outcome": "archived", "at": time.time() - 3600}})
+    proactive.mark_project("proj", "active", "", by="brain")
+    a = proactive.Audit()
+    assert limbo.invariant({"proj"}, time.time(), a) == [] and not a.alerts
+    # 2. CI still running: wait (explained), never resume
+    sent = []
+
+    async def verify(cwd, key, result, now):
+        return "inconclusive", ["the latest CI run is still queued"], "head abc"
+
+    async def resume(w, why, a, manager, prompt=None, sessions=None):
+        sent.append(why)
+        return True
+    monkeypatch.setattr(limbo, "verify", verify)
+    monkeypatch.setattr(proactive, "_resume", resume)
+    out = asyncio.run(limbo.handle(W(project="ci"), {"last_result": "DONE: pushed", "id": "w1"}, "ci",
+                                   proactive.Audit(), None, None, NOW))
+    assert out == "ci_wait" and not sent and proactive.disposition("ci", time.time()) is not None
+    # 3. a held resume (another agent active / budget) is explained for a while: no question to the owner
+    limbo.note("held", "held", time.time())
+    assert proactive.disposition("held", time.time()) is not None
+    # 4. re-attached, quiet log, but the turn is open (a long tool call): working, not handled as idle
+    m = Manager()
+    w = add(m, "busyrepo", result="Deploying; waiting for the restart")
+    w.relaying = lambda: True
+
+    async def quiet(sid):
+        return 3600.0
+
+    async def turn_open(sid):
+        return True
+    monkeypatch.setattr(proactive, "session_quiet_s", quiet)
+    monkeypatch.setattr(proactive, "session_turn_open", turn_open)
+    a = run(proactive.audit(m, **probes(sessions={w.session_id})))
+    assert any("busyrepo: working (re-attached" in x for x in a.info), a.info
+    assert not any("busyrepo" in x for x in a.actions), a.actions

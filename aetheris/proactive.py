@@ -79,6 +79,43 @@ async def session_quiet_s(session_id: str | None) -> float | None:
         return None
 
 
+TURN_OPEN_PY = r"""
+import json, sys
+open_ = 0
+for line in sys.stdin:
+    try:
+        o = json.loads(line)
+    except ValueError:
+        continue
+    m = o.get("message") or {}
+    c = m.get("content")
+    blocks = c if isinstance(c, list) else []
+    if o.get("type") == "assistant":
+        kinds = {b.get("type") for b in blocks if isinstance(b, dict)}
+        open_ = 1 if ("tool_use" in kinds or m.get("stop_reason") == "tool_use") else 0
+    elif o.get("type") == "user" and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+        open_ = 1      # a tool returned: the model is about to answer it
+print(open_)
+"""
+
+
+async def session_turn_open(session_id: str | None) -> bool | None:
+    """True when the worker's session is in the middle of a turn: its last assistant entry called a tool and no
+    final answer followed (a long tool call, e.g. a deploy waiting for a restart, writes nothing to the log for
+    minutes). None = unknown."""
+    if not session_id or not re.fullmatch(r"[0-9a-f-]{36}", session_id):
+        return None
+    import shlex
+    try:
+        rc, out = await host.sh(f"f=$(find ~/.claude/projects -maxdepth 2 -name '{session_id}.jsonl' 2>/dev/null | "
+                                f"head -1); [ -n \"$f\" ] && tail -n 40 \"$f\" | python3 -c {shlex.quote(TURN_OPEN_PY)}",
+                                20)
+        v = (out or "").strip().splitlines()
+        return bool(int(v[-1])) if v and v[-1] in ("0", "1") else None
+    except Exception:
+        return None
+
+
 DONE_EVIDENCE_CMD = ("cd {q} 2>/dev/null || {{ echo 'repo missing'; exit 0; }}; "
                      "git rev-parse --git-dir >/dev/null 2>&1 || {{ echo 'not a git repo'; exit 0; }}; "
                      "echo \"head: $(git log -1 --format='%h %cr: %s' 2>/dev/null | cut -c1-120)\"; "
@@ -807,7 +844,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if state == "orphaned":
             quiet = await session_quiet_s(w.session_id)
             if getattr(w, "relaying", None) and w.relaying():
-                if quiet is None or quiet < ORPHAN_QUIET_S:
+                if quiet is None or quiet < ORPHAN_QUIET_S or await session_turn_open(w.session_id):
                     # still working on the host and its output is relayed live into its thread: leave it alone
                     # (resuming it would start a second process on the same session)
                     a.info.append(f"{threads.title(key)}: working (re-attached after a restart; {w.activity()})")
@@ -823,7 +860,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                         db.kv_set("interrupted_workers", cur_int)
         if state == "orphaned" and not orphan_idle:
             age = now - interrupted.get(w.id, now)
-            if quiet is not None and quiet >= ORPHAN_QUIET_S:
+            if quiet is not None and quiet >= ORPHAN_QUIET_S and not await session_turn_open(w.session_id):
                 a.info.append(f"{threads.title(key)}: cut off by a restart and its session log has not changed for "
                               f"{int(quiet / 60)} min (stalled)")
                 age = max(age, ORPHAN_GRACE_S)   # nothing is happening in it: resume now instead of waiting
@@ -1057,6 +1094,10 @@ def disposition(key: str, now: float, latest=None) -> str | None:
     e = (db.kv_get(limbo.KV, {}) or {}).get(key) or {}
     if e.get("outcome") in ("resumed", "cooldown") and now - (e.get("at") or 0) < 2 * TICK_S:
         return "next step sent"
+    if e.get("outcome") == "held" and now - (e.get("at") or 0) < 2 * TICK_S:
+        return "next step held (another agent active in the repo, or the usage budget)"
+    if e.get("outcome") == "ci_wait" and now - (e.get("at") or 0) < 2 * TICK_S:
+        return "waiting for its CI run to finish"
     if e.get("outcome") == "not_yet" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "just went idle; next step at limbo.idle_minutes"
     if e.get("outcome") == "standby" and latest is not None and e.get("sig") == row_sig(latest):

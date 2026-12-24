@@ -86,10 +86,13 @@ def pins() -> dict:
 
 
 def reset(key: str) -> None:
-    """A fresh resume budget (the owner answered, reopened or resumed the project)."""
+    """A fresh start for the project (the owner answered, reopened or resumed it): no resumes counted, and the
+    rule's last outcome forgotten (a stale "archived" made the invariant report limbo after a reopen)."""
     st = _state()
-    if key in st and st[key].get("resumes"):
+    if key in st:
         st[key]["resumes"] = []
+        st[key].pop("outcome", None)
+        st[key].pop("prev", None)
         _save(st)
 
 
@@ -218,6 +221,8 @@ def decide(kind: str, verdict: str | None, resumes: list[float], idle_s: float, 
         return "waiting"
     if kind == "done" and verdict == "pass":
         return "standby" if pinned_ else "archive"
+    if kind == "done" and verdict == "ci_wait":
+        return "ci_wait"
     window = float(cfg("window_hours") or 6) * 3600
     recent = [t for t in resumes if now - t < window]
     if kind == "unfinished" and idle_s < float(cfg("idle_minutes") or 20) * 60:
@@ -358,6 +363,8 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         return "standby"          # nothing changed since it was verified: no new check every tick
     if kind == "done":
         verdict, reasons, evidence = await verify(w.cwd, key, raw, now)
+        if verdict == "inconclusive" and any("CI run is still" in r for r in reasons):
+            verdict = "ci_wait"     # CI is running: wait for it, never send the agent back for that
     st_by = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("by")
     # the owner set it active: the rule doesn't archive what the owner reopened (they archive it themselves)
     choice = decide(kind, verdict, resumes_of(key), idle_s, now, pinned(key) or st_by == "owner")
@@ -407,6 +414,10 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         db.audit("aetheris", "limbo_cap", f"{key}: {qid}")
         note(key, "cap", now)
         return "cap"
+    if choice == "ci_wait":
+        a.info.append(f"{title}: reported done; waiting for its CI run to finish before checking ({'; '.join(reasons)})")
+        note(key, "ci_wait", now)
+        return "ci_wait"
     if choice in ("cooldown", "not_yet"):
         a.info.append(f"{title}: idle, limbo rule waits ({choice.replace('_', ' ')})")
         note(key, choice, now)
@@ -435,9 +446,17 @@ def invariant(limbo_now: set[str], now: float, a) -> list[str]:
     """Projects in limbo again this tick although the rule acted on them last tick in a way that should have ended
     it (archived/waiting/resumed and not running now), or that the rule could not handle twice in a row."""
     st = _state()
+    ps = db.kv_get("project_state", {}) or {}
     bad = []
     for key in limbo_now:
         e = st.get(key) or {}
+        cur = ps.get(key) or {}
+        try:
+            stale = float(cur.get("ts") or 0) > float(e.get("at") or 0) and cur.get("by") != "rule"
+        except (TypeError, ValueError):
+            stale = False
+        if stale:
+            continue      # someone set the project's state after the rule acted: that outcome no longer applies
         if e.get("outcome") in ("archived", "waiting", "cap"):
             bad.append(f"{threads.title(key)} is still in limbo after the rule made it {e['outcome']}")
         elif e.get("outcome") == "unhandled" and e.get("prev") == "unhandled":
