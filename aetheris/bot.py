@@ -944,7 +944,8 @@ class AetherisBot(discord.Client, Sink):
                 return False
             w = manager.by_thread(ch.id)
             if w and not addressed(text):
-                pend = db.q("SELECT id FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
+                pend = db.q("SELECT id FROM questions WHERE worker_id=? AND status='pending' AND "
+                            "COALESCE(by_guest,0)=0 ORDER BY created", w.id)   # guest approvals: the app only
                 if pend:
                     q = db.one("SELECT options FROM questions WHERE id=?", pend[-1]["id"])
                     app_hub.emit(app_hub.project_thread(w.project), "message",
@@ -1732,7 +1733,8 @@ class AetherisBot(discord.Client, Sink):
         now = time.time()
         every = 60 * float(config.get("behaviour.question_redeliver_minutes") or 30)
         cap = int(config.get("behaviour.question_redeliver_max") or 3)
-        for r in db.q("SELECT * FROM questions WHERE status='pending'"):
+        # guest approvals are shown as cards to the owner (groups.py), never handed to the main conversation to answer
+        for r in db.q("SELECT * FROM questions WHERE status='pending' AND COALESCE(by_guest,0)=0"):
             hot = r["urgency"] in ("urgent", "critical")
             gap, limit = (900, 4) if hot else (every, cap + 1)
             if (r["pings"] or 0) >= limit or (r["last_ping"] or r["created"] or 0) > now - gap:

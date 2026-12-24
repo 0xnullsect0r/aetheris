@@ -99,6 +99,13 @@ app:                               # the Aetheris app (Android + web): /app/v1/*
   retention_days: 90               # app events (messages, thinking, tool calls) are kept this long
   stream_thinking: true            # ask the API for summarized thinking so the app can show it while it streams
 
+groups:                            # guest groups: shared rooms for the owner's guests (docs/groups.md); the web app
+                                   #   pushes each group's snapshot to /app/v1/groups/<id>
+  hook: true                       # every worker session runs scripts/hooks/guest_policy.py (PreToolUse): edits,
+                                   #   pushes, deploys, ssh, images and Pass are blocked in turns that answer a guest
+                                   #   unless that group allows them or the owner approved
+  aetheris_model: ""               # the restricted Aetheris in rooms ("Aetheris, ..."); empty = models.brain (API)
+
 behaviour:                         # the generic rules, enforced in code where possible
   act_first: true                  # hard rule: fix/do it and report afterwards (restart its own service if needed);
                                    # ask only for money not granted or the truly irreversible

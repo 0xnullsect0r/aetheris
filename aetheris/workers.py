@@ -240,6 +240,18 @@ class Worker:
                                                     "args": [str(x) for x in dm.get("args") or []]}
         return {"mcpServers": servers}
 
+    def hook_settings(self, mcp_path: str) -> dict:
+        """Claude Code settings for this worker's session (--settings): the PreToolUse guest-policy hook. It reads
+        the API address and token from the worker's MCP config file, so no secret is on a command line."""
+        if config.WORKER_HOST:
+            py, root = f"{config.REMOTE_AETHERIS_DIR}/.venv/bin/python", config.REMOTE_AETHERIS_DIR
+        else:
+            py, root = os.sys.executable, str(Path(__file__).resolve().parent.parent)
+        cmd = " ".join(shlex.quote(x) for x in (py, f"{root}/scripts/hooks/guest_policy.py", "--mcp-config",
+                                                 mcp_path))
+        return {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd,
+                                                                      "timeout": 20}]}]}}
+
     def _mcp_config(self) -> str:
         p = config.WORK / f"{self.id}-mcp.json"
         p.write_text(json.dumps(self._mcp_cfg_dict()))
@@ -256,10 +268,15 @@ class Worker:
         claude = "claude" if config.WORKER_HOST else config.CLAUDE_BIN
         from . import governor
         model = governor.builder_model(self.kind, self.project) or config.WORKER_MODEL   # cheaper when over pace
+        mcp = self._mcp_config()
         cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--model", model, "--permission-mode", "bypassPermissions",
-               "--mcp-config", self._mcp_config(), "--append-system-prompt", sysp,
+               "--mcp-config", mcp, "--append-system-prompt", sysp,
                "-n", f"{config.NAME.lower()}-{self.project}-{self.kind}"]
+        if config.get("groups.hook", True):
+            # the guest-turn policy (scripts/hooks/guest_policy.py): blocks edits, pushes, deploys, ssh, images and
+            # Pass during a turn that answers a group guest, unless allowed or approved (docs/groups.md)
+            cmd += ["--settings", json.dumps(self.hook_settings(mcp), separators=(",", ":"))]
         cmd += ["--resume", self.session_id] if self.started_once else ["--session-id", self.session_id]
         if app_hub.enabled():
             cmd.append("--include-partial-messages")   # token deltas for the app (stream_event lines)
@@ -340,11 +357,24 @@ class Worker:
         Raises Archived when the project is archived (restore it first)."""
         if is_archived(self.project):
             raise Archived(f"{self.project} is archived: its agent can't run until the project is restored")
+        from . import groups
+        room = groups.ROOM_SEND.get()
+        if not room:
+            rt = _room_turn(self.id)
+            if rt and (self.busy or getattr(self, "_room_sending", False)):
+                # it is answering a group room message: anything else waits for that turn to end, so the room
+                # never sees a reply to a private message (groups.flush delivers it)
+                groups.defer(self, text, images, app_hub.ORIGIN.get())
+                return
+            if rt and app_hub.ORIGIN.get() in ("app", "discord", "voice"):
+                groups.close_stale(self)   # a room turn left open (no process ran it to the end): the owner takes over
+            elif rt:
+                room = True   # a re-send or resume of the room turn itself (quick restart, the proactive loop)
         app = app_stream.worker_stream(self)
         if app:
             app.on_send(text)   # the input (unless the app echoed it already) and a turn_start
         self.turn_steps = 0
-        queued = manager.take_queued(self.id)
+        queued = [] if room else manager.take_queued(self.id)   # owner tasks never ride along in a room turn
         if queued:  # tasks parked while this worker was busy elsewhere (e.g. an orphaned session) ride along
             text += "\n\n" + "\n\n".join(f"({config.NAME}) Additional task queued for you while you were busy, "
                                          f"do it after the above:\n{q}" for q in queued)
@@ -460,6 +490,7 @@ class Worker:
                     if b.get("type") == "text" and b.get("text", "").strip() and \
                             not app_stream.is_placeholder(b["text"]):
                         await self._flush_tools(force=True)
+                        self._last_text = b["text"].strip()
                         await manager.sink.worker_text(self, b["text"].strip())
                         self.note_step("wrote: " + " ".join(b["text"].split())[:100])
                     elif b.get("type") == "tool_use":
@@ -477,6 +508,7 @@ class Worker:
                     db.ex("UPDATE workers SET turns=?, last_result=?, steps=?, last_activity=? WHERE id=?",
                           self.turns, res[:4000], self.steps, time.time(), self.id)
                     await manager.sink.worker_result(self, res, 0.0)
+                    _room_turn_end(self, res)
             elif t == "result":
                 await self._flush_tools(force=True)
                 self.busy = False
@@ -490,6 +522,7 @@ class Worker:
                       "last_activity=? WHERE id=?", self.turns, res[:4000], cost, self.steps, time.time(), self.id)
                 self._app_state()
                 await manager.sink.worker_result(self, res, cost)
+                _room_turn_end(self, res)
         except Exception:
             log.exception("worker %s event handling failed", self.id)
 
@@ -584,6 +617,12 @@ class Worker:
             self.set_status("exited")
         log.info("worker %s exited rc=%s", self.id, rc)
         self._app_state()
+        if was_busy and not self.should_quick_restart(rc):
+            try:
+                from . import groups
+                groups.on_worker_exit(self)   # a room turn cut off: the room is told
+            except Exception:
+                log.exception("room turn exit of %s", self.id)
         if rc in (0, -15, None):
             return
         log.error("worker %s exited rc=%s after %.0fs; stderr:\n%s", self.id, rc, time.time() - self.started_at,
@@ -611,6 +650,23 @@ class Worker:
         """Auto-restart a worker whose process failed (rc!=0) within QUICK_EXIT_S of starting, at most twice."""
         return (rc not in (0, -15, None) and time.time() - self.started_at < QUICK_EXIT_S
                 and self._quick_retries < 2 and self.status != "stopped")
+
+
+def _room_turn(wid: str):
+    try:
+        from . import groups
+        return groups.room_turn(wid)
+    except Exception:
+        log.exception("room turn lookup for %s", wid)
+        return None
+
+
+def _room_turn_end(w: "Worker", res: str) -> None:
+    try:
+        from . import groups
+        groups.on_turn_end(w, res)
+    except Exception:
+        log.exception("room turn end of %s", w.id)
 
 
 def reap_cmd(session_id: str) -> str:

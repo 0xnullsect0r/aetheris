@@ -63,6 +63,18 @@ CREATE TABLE IF NOT EXISTS app_events (
 );  -- the app's persisted events (app_hub.py); pruned after app.retention_days
 CREATE INDEX IF NOT EXISTS ix_app_events_thread ON app_events(thread, id);
 CREATE INDEX IF NOT EXISTS ix_app_events_ts ON app_events(ts);
+CREATE TABLE IF NOT EXISTS groups (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL, updated REAL, archived REAL
+);  -- guest groups (groups.py): the web app's snapshot (agents, rules, members, tokens, permissions); archived =
+--   deleted by the owner (its room history is kept under thread group-archived:<id>:<ts>, hidden)
+CREATE TABLE IF NOT EXISTS group_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, project TEXT NOT NULL, worker_id TEXT,
+  event_id INTEGER, actor TEXT, origin TEXT, text TEXT, attachments TEXT, permissions TEXT, grants TEXT,
+  worker_turn INTEGER, status TEXT NOT NULL, created REAL, updated REAL
+);  -- a room message relayed to an agent and the worker turn that answers it (mirrored back into the room).
+--   status: queued | approval | running | done | failed | cancelled; origin: guest:<id>@<gid> |
+--   guest_agent:<id>@<gid> | NULL (the owner); grants: approved actions for this turn (turn-policy)
+CREATE INDEX IF NOT EXISTS ix_group_turns_status ON group_turns(status, worker_id);
 """
 
 _conn: sqlite3.Connection | None = None
@@ -102,6 +114,8 @@ ADDED_COLUMNS = [
     ("promises", "worker_id", "TEXT"), ("promises", "link_turns", "INTEGER"),
     ("promises", "auto", "INTEGER DEFAULT 0"), ("promises", "merged", "INTEGER DEFAULT 0"),
     ("promises", "touched", "REAL"), ("questions", "answered_by", "TEXT"),
+    ("questions", "by_guest", "INTEGER DEFAULT 0"), ("questions", "group_id", "TEXT"),
+    ("questions", "action", "TEXT"), ("questions", "group_turn", "INTEGER"),
     ("workers", "steps", "INTEGER DEFAULT 0"), ("workers", "last_activity", "REAL"), ("workers", "last_step", "TEXT"),
 ]
 

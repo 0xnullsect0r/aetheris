@@ -1262,13 +1262,17 @@ class Brain:
                     "between turns, suspended = no process, resumes on the next message, orphaned = still running "
                     "but cut off by a restart, its output is lost; the proactive loop resumes it)" if sessions is not None
                     else "\n(WARNING: the worker host could not be checked, live state unverified)")
-            qs = db.q("SELECT id, worker_id, question FROM questions WHERE status='pending' ORDER BY created")
+            qs = db.q("SELECT id, worker_id, question FROM questions WHERE status='pending' AND COALESCE(by_guest,0)=0 "
+                      "ORDER BY created")   # guest approvals: only the owner, in the app
             if qs:
                 out += "\n\nopen questions (answer with action=answer):\n" + "\n".join(
                     f"{q['id']} ({q['worker_id']}): {' '.join((q['question'] or '').split())[:300]}" for q in qs)
             return out
         if name == "answer_question":
             from . import api
+            if (db.one("SELECT by_guest FROM questions WHERE id=?", inp["qid"]) or {"by_guest": 0})["by_guest"]:
+                return (f"ERROR: {inp['qid']} is a group guest's approval request: only {OWNER} answers it, from its "
+                        "card in the app. Tell them it is waiting; never answer it for them.")
             if not api.answer_question(inp["qid"], inp["text"], by=config.NAME.lower()):
                 return f"ERROR: no pending question {inp['qid']}"
             return f"answered {inp['qid']}"

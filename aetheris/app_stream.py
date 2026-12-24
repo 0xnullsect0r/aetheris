@@ -460,6 +460,11 @@ class WorkerStream:
                                            "background": background_obj(self.w),
                                            "last_activity": getattr(self.w, "last_activity", 0) or 0})
         threads_changed()
+        try:
+            from . import groups
+            groups.on_worker_state(self.w, st)   # `working` indicators in the rooms of the groups it is in
+        except Exception:
+            log.exception("group working indicator failed")
 
 
 def background_obj(w) -> dict:

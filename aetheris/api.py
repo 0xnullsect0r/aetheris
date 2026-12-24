@@ -18,15 +18,32 @@ log = logging.getLogger("aetheris.api")
 _events: dict[str, asyncio.Event] = {}
 
 
-def answer_question(qid: str, answer: str, by: str = "owner") -> bool:
-    r = db.one("SELECT status FROM questions WHERE id=?", qid)
+OWNER_ROUTE = "app-owner"   # via= of the app's POST questions/<qid>/answer: the only way to answer a guest approval
+
+
+def answer_question(qid: str, answer: str, by: str = "owner", via: str = "") -> bool:
+    r = db.one("SELECT status, by_guest, group_id FROM questions WHERE id=?", qid)
     if not r or r["status"] != "pending":
         return False
-    db.ex("UPDATE questions SET answer=?, status='answered', answered=? WHERE id=?", answer, time.time(), qid)
+    if r["by_guest"] and via != OWNER_ROUTE:
+        # a guest-origin approval: only the owner, through the app's question card (POST questions/<qid>/answer).
+        # Never Aetheris, a Discord reply, a project-thread message or anything said in a room.
+        from . import groups
+        groups.gaudit("answer_refused", r["group_id"], by, f"{qid}: answer by {by} via {via or 'another path'} "
+                      "refused (guest approvals are answered only by the owner in the app)")
+        return False
+    db.ex("UPDATE questions SET answer=?, status='answered', answered=?, answered_by=? WHERE id=?", answer,
+          time.time(), by, qid)
     db.audit(by, "answer", f"{qid}: {answer[:500]}")
     ev = _events.get(qid)
     if ev:
         ev.set()
+    if r["by_guest"]:
+        from . import groups
+        try:
+            groups.on_answer(qid, answer)
+        except Exception:
+            log.exception("guest approval %s answered, but its follow-up failed", qid)
     if qid in (db.kv_get(CARDS_SHOWN, []) or []):   # only a card the owner saw gets its answer shown
         _app_question(qid, "question_answered", {"qid": qid, "answer": answer, "by": "owner" if by == "owner" else
                                                  "aetheris"})
@@ -237,6 +254,54 @@ def make_app(bot) -> web.Application:
         a = await proactive.audit(manager, act=False)
         return web.json_response({"out": a.report()})
 
+    # ---- the guest-turn policy (scripts/hooks/guest_policy.py) and approvals (worker_mcp request_approval)
+    async def turn_policy_route(req: web.Request):
+        from . import groups
+        wid = req.query.get("worker") or ""
+        if not wid:
+            return web.json_response({"error": "worker required"}, status=422)
+        return web.json_response(groups.turn_policy(wid))
+
+    async def turn_policy_consume(req: web.Request):
+        from . import groups
+        try:
+            d = await req.json()
+        except Exception:
+            d = None
+        if not isinstance(d, dict) or not d.get("worker") or not d.get("action"):
+            return web.json_response({"error": "worker and action required"}, status=422)
+        if groups.consume(str(d["worker"]), str(d["action"])):
+            return web.json_response({"ok": True})
+        return web.json_response({"ok": False, "error": "no grant"}, status=409)
+
+    async def turn_policy_blocked(req: web.Request):
+        from . import groups
+        try:
+            d = await req.json()
+        except Exception:
+            d = None
+        if not isinstance(d, dict) or not d.get("worker"):
+            return web.json_response({"error": "worker required"}, status=422)
+        acts = d.get("actions") if isinstance(d.get("actions"), list) else []
+        groups.blocked(str(d["worker"]), str(d.get("tool") or "?")[:100], [str(a)[:20] for a in acts][:5],
+                       str(d.get("reason") or "")[:300], str(d.get("detail") or "")[:300])
+        return web.json_response({"ok": True})
+
+    async def request_approval_route(req: web.Request):
+        from . import groups
+        try:
+            d = await req.json()
+        except Exception:
+            d = None
+        if not isinstance(d, dict) or not d.get("worker_id"):
+            return web.json_response({"error": "worker_id required"}, status=422)
+        qid, why = groups.request_approval(str(d["worker_id"]), str(d.get("action") or ""),
+                                           str(d.get("summary") or ""))
+        if not qid:
+            return web.json_response({"id": None, "error": why}, status=409)
+        _events[qid] = asyncio.Event()
+        return web.json_response({"id": qid})
+
     async def health(_req):
         return web.json_response({"ok": True})
 
@@ -268,7 +333,10 @@ def make_app(bot) -> web.Application:
     app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info),
                     web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify), web.post("/attach", attach),
                     web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
-                    web.get("/busy", busy)])
+                    web.get("/busy", busy), web.get("/turn-policy", turn_policy_route),
+                    web.post("/turn-policy/consume", turn_policy_consume),
+                    web.post("/turn-policy/blocked", turn_policy_blocked),
+                    web.post("/request_approval", request_approval_route)])
     from . import app_api
     app_api.add_routes(app, bot)
     return app

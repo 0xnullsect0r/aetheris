@@ -237,8 +237,6 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
     """A message in a project thread: like writing in its Discord thread (the worker gets it, a pending question
     is answered, a paused project resumes), or to Aetheris with this project as context. images: attachment ids
     (image blocks for the brain or the worker; a pending question's answer can only be text, so it names them)."""
-    from . import api
-    from .bot import resolve_choice
     p = threads.canonical(project)
     w = project_worker(p)
     if to != "aetheris" and not _addressed(text) and project_state(p) == "done":
@@ -268,16 +266,9 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
             if images:
                 return await bot.resume_project(p, text, images=images)
             return await bot.resume_project(p, text)
-        pend = db.q("SELECT id, options FROM questions WHERE worker_id=? AND status='pending' ORDER BY created", w.id)
-        if pend:
-            ans = resolve_choice(text, json.loads(pend[-1]["options"] or "[]")) if text else ""
-            if images:
-                metas = [m for m in (attachments.get(a) for a in images) if m]
-                ans = (ans + " " + attachments.note(metas, ", not shown here")).strip()
-            api.answer_question(pend[-1]["id"], ans)
+        if answer_pending(w, text, images):
             return "answered"
-        from . import bgprobe
-        if not w.busy and not w.proc_alive() and bgprobe.is_live(w.session_id or ""):
+        if orphan_live(w):
             # its session still runs on the worker host, cut off from us by a restart: sending now would start a
             # second process on that session (ending the running one mid-turn). It gets the message when the turn
             # ends, as in Discord threads.
@@ -288,11 +279,44 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
             hub.emit(app_hub.project_thread(p), "notice", {"text": "Its agent is in the middle of a turn: it gets "
                      "your message when that turn ends.", "level": "info"})
             return "queued"
-        if images:
-            await w.send(text, images=images)
-        else:
-            await w.send(text)
+        await send_to(w, text, images)
         return "sent"
+
+
+def pending_question(w):
+    """The worker's newest pending question the owner's message can answer (never a guest-origin approval: those
+    are answered only through POST questions/<qid>/answer). -> row(id, options) | None."""
+    return db.one("SELECT id, options FROM questions WHERE worker_id=? AND status='pending' AND COALESCE(by_guest,0)=0 "
+                  "ORDER BY created DESC LIMIT 1", w.id)
+
+
+def answer_pending(w, text: str, images: list[str] | None = None) -> bool:
+    """The owner's message answers the worker's pending question, if it has one (a choice by number or text; images
+    are named, an answer can only be text). -> answered."""
+    from . import api
+    from .bot import resolve_choice
+    q = pending_question(w)
+    if not q:
+        return False
+    ans = resolve_choice(text, json.loads(q["options"] or "[]")) if text else ""
+    if images:
+        metas = [m for m in (attachments.get(a) for a in images) if m]
+        ans = (ans + " " + attachments.note(metas, ", not shown here")).strip()
+    return api.answer_question(q["id"], ans)
+
+
+def orphan_live(w) -> bool:
+    """Its session still runs on the worker host, cut off from us by a restart (a send now would start a second
+    process on that session)."""
+    from . import bgprobe
+    return not w.busy and not w.proc_alive() and bgprobe.is_live(w.session_id or "")
+
+
+async def send_to(w, text: str, images: list[str] | None = None) -> None:
+    if images:
+        await w.send(text, images=images)
+    else:
+        await w.send(text)
 
 
 async def archive(bot, p: str) -> tuple[int, str]:
@@ -568,7 +592,7 @@ def add_routes(app: web.Application, bot) -> None:
         if not r:
             return err(404, "unknown question")
         if r["status"] != "pending" or not api.answer_question(
-                qid, resolve_choice(d["answer"], json.loads(r["options"] or "[]"))):
+                qid, resolve_choice(d["answer"], json.loads(r["options"] or "[]")), via=api.OWNER_ROUTE):
             return err(409, "already answered")
         return web.json_response({"ok": True})
 
@@ -792,6 +816,8 @@ def add_routes(app: web.Application, bot) -> None:
         web.get(P + "/device/channel", device_channel), web.post(P + "/device/results", device_results),
         web.get(P + "/devices", devices_online), web.post(P + "/stt", stt),
         web.get(P + "/attachments/{aid}", download)])
+    from . import groups_api
+    groups_api.add_routes(app, bot)
 
 
 async def read_capped(req: web.Request, cap: int) -> bytes | None:
