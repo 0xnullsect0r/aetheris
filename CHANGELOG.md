@@ -5,6 +5,10 @@ Every commit on `main` is a build: version `<major.minor from pyproject.toml>.<c
 
 ## 2026-12-23
 
+- **0.4.138** `2ed6b0a` Share: the brain's share tool publishes files and documents on the owner's Share server
+- **0.4.137** `124f96c` Limbo: an answer to archive a project archives it (instead of restarting its agent to be told so)
+- **0.4.136** `f328451` Proactive loop: a closing invariant leaves no open project unexplained; re-attached idle agents are handled
+- **0.4.135** `d07131c` Proactive loop: nothing left hanging, no archive flip-flop (PLAN-proactive.md)
 - **0.4.134** `5edd9a3` Sunshine: kwin-virtual-output from source (it existed only as a compiled binary)
 - **0.4.133** `3be8363` Docs and deploy assets for a stranger's install: setup guide, references, changelog, sibling repos
 - **0.4.132** `81c2966` Voice: an empty transcript of a clip with speech in it is retried with the local recogniser
