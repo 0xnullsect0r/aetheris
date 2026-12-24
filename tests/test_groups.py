@@ -69,6 +69,8 @@ class FW(Worker):
             s.on_send(text)
         self.sent.append(text)
         self.busy = True
+        if getattr(self, "replays", True):
+            groups.on_replay(self, text)   # Claude Code (--replay-user-messages) echoes what it takes from stdin
 
 
 def fresh():
@@ -81,6 +83,8 @@ def fresh():
     db.kv_set(api.CARDS_SHOWN, [])
     manager.workers.clear()
     groups._working.clear()
+    groups._WAIT.clear()
+    groups._LIVE.clear()
     config.C.setdefault("environment", {})["standing_rules"] = ["Never force-push to main."]
 
 
@@ -710,3 +714,53 @@ def test_groups_audit_feed():
         assert (await c.get("/app/v1/groups-audit?after=x", headers=H)).status == 422
         assert (await c.get("/app/v1/groups-audit", headers=WH)).status == 401     # the worker token: no
     with_client(go)
+
+
+def test_only_the_turn_that_takes_the_envelope_answers_the_room():
+    """Found live (2026-12-24): a worker with background jobs ended an empty turn, then a turn with private text,
+    before Claude Code took the room envelope from stdin. Neither may close the room turn or reach the room, and the
+    guest policy holds only once the envelope is consumed (its replay), until that turn ends."""
+    fresh()
+    w = add_worker()
+    w.replays = False   # the real CLI echoes the envelope when it takes it up, not when it is written
+    groups.put("dad", groups.validate(snapshot()))
+
+    async def go(c, _b):
+        await c.post("/app/v1/groups/dad/messages", json={"text": "Is the build green?"}, headers=actor_h(GUEST))
+        assert await until(lambda: w.sent)
+        envelope = w.sent[0]
+        # a background job's turns end first: an empty one, then one with private text
+        await w._handle_event({"type": "result", "result": "", "total_cost_usd": 0.0})
+        await w._handle_event({"type": "assistant", "message": {"content": [{"type": "text", "text": "For the owner: a private note."}]}})
+        await w._handle_event({"type": "result", "result": "For the owner: a private note.", "total_cost_usd": 0.0})
+        assert db.one("SELECT status FROM group_turns")["status"] == "running"
+        assert groups.turn_policy(w.id)["origin"] is None          # not the room's turn: no guest policy
+        # Claude Code takes the envelope: the room turn is live
+        await w._handle_event({"type": "user", "isReplay": True, "message": {"role": "user", "content": [{"type": "text", "text": envelope}]}})
+        assert groups.turn_policy(w.id)["origin"] == "guest:3@dad"
+        await w._handle_event({"type": "assistant", "message": {"content": [{"type": "text", "text": "Yes, it's green."}]}})
+        await w._handle_event({"type": "result", "result": "Yes, it's green.", "total_cost_usd": 0.0})
+        assert db.one("SELECT status FROM group_turns")["status"] == "done"
+        assert groups.turn_policy(w.id)["origin"] is None
+        # the next background turn is private again
+        await w._handle_event({"type": "result", "result": "Another private note.", "total_cost_usd": 0.0})
+    with_client(go)
+    replies = [e["data"]["text"] for e in room_events() if e["kind"] == "message" and e["data"]["role"] == "assistant"]
+    assert replies == ["Yes, it's green."]
+
+
+def test_a_room_message_never_taken_up_fails_after_the_wait():
+    fresh()
+    w = add_worker()
+    w.replays = False
+    groups.put("dad", groups.validate(snapshot()))
+
+    async def go(c, _b):
+        await c.post("/app/v1/groups/dad/messages", json={"text": "Hello?"}, headers=actor_h(GUEST))
+        assert await until(lambda: w.sent)
+        for q in groups._WAIT.values():   # sent long ago
+            q[:] = [(rid, pfx, t - groups.WAIT_S - 1) for (rid, pfx, t) in q]
+        await w._handle_event({"type": "result", "result": "", "total_cost_usd": 0.0})
+    with_client(go)
+    assert db.one("SELECT status FROM group_turns")["status"] == "failed"
+    assert any("didn't take that message up" in (e["data"].get("text") or "") for e in room_events() if e["kind"] == "notice")

@@ -273,6 +273,10 @@ class Worker:
                "--verbose", "--model", model, "--permission-mode", "bypassPermissions",
                "--mcp-config", mcp, "--append-system-prompt", sysp,
                "-n", f"{config.NAME.lower()}-{self.project}-{self.kind}"]
+        if config.get("groups.replay", True):
+            # the envelope of a group room message comes back when Claude Code takes it from stdin: that turn, and
+            # only that one, answers the room (groups.on_replay)
+            cmd.append("--replay-user-messages")
         if config.get("groups.hook", True):
             # the guest-turn policy (scripts/hooks/guest_policy.py): blocks edits, pushes, deploys, ssh, images and
             # Pass during a turn that answers a group guest, unless allowed or approved (docs/groups.md)
@@ -485,7 +489,12 @@ class Worker:
         if t == "stream_event":
             return   # token deltas: only the app uses them
         try:
-            if t == "assistant":
+            if t == "user" and ev.get("isReplay") and not relayed:
+                content = (ev.get("message") or {}).get("content")
+                text = content if isinstance(content, str) else "\n".join(
+                    b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+                _room_replay(self, text)
+            elif t == "assistant":
                 for b in ev.get("message", {}).get("content", []):
                     if b.get("type") == "text" and b.get("text", "").strip() and \
                             not app_stream.is_placeholder(b["text"]):
@@ -659,6 +668,14 @@ def _room_turn(wid: str):
     except Exception:
         log.exception("room turn lookup for %s", wid)
         return None
+
+
+def _room_replay(w: "Worker", text: str) -> None:
+    try:
+        from . import groups
+        groups.on_replay(w, text)
+    except Exception:
+        log.exception("room replay of %s", w.id)
 
 
 def _room_turn_end(w: "Worker", res: str) -> None:

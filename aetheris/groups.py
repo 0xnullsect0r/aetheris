@@ -58,6 +58,40 @@ BOT = None    # set by add_routes: the bot (resume_project, report_to_main)
 # neither deferred nor joined by tasks queued for that worker).
 ROOM_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("aetheris_room_send", default=False)
 
+# Which turn answers a room message (2026-12-24, found live): the first turn end after the send isn't it. A worker
+# with background jobs ends notification turns of its own (some empty, some with private text) before Claude Code
+# takes the envelope from stdin. Workers run with --replay-user-messages, so the envelope comes back on stdout the
+# moment it is consumed: only then is the room turn live (mirrored at its end, and the guest policy in force).
+REPLAY = bool(config.get("groups.replay", True))
+WAIT_S = 15 * 60                                # no replay by then: the room turn failed
+_WAIT: dict[str, list[tuple[int, str, float]]] = {}   # project -> [(row id, envelope prefix, sent at)]
+_LIVE: dict[str, int] = {}                      # worker id -> the row id of its live room turn
+PREFIX = 160
+
+
+def expect(project: str, rid: int, text: str) -> None:
+    """A room envelope is being sent to `project`'s agent: its turn starts when the replay of `text` comes back."""
+    _WAIT.setdefault(threads.canonical(project), []).append((rid, text.strip()[:PREFIX], time.time()))
+
+
+def on_replay(w, text: str) -> None:
+    """A user message the worker just took from stdin (Claude Code's replay). Ours → that room turn is live."""
+    q = _WAIT.get(threads.canonical(w.project)) or []
+    t = (text or "").strip()
+    for i, (rid, pfx, _) in enumerate(q):
+        if pfx and t.startswith(pfx):
+            q.pop(i)
+            _LIVE[w.id] = rid
+            w._last_text = ""
+            _set(rid, worker_id=w.id)
+            return
+
+
+def live_row(wid: str):
+    """The room turn this worker is answering right now (its envelope consumed), or None."""
+    rid = _LIVE.get(wid)
+    return _row(rid) if rid else None
+
 
 def room(gid: str) -> str:
     return "group:" + gid
@@ -756,6 +790,7 @@ async def _send(g: dict, actor: dict, rid: int, w, text: str, images: list[str])
     r = _row(rid)
     _set(rid, status="running", worker_id=w.id, worker_turn=(getattr(w, "turns", 0) or 0) + 1)
     _project_notice(g, actor, w.project, r["text"])
+    expect(w.project, rid, text)
     from .app_api import send_to
     tok = ROOM_SEND.set(True)
     w._room_sending = True
@@ -792,10 +827,12 @@ async def _wake(bot, g: dict, actor: dict, rid: int, p: str, st: str, perms: dic
             return await dispatch(bot, rid)
     _set(rid, status="running", worker_id=None)
     _project_notice(g, actor, p, r["text"])
+    wrapped = _wrapped(g, actor, r["text"], perms)
+    expect(p, rid, wrapped)
     tok = ROOM_SEND.set(True)
     try:
         with app_hub.origin("app"):
-            out = await bot.resume_project(p, _wrapped(g, actor, r["text"], perms))
+            out = await bot.resume_project(p, wrapped)
     except Exception as e:
         log.exception("waking %s for room message %s failed", p, rid)
         _set(rid, status="failed")
@@ -828,14 +865,17 @@ def on_turn_end(w, result: str) -> None:
     """A worker's turn ended (the stream's result, or end_turn in a relayed session log): a room turn's reply is
     mirrored into the room (text only, through the outbound guard), then whatever waited for the worker goes in."""
     try:
-        rows = _running_for(w)
-        for r in rows:
-            g = get(r["group_id"])
-            _set(r["id"], status="done", worker_id=w.id)
-            text = (result or "").strip() or (getattr(w, "_last_text", "") or "").strip()
-            if g and text and r is rows[-1]:
-                p = threads.canonical(w.project)
-                say(g, {"type": "agent", "id": p, "name": agent_title(p)}, text, project=p)
+        if REPLAY:
+            _end_replayed(w, result)
+        else:
+            rows = _running_for(w)
+            for r in rows:
+                g = get(r["group_id"])
+                _set(r["id"], status="done", worker_id=w.id)
+                text = (result or "").strip() or (getattr(w, "_last_text", "") or "").strip()
+                if g and text and r is rows[-1]:
+                    p = threads.canonical(w.project)
+                    say(g, {"type": "agent", "id": p, "name": agent_title(p)}, text, project=p)
         w._last_text = ""
     except Exception:
         log.exception("mirroring the room turn of %s failed", getattr(w, "id", "?"))
@@ -845,10 +885,48 @@ def on_turn_end(w, result: str) -> None:
         pass
 
 
+def _end_replayed(w, result: str) -> None:
+    """A turn ended. Only the turn that consumed a room envelope is that room's (mirrored); a room message still
+    waiting for its replay stays open, unless it waited WAIT_S (then it failed, with a notice)."""
+    rid = _LIVE.pop(w.id, None)
+    if rid:
+        r = _row(rid)
+        if r and r["status"] == "running":
+            g = get(r["group_id"])
+            _set(rid, status="done", worker_id=w.id)
+            text = (result or "").strip() or (getattr(w, "_last_text", "") or "").strip()
+            if g and text:
+                p = threads.canonical(w.project)
+                say(g, {"type": "agent", "id": p, "name": agent_title(p)}, text, project=p)
+    waiting = {x[0] for x in _WAIT.get(threads.canonical(w.project)) or []}
+    now = time.time()
+    for r in _running_for(w):
+        if r["id"] == rid:
+            continue
+        sent = next((t for (i, _, t) in _WAIT.get(threads.canonical(w.project)) or [] if i == r["id"]), None)
+        if r["id"] in waiting and sent and now - sent < WAIT_S:
+            continue   # not consumed yet: this was another turn (a background job's), not the room's
+        _forget(r["id"])
+        _set(r["id"], status="failed", worker_id=w.id)
+        g = get(r["group_id"])
+        if g:
+            notice(g["id"], f"{agent_title(w.project)} didn't take that message up; try again.", "warn")
+        gaudit("stale_turn", r["group_id"], "system", f"room turn {r['id']} of {w.id}: no replay of its envelope")
+
+
+def _forget(rid: int) -> None:
+    for q in _WAIT.values():
+        q[:] = [x for x in q if x[0] != rid]
+    for k, v in list(_LIVE.items()):
+        if v == rid:
+            _LIVE.pop(k, None)
+
+
 def on_worker_exit(w) -> None:
     """The worker's process ended without finishing its room turn (crash, interrupt, halt)."""
     try:
         for r in _running_for(w):
+            _forget(r["id"])
             _set(r["id"], status="failed", worker_id=w.id)
             g = get(r["group_id"])
             if g:
@@ -863,6 +941,7 @@ def close_stale(w, why: str = "the owner wrote") -> None:
     """A room turn left open with no turn running (e.g. its process ended while the backend was down) is over: the
     owner wrote to the worker, or the next room message is for it."""
     for r in _running_for(w):
+        _forget(r["id"])
         _set(r["id"], status="failed", worker_id=w.id)
         gaudit("stale_turn", r["group_id"], "system", f"room turn {r['id']} of {w.id} closed: {why}")
 
@@ -908,6 +987,11 @@ async def flush(w) -> None:
 
 # ---------------------------------------------------------------- turn policy and approvals
 def _turn_for_worker(wid: str):
+    if REPLAY:
+        # the guest policy holds while the worker answers the room message (its envelope consumed), never for a
+        # background turn of its own that happens to run while the message waits
+        r = live_row(wid)
+        return r if r and r["status"] == "running" else None
     r = room_turn(wid)
     if r:
         return r
