@@ -43,6 +43,12 @@ mkdir config && curl -fsSL https://raw.githubusercontent.com/0xnullsect0r/aether
 4. Open `PUBLIC_URL`, create the owner on `/setup` (before the proxy is public, or set `SETUP_TOKEN`), and go on with
    [Pair your phone](#pair-your-phone-and-desktop).
 
+What to expect (tested from a fresh clone, Dec 2026): the image is about 4 GB (Python, the Claude Code CLI, ffmpeg,
+the speech and memory libraries; `--build-arg WITH_CLAUDE=0` / `WITH_FFMPEG=0` slim it). On first start the brain
+downloads the local Kokoro voice (~300 MB from Hugging Face) in the background; set `voice.enabled: false` if you don't
+want voice. Inside a container `GET /app/v1/info` reports the version as `major.minor` only (there is no git checkout
+to count builds from); the image tag says which release it is.
+
 The agents run inside the container with the subscription token. To run them on another machine instead, use layout
 B for the orchestrator and run only the `web` service from the compose file (`AETHERIS_API_URL` pointing at the
 orchestrator, the same `AETHERIS_APP_TOKEN` on both).
@@ -137,6 +143,16 @@ Optional: override the API spend caps with a drop-in instead of `config.yaml`
 Run only the `web` service from the [aetheris-app](https://github.com/0xnullsect0r/aetheris-app) compose file, on the
 VM or anywhere that reaches the API, with `AETHERIS_API_URL=http://<api.host>:<api.port>` and the same
 `AETHERIS_APP_TOKEN`. Put HTTPS in front of it, open it and create the owner on `/setup`.
+
+If you build the orchestrator image from this repository yourself (instead of the published one):
+
+```sh
+git clone https://github.com/0xnullsect0r/aetheris.git && cd aetheris
+mkdir -p config && cp config.example.yaml config/config.yaml && cp .env.example config/aetheris.env   # edit both
+docker compose up -d --build          # this repo's docker-compose.yml: headless, API on 127.0.0.1:8787
+curl -s -H "Authorization: Bearer $AETHERIS_APP_TOKEN" http://127.0.0.1:8787/app/v1/info
+docker compose exec aetheris claude   # once: log Claude Code in for the agents (or set CLAUDE_CODE_OAUTH_TOKEN)
+```
 
 ## Layout C: one machine
 
