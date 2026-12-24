@@ -27,6 +27,9 @@ from . import config, db, threads
 log = logging.getLogger("aetheris.limbo")
 KV = "limbo_state"            # key -> {"resumes": [ts], "outcome": str, "at": ts}
 KV_QUESTIONS = "limbo_questions"   # qid -> {"key", "wid"}
+NOTHING_NEW_RX = re.compile(r"\b(nothing (?:new|more|else|is needed|needed)|no(?:thing)? new (?:work|task)|keep (?:it |"
+                            r"\w+ )?(?:active|open)|wait (?:for|on) (?:his|her|their|the owner'?s?) feedback|"
+                            r"no next step)\b", re.I)
 ARCHIVE_ANSWER_RX = re.compile(r"^\W*(archive|mark (it )?done|close it)\b", re.I)
 
 DONE_RX = re.compile(r"(^|\n)\W*(done|complete|completed|finished)\b", re.I)
@@ -93,6 +96,7 @@ def reset(key: str) -> None:
         st[key]["resumes"] = []
         st[key].pop("outcome", None)
         st[key].pop("prev", None)
+        st[key].pop("standby_ack", None)
         _save(st)
 
 
@@ -276,7 +280,7 @@ def resumes_of(key: str) -> list[float]:
 
 
 # ---------------------------------------------------------------- acting
-def create_question(worker_id: str, text: str, key: str, bot=None) -> str:
+def create_question(worker_id: str, text: str, key: str, bot=None, kind: str = "") -> str:
     """A pending question to the owner on behalf of the agent (shown in the app and relayed once); the owner's
     answer resumes the agent (answered_questions). One per project: a question still pending is reused."""
     old = pending_question(key)
@@ -303,7 +307,7 @@ def create_question(worker_id: str, text: str, key: str, bot=None) -> str:
     if bot is not None and hasattr(bot, "post_question"):
         asyncio.create_task(bot.post_question(qid))
     qs = db.kv_get(KV_QUESTIONS, {}) or {}
-    qs[qid] = {"key": key, "wid": worker_id}
+    qs[qid] = {"key": key, "wid": worker_id, "kind": kind}
     db.kv_set(KV_QUESTIONS, qs)
     return qid
 
@@ -333,6 +337,14 @@ async def answered_questions(manager, a) -> None:
         if w is None:
             continue
         proactive.mark_project(q["key"], "active", "the owner answered its open items", by="owner")
+        if q.get("kind") == "standby" and NOTHING_NEW_RX.search(ans):
+            # "nothing new, keep it active, wait": acknowledged. Resuming the agent only made it answer DONE again,
+            # which raised the same question again (a loop)
+            st = _state()
+            st.setdefault(q["key"], {}).update(standby_ack=True, outcome="standby", at=time.time())
+            _save(st)
+            a.actions.append(f"{threads.title(q['key'])}: the owner said nothing new; it stays open quietly")
+            continue
         try:
             await w.send(f"({config.NAME}) {config.OWNER} answered your open items: {r['answer']}\n"
                          "Continue with that now; when the task is finished, reply with one line starting DONE:.")
@@ -358,6 +370,11 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     title = threads.title(key)
     verdict, reasons, evidence = None, [], ""
     e = _state().get(key) or {}
+    if kind == "done" and e.get("standby_ack"):
+        # the owner already said "nothing new, keep it open": stay open quietly; no new question for every DONE
+        a.info.append(f"{title}: standby (done for now; the owner said keep it open and wait)")
+        note(key, "standby", now)
+        return "standby"
     if kind == "done" and e.get("outcome") == "standby" and e.get("sig") == proactive.row_sig(latest):
         a.info.append(f"{title}: standby (done for now, stays open)")
         return "standby"          # nothing changed since it was verified: no new check every tick
@@ -377,7 +394,8 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         # pinned / reopened by the owner: never archived. Done and verified, so it waits on the owner with one
         # question (what next?) instead of sitting idle with nobody told
         qid = create_question(w.id, f"{title} is done for now and stays open ({evidence or 'checked'}): "
-                                    f"{res[-300:] or 'no result text'}. Anything next for it?", key, bot)
+                                    f"{res[-300:] or 'no result text'}. Anything next for it?", key, bot,
+                              kind="standby")
         proactive.mark_project(key, "waiting", f"done for now, stays open; asked what is next ({qid})"[:300], by="rule")
         _asked(key, qid)
         a.actions.append(f"{title}: done and verified, pinned so not archived; asked the owner what is next ({qid})")

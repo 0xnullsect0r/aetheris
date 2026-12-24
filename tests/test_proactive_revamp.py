@@ -244,3 +244,34 @@ def test_no_flip_flop_when_ci_is_running_or_the_agent_is_mid_turn(monkeypatch):
     a = run(proactive.audit(m, **probes(sessions={w.session_id})))
     assert any("busyrepo: working (re-attached" in x for x in a.info), a.info
     assert not any("busyrepo" in x for x in a.actions), a.actions
+
+
+def test_standby_answered_nothing_new_stays_quiet(monkeypatch):
+    """Live loop (12-24): a pinned, done project asked 'anything next?', the answer was 'nothing new, keep it active',
+    the agent was resumed with that, answered DONE again, and the same question came back every tick."""
+    reset()
+    config.C["limbo"]["pinned_projects"] = ["proj"]
+    m = Manager()
+    w = add(m, "proj", result="DONE: shipped")
+    asyncio.run(_standby(monkeypatch, w, "DONE: shipped"))
+    qid = limbo.pending_question("proj")
+    assert qid
+    db.ex("UPDATE questions SET status='answered', answer='Nothing new is needed; keep it active and wait for his "
+          "feedback.' WHERE id=?", qid)
+    a = proactive.Audit()
+    run(limbo.answered_questions(m, a))
+    assert w.sent == [] and any("stays open quietly" in x for x in a.actions)
+    out = asyncio.run(_standby(monkeypatch, w, "DONE: shipped (confirmed again)"))
+    assert out == "standby" and limbo.pending_question("proj") is None              # no new question
+    assert proactive.disposition("proj", time.time()) is not None                    # explained for the invariant
+    proactive.mark_project("proj", "active", "the owner wrote to it", by="owner")     # new owner input: ack ends
+    assert not (db.kv_get(limbo.KV) or {}).get("proj", {}).get("standby_ack")
+
+
+async def _standby(monkeypatch, w, result):
+    async def verify(cwd, key, result_, now):
+        return "pass", [], "head abc"
+    monkeypatch.setattr(limbo, "verify", verify)
+    a = proactive.Audit()
+    return await limbo.handle(w, {"last_result": result, "id": w.id, "last_activity": 0}, "proj", a, None, None,
+                              time.time())

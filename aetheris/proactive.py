@@ -1105,6 +1105,8 @@ def disposition(key: str, now: float, latest=None) -> str | None:
         return "waiting for its CI run to finish"
     if e.get("outcome") == "not_yet" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "just went idle; next step at limbo.idle_minutes"
+    if e.get("outcome") == "standby" and e.get("standby_ack"):
+        return "done for now; the owner said keep it open and wait for their feedback"
     if e.get("outcome") == "standby" and latest is not None and e.get("sig") == row_sig(latest):
         return "done for now (pinned); the owner was asked what is next"
     return None

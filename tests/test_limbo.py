@@ -84,7 +84,7 @@ def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, r
     monkeypatch.setattr(limbo, "verify", verify)
     monkeypatch.setattr(proactive, "_resume", resume)
     monkeypatch.setattr(proactive, "mark_project", lambda k, s, n="", until=None, **kw: marks.append((k, s, n)))
-    monkeypatch.setattr(limbo, "create_question", lambda wid, text, key, bot=None: questions.append(text) or "q123")
+    monkeypatch.setattr(limbo, "create_question", lambda wid, text, key, bot=None, **kw: questions.append(text) or "q123")
     a = proactive.Audit()
     out = asyncio.run(limbo.handle(W(idle=idle), {"last_result": result}, "proj", a, None, None, NOW))
     return out, marks, sent, questions, a
