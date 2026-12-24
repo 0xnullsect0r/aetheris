@@ -96,6 +96,40 @@ server other than your own is refused inside the Discord client (`guard.py`).
 starts a builder in that repo that implements a capability, tests it, commits, pushes and runs
 `deploy/self-deploy.sh` (automatic rollback if unhealthy). See [upgrading.md](upgrading.md).
 
+## Share (publishing files and papers)
+
+Share is a separate service that hosts what the owner asks to put online: papers (Markdown, PDF, Word), HTML pages,
+images, video, code and plain downloads, each on a page with a copy-link button, a download button and name-only
+comments. It runs at an address of your own (e.g. `https://share.example.com`); the server lives in the owner's site
+repository (`docs/share.md` there), the client in the `share` repository (an MCP server and a CLI in one file,
+`dist/share.mjs`, Node 22, no runtime dependencies).
+
+**Only Aetheris publishes.** There is one API token, held in the secrets vault (item `Share API token (Aetheris)`);
+visitors only read, download and comment, and the site has no upload form anywhere. Builders never get the token: when
+a builder produces something worth publishing, it tells the brain the file path, and the brain publishes it when the
+owner asks.
+
+1. Install the client on the brain host: copy `dist/share.mjs` and `bin/share-launch` from the `share` repository
+   (`/opt/share/dist/share.mjs`, `/opt/share/bin/share-launch`, a link in `/usr/local/bin`). `share-launch` reads the
+   token from the vault with `pass-cli` when `SHARE_TOKEN` is not set, and never prints it. `SHARE_URL` points it at
+   another server.
+2. Check it: `share-launch token check` answers `ok` with the storage quota.
+3. Configure the brain's `share` tool: `share.enabled: true`, `share.url` (your server), `share.token_ref`
+   (`pass://Aetheris/Share API token (Aetheris)/password` or wherever you keep it) and optionally `share.command`
+   and `share.default_visibility`. Each call runs `share-launch` inside `pass-cli run` on the host that runs pass-cli,
+   so the token never enters the brain's process; paths are local to that host (inline `content` + `filename` works
+   from anywhere). Actions: `publish`, `list`, `get`, `delete`, `restore`, `comments`, `stats`, `check`. The prompt
+   rule: when the owner asks to put something online, share, host, upload or "send me a link", publish and reply with
+   the URL; unlisted for anything personal or private (ask when unsure); never secrets; passwords by DM only. For
+   other MCP clients, `share-launch mcp` is a stdio MCP server with the same operations.
+
+`share_publish` takes a path (a file or a directory, which becomes a bundle), several paths, or inline `content` plus
+a `filename`, and returns the page URL, the download URL, the id, the visibility, the expiry and the SHA-256. Public
+items get a readable address (`/my-paper`); unlisted and password items a random 12-character one. Large files go up
+resumably (tus, 50 MB chunks). A client-side secret guard refuses files that look like keys or tokens (`.env`,
+private keys, `*.pem`, Anthropic/OpenAI/GitHub/AWS/Discord/Stripe/Slack tokens) unless `allow_secret_risk` is set.
+The `share` repository's README documents every tool and CLI command.
+
 ## Monitors
 
 `monitors.sites` (name → URL that must answer) and `monitors.disks` (mount point on the worker host → alert percent):

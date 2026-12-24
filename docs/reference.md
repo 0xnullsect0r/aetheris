@@ -51,6 +51,7 @@ in sync with the defaults (`tests/test_config.py`). This page lists the sections
 | `mirror` | continuous copy of the worker host onto a standby | [workers.md](workers.md#failover) |
 | `governor` | pacing of the weekly Claude subscription usage | [workers.md](workers.md#usage-governor) |
 | `limbo` | the "no suspended limbo" rule for open projects | [workers.md](workers.md#the-limbo-rule) |
+| `share` | the `share` tool: publishing on your Share server | [integrations.md](integrations.md#share-publishing-files-and-papers) |
 | `home_assistant` | the `device` tool's `ha_*` actions | [integrations.md](integrations.md#home-assistant) |
 | `devices` | paired desktops/phones, consent timeout | [integrations.md](integrations.md#devices-desktops-and-phones) |
 | `storage` | one-time renames when upgrading an old database | [upgrading.md](upgrading.md) |

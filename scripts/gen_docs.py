@@ -30,6 +30,7 @@ sunshine: {enabled: true}
 self_evolve: {enabled: true, repo: ~/aetheris}
 community_watch: {enabled: true, name: Testers, guild_id: 1, project: example, repo: ~/example}
 secrets_vault: {provider: proton-pass}
+share: {enabled: true, token_ref: pass://Vault/Share/password}
 home_assistant: {enabled: true, url: https://homeassistant.example.com, token_ref: pass://Vault/Item/password}
 """
 

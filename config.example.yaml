@@ -386,6 +386,15 @@ limbo:                             # "no suspended limbo": every open project is
                                    # reopens is pinned automatically
   live_urls: {}                    # project -> URL that must answer 2xx/3xx before done counts as verified
 
+share:                             # the `share` tool: publish files/documents on your Share server (docs/integrations.md)
+  enabled: false
+  url: ""                          # the server, e.g. https://share.example.com ("" = the client's default)
+  command: share-launch            # the client on the host that runs pass-cli (it publishes files from there)
+  token_ref: ""                    # pass://<Vault>/<Item>/password: the Share API token, injected at call time by
+                                   # `pass-cli run` (needs secrets_vault.provider); never stored or logged here
+  default_visibility: unlisted     # public | unlisted | password
+  timeout_seconds: 600             # large uploads take a while
+
 home_assistant:                    # the house, through the device tool's ha_* actions (REST API)
   enabled: false
   url: ""                          # e.g. https://homeassistant.example.com (tried first)

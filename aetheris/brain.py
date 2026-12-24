@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import app_stream
 from . import availability as av
+from . import share as share_mod
 from . import config, db, devices, home, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
@@ -342,6 +343,28 @@ TOOLS = [
                                      'confirm': {'type': 'boolean'}},
                       'required': ['action', 'device', 'command', 'cwd', 'target', 'reason', 'entity', 'service',
                                    'data', 'filter', 'confirm']}},
+    {'name': 'share',
+     'description': (f"Publish files and documents online on {config.possessive(OWNER)} Share server and manage them. "
+                     f"When {OWNER} asks to put something online, share, host, upload or 'send me a link': action "
+                     "publish, then reply with the URL. publish: paths (files or a directory, comma/newline separated, "
+                     "on the publishing host; a directory becomes a bundle) OR content + filename (inline text: "
+                     "Markdown, HTML, code), optional title, slug, expires (30m|24h|7d|<ISO>), visibility public | "
+                     "unlisted (default; random link, never listed: use it for anything personal) | password "
+                     "(password '' = one is generated: send it to {OWNER} by DM only). Ask when unsure whether "
+                     "something may be public. Never publish secrets (the client refuses key/token-looking files). "
+                     "list (query) | get / delete / restore / stats (item: id or URL) | comments (item or '') | "
+                     "check (token and quota). Unused fields ''."),
+     'strict': True,
+     'input_schema': {'type': 'object',
+                      'additionalProperties': False,
+                      'properties': {'action': {'type': 'string', 'enum': list(share_mod.ACTIONS)},
+                                     'paths': {'type': 'string'}, 'content': {'type': 'string'},
+                                     'filename': {'type': 'string'}, 'title': {'type': 'string'},
+                                     'visibility': {'type': 'string'}, 'password': {'type': 'string'},
+                                     'expires': {'type': 'string'}, 'slug': {'type': 'string'},
+                                     'query': {'type': 'string'}, 'item': {'type': 'string'}},
+                      'required': ['action', 'paths', 'content', 'filename', 'title', 'visibility', 'password',
+                                   'expires', 'slug', 'query', 'item']}},
     {"type": "web_search_20260318", "name": "web_search", "max_uses": 3},
 ]
 
@@ -356,6 +379,7 @@ def _feature_on(name: str) -> bool:
             "self_evolve": lambda: config.enabled("self_evolve"),
             "community": lambda: config.enabled("community_watch"),
             "device": lambda: bool(config.get("devices.enabled", True)) or home.enabled(),
+            "share": lambda: share_mod.enabled(),
             }.get(name, lambda: True)()
 
 
@@ -1301,6 +1325,8 @@ class Brain:
             t = max(5, min(int(inp.get("timeout_seconds") or 120), 1800))
             return await jobs.run("ssh", f"{inp['host']}: {inp['command']}",
                                   ssh_access.run(inp["host"], inp["command"], t), key, t, inp.get("background"))
+        if name == "share":
+            return await share_mod.call(inp["action"], inp)
         if name == "restart_self":
             if not hasattr(self.bot, "request_restart"):
                 return "ERROR: this service can't restart itself here"

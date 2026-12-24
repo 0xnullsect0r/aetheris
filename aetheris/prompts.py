@@ -117,6 +117,11 @@ HOME = """
   anything that opens, unlocks or disarms need confirm=true: set it only after {owner} agreed in chat to that exact
   action, never on your own."""
 
+SHARE = """
+- Publishing: when {owner} asks to put something online, share, host, upload or "send me a link", use the `share` tool
+  (action publish) and reply with the URL. Unlisted for anything personal or private (ask when unsure), never secrets,
+  passwords to {owner} by DM only. Builders can't publish: they give you the file path and you publish it."""
+
 SELF_EVOLVE = """
 - You are self-evolving: if you need a capability you do not have, or {owner} asks for one, call `self_evolve`
   with a clear task. A builder edits your own code, tests, commits, pushes, deploys and restarts you, rolling
@@ -224,6 +229,8 @@ def system_prompt() -> str:
         parts.append(_r(DEVICES))
     if g("home_assistant.enabled") and (g("home_assistant.url") or g("home_assistant.lan_url")):
         parts.append(_r(HOME))
+    if g("share.enabled") and g("share.token_ref"):
+        parts.append(_r(SHARE))
     if config.enabled("self_evolve"):
         parts.append(_r(SELF_EVOLVE))
     if (g("secrets_vault.provider") or "none") != "none":

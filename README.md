@@ -47,7 +47,8 @@ are on) and an env file (secrets). A fresh clone runs after editing those two fi
   desktops, and sets timers, makes calls or sends texts on a paired phone; every action needs your consent on the device.
 - **Integrations, each off until configured:** SSH to your hosts, Proton Pass (secrets injected into commands, values
   never shown to the model; a separate one-vault write token), Home Assistant (status, scenes, services; locks, alarms
-  and garage doors need your explicit OK), Proxmox VE, Sunshine/Moonlight, desktop control for builders (KWin MCP), a
+  and garage doors need your explicit OK), Proxmox VE, Sunshine/Moonlight, publishing files and papers to your own Share server ("send me a link"), desktop
+  control for builders (KWin MCP), a
   read-only community watcher that triages bug reports into builders, and **self-evolution** (a builder extends
   Aetheris's own code and deploys it with automatic rollback). [docs/integrations.md](docs/integrations.md).
 - **Safety rails in code.** Spend caps, read-only access to every Discord server but your own, redaction of secrets
@@ -148,7 +149,6 @@ CI runs the tests, the privacy check, the tools reference check and gitleaks on 
 
 ## Known gaps
 
-- The share/publish system is not built yet; it will be documented here when it lands.
 - The wake-word model and the Android voice assistant live in the [app repo](https://github.com/0xnullsect0r/aetheris-app),
   not here.
 

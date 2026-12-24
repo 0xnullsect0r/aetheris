@@ -223,6 +223,8 @@ DEFAULTS: dict = {
                  "throttle_order": []},     # the rest: first = throttled first
     # No suspended limbo (aetheris/limbo.py): every open project runs, is archived (done, verified) or waits on the
     # owner; the proactive loop enforces it deterministically every tick.
+    "share": {"enabled": False, "url": "", "command": "share-launch", "token_ref": "", "default_visibility": "unlisted",
+              "timeout_seconds": 600},
     "home_assistant": {"enabled": False, "url": "", "lan_url": "", "token_ref": "", "timeout_seconds": 20,
                        "max_chars": 4000, "max_lines": 60},
     "devices": {"enabled": True, "consent_timeout_s": 300, "output_max_chars": 12000, "ping_seconds": 15},

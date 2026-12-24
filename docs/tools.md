@@ -164,6 +164,24 @@ Act on Alex's paired desktop devices (eDEX-DE sessions), listed in context as 'd
 | `filter` | string |  |
 | `confirm` | boolean |  |
 
+### `share`
+
+Publish files and documents online on Alex's Share server and manage them. When Alex asks to put something online, share, host, upload or 'send me a link': action publish, then reply with the URL. publish: paths (files or a directory, comma/newline separated, on the publishing host; a directory becomes a bundle) OR content + filename (inline text: Markdown, HTML, code), optional title, slug, expires (30m|24h|7d|<ISO>), visibility public | unlisted (default; random link, never listed: use it for anything personal) | password (password '' = one is generated: send it to {OWNER} by DM only). Ask when unsure whether something may be public. Never publish secrets (the client refuses key/token-looking files). list (query) | get / delete / restore / stats (item: id or URL) | comments (item or '') | check (token and quota). Unused fields ''.
+
+| Field | Type | Values |
+|---|---|---|
+| `action` | string | `publish`, `list`, `get`, `delete`, `restore`, `comments`, `stats`, `check` |
+| `paths` | string |  |
+| `content` | string |  |
+| `filename` | string |  |
+| `title` | string |  |
+| `visibility` | string |  |
+| `password` | string |  |
+| `expires` | string |  |
+| `slug` | string |  |
+| `query` | string |  |
+| `item` | string |  |
+
 ### `web_search`
 
 (built-in server tool)
