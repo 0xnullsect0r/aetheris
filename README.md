@@ -149,8 +149,6 @@ CI runs the tests, the privacy check, the tools reference check and gitleaks on 
 ## Known gaps
 
 - The share/publish system is not built yet; it will be documented here when it lands.
-- `deploy/sunshine/sunshine-headless` needs a small KWin virtual-output helper that isn't published yet;
-  `sunshine-resolution` works without it.
 - The wake-word model and the Android voice assistant live in the [app repo](https://github.com/0xnullsect0r/aetheris-app),
   not here.
 

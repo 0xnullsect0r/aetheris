@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=kwin-virtual-output
+Comment=Lets kwin-virtual-output create a virtual display (KWin screencast permission)
+Exec=@BIN@
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1
+NoDisplay=true
