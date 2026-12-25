@@ -21,6 +21,10 @@ log = logging.getLogger("aetheris.workers")
 QUICK_EXIT_S = 30  # a nonzero exit this soon after start is a launch failure: restart automatically
 
 
+class RepoMissing(RuntimeError):
+    """On the standby: the worker's repo wasn't copied there (missing or empty), so it can't start there."""
+
+
 class Archived(RuntimeError):
     """The worker's project is archived: it may not run (nothing starts, resumes or messages it) until restored."""
 
@@ -333,6 +337,17 @@ class Worker:
             # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
             # survivor holding this session first.
             from . import failover
+            if failover.on_standby():
+                # a repo that isn't on the standby (or is an empty directory there) can't run here: say so plainly
+                # instead of starting a process that exits rc=3 with nobody told
+                q = shlex.quote(self.cwd)
+                rc_, out_ = await failover.ssh(config.WORKER_HOST, f"test -d {q} && [ -n \"$(ls -A {q} 2>/dev/null)\" ] "
+                                                                    "&& echo present || echo missing", 30)
+                if "missing" in (out_ or ""):
+                    db.audit("aetheris", "worker_repo_missing", f"{self.id} ({self.project}): {self.cwd}")
+                    raise RepoMissing(f"{self.project}'s repo ({config.tilde(self.cwd)}) isn't on the standby host "
+                                      f"(missing or empty there), so its agent can't run until "
+                                      f"{config.WORKSTATION} is back (the work there is untouched)")
             # on the standby a missing directory means the repo was not copied there whole: never start a session
             # in an empty directory (it would look like the work is gone)
             mk = (f"{{ test -d {shlex.quote(self.cwd)} || {{ echo 'aetheris: this repo is not on the standby host' "

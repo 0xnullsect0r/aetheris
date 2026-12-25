@@ -512,7 +512,7 @@ def pull() -> dict:
     # a large local repo exists there only as wip, never as a tree: never pull a partial tree over it
     targets = [t for t in targets if t in {str(p) for p in paths} or t in remote_repos and
                (Path(t) in local_full or not Path(t).exists())]
-    failed, replaced, done = [], 0, []
+    failed, partial, replaced, done = [], [], 0, []
     for t in targets:
         is_state = t in {str(p) for p in paths}
         rc0, out0 = _ssh(f"test -d {shlex.quote(dest_path(t))} && echo d || {{ test -e {shlex.quote(dest_path(t))} "
@@ -533,13 +533,19 @@ def pull() -> dict:
             rc = 0 if p.returncode == 24 else p.returncode
         except subprocess.TimeoutExpired:
             rc, p = 124, None
-        if rc != 0:
-            failed.append(f"{t}: {((p.stdout + p.stderr) if p else 'timeout').strip()[-200:]}")
+        if rc == 23 and p is not None:
+            # some files couldn't be written (e.g. root-owned build output): everything else came back. One such
+            # file used to fail the whole failback, so the workers stayed on the standby for good
+            err = " | ".join(ln for ln in p.stderr.splitlines() if ln.strip())[-300:]
+            partial.append(f"{t}: {err or 'some files or attributes were not transferred (rsync 23)'}")
+        elif rc != 0:
+            err = ((p.stderr.strip() or p.stdout.strip()) if p else "timeout")[-300:]
+            failed.append(f"{t}: rsync exit {rc}: {err or '(no output)'}")
             continue
         # '>f.st' = an existing file updated (it went to the backup dir); '>f+++' = new here
         replaced += sum(1 for ln in p.stdout.splitlines() if ln.startswith(">f") and "+++++" not in ln[:12])
         done.append(t)
-    res = {"ok": not failed, "pulled": len(done), "replaced": replaced, "failed": failed,
+    res = {"ok": not failed, "pulled": len(done), "replaced": replaced, "failed": failed, "partial": partial,
            "backup_dir": str(backup) if replaced else ""}
     _save("last_pull.json", {**res, "at": time.time()})
     return res

@@ -273,12 +273,37 @@ async def _standby_busy(manager) -> bool:
     return bool(live - ours_idle)
 
 
-async def failback(bot, manager, now: float | None = None) -> bool:
+DRAIN_MAX_S = 180   # draining longer than this: running standby turns are cut and the failback goes ahead
+
+
+async def _force_quiet(manager) -> None:
+    """Suspend every worker process here and end sessions still running on the standby that we don't hold (cut off
+    by a restart): their turns resume on the primary from the session."""
+    from .workers import reap_cmd
+    for w in list(manager.workers.values()):
+        if (getattr(w, "proc", None) is not None and w.proc.returncode is None) or w.busy:
+            try:
+                await w.suspend()
+            except Exception:
+                log.exception("failback: suspending %s failed", w.id)
+            w.busy = False
+    live = await standby_sessions() or set()
+    if live:
+        await ssh(scfg("host"), "; ".join(reap_cmd(s) for s in live), 120)
+    log.warning("failback: drain took over %d s; cut %d standby session(s) to move the work back", DRAIN_MAX_S,
+                len(live))
+
+
+async def failback(bot, manager, now: float | None = None, force: bool = False) -> bool:
+    """force: the drain took too long: turns still running on the standby are cut (each worker is suspended; its
+    session resumes on the primary, where the work is copied back) instead of waiting forever."""
     started = time.time()
     now = now or started
     workers = list(manager.workers.values())
-    if await _standby_busy(manager):
+    if not force and await _standby_busy(manager):
         return False      # never cut a turn (or a session still running on the standby); try again next probe
+    if force:
+        await _force_quiet(manager)
     for w in workers:
         if w.proc is not None and w.proc.returncode is None:
             await w.suspend()
@@ -290,14 +315,18 @@ async def failback(bot, manager, now: float | None = None) -> bool:
     py = f"{PRIMARY_DIR}/.venv/bin/python"
     rc, out = await ssh(PRIMARY_HOST, f"cd {shlex.quote(PRIMARY_DIR)} && {shlex.quote(py)} -m aetheris.mirror pull",
                         float(scfg("pull_timeout_s") or 3600))
-    if rc != 0:
-        _failback_failed(bot, f"{config.WORKSTATION} is back, but copying the standby's work back to it failed, so "
-                              f"the workers stay on the standby: {out.strip()[-300:]}", now + time.time() - started)
-        return False
     try:
         res = json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
         res = {}
+    if rc != 0:
+        why = "; ".join(res.get("failed") or []) or res.get("error") or out.strip()[-300:] or f"exit {rc}, no output"
+        log.error("failback: mirror pull on %s failed (rc %s): %s", PRIMARY_HOST, rc, why[:1000])
+        _failback_failed(bot, f"{config.WORKSTATION} is back, but copying the standby's work back to it failed, so "
+                              f"the workers stay on the standby: {why[:400]}", now + time.time() - started)
+        return False
+    if res.get("partial"):
+        log.warning("failback: some files didn't come back (kept on the standby): %s", "; ".join(res["partial"])[:1000])
     rc, out2 = await ssh(scfg("host"), f"echo {shlex.quote(primary_id())} > {MARKER}", 30)
     if rc != 0:
         _failback_failed(bot, f"failback: handing the mirror marker back failed ({out2.strip()[:200]}); workers stay "
@@ -414,22 +443,32 @@ async def check(bot, manager, now: float | None = None) -> str:
     if now < float(st.get("failback_next") or 0):
         return "on standby, failback backing off"
     if await _standby_busy(manager):
-        if not st.get("draining"):
+        since_d = float(st.get("draining_since") or 0)
+        if not st.get("draining") or not since_d:
+            # start the drain (or repair a stale state saved without its start time: it never timed out)
             db.kv_set(KV, {**state(), "draining": True, "draining_since": now})
-            _report(bot, f"{config.WORKSTATION} is back: moving the work back to it. Turns already running finish "
-                         "first; new ones wait (queued) and run there after the move.", "normal")
-        return "on standby, draining for failback"
+            if not st.get("draining"):
+                _report(bot, f"{config.WORKSTATION} is back: moving the work back to it. Turns already running "
+                             "finish first (at most a few minutes); new ones wait and run there after the move.",
+                        "normal")
+            return "on standby, draining for failback"
+        if now - since_d < float(scfg("drain_max_s") or DRAIN_MAX_S):
+            return "on standby, draining for failback"
+        return ("failed back (drain timed out; running turns moved)" if await failback(bot, manager, now, force=True)
+                else "on standby, failback deferred")
     return "failed back" if await failback(bot, manager, now) else "on standby, failback deferred"
 
 
 async def loop(bot, manager) -> None:
     every = float(scfg("probe_s") or 60)
+    last, last_t = None, 0.0
     while True:
         try:
             what = await check(bot, manager)
-            if what not in ("primary up", "on standby, primary down", "on standby, failback backing off",
-                            "on standby, draining for failback", "on standby, primary flaky"):
+            # every outcome that changed, and a repeated one every 10 minutes (a stuck state used to be silent)
+            if what != last or time.time() - last_t > 600:
                 log.info("failover: %s", what)
+                last, last_t = what, time.time()
         except asyncio.CancelledError:
             raise
         except Exception:

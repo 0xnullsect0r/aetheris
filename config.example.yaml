@@ -81,6 +81,8 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
     fail_after: 3                  # failed probes in a row before failing over
     failback_probes: 2             # `host` answering this many probes in a row = back: the work moves back at once
     failback_after_s: 0            # optional extra wait (s) after it answers before moving back
+    drain_max_s: 180               # turns still running on the standby after this long are cut (they resume on
+                                   # `host` from their session) and the work moves back anyway
     pull_timeout_s: 3600           # copying the standby's work back (`python -m aetheris.mirror pull` on `host`)
   desktop_mcp:                     # optional desktop-control MCP server for builders
     enabled: false

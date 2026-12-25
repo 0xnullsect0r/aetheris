@@ -380,3 +380,46 @@ def test_failback_at_once_when_the_primary_answers_and_quick_retry():
     PULL_RC.append(0)                                        # the copy-back works now
     assert asyncio.run(failover.check(None, m, t0 + 430)) == "failed back"
     assert not failover.on_standby()
+
+
+def test_a_drain_that_takes_too_long_cuts_the_running_turns_and_fails_back():
+    """Live (12-24 18:56): a turn kept running on the standby (or a worker stayed busy=True) and the failback waited
+    forever. After drain_max_s the running turns are suspended (they resume on the primary) and the move goes ahead."""
+    up = [False]
+    rig(up)
+    orig = failover._report
+    failover._report = lambda bot, text, urgency="normal": None
+    try:
+        busy = FakeWorker("w1", "/srv/w/small", busy=True)
+        m = FakeManager(busy)
+        t0 = 6_000_000.0
+        for i in range(4):
+            asyncio.run(failover.check(None, m, t0 + 60 * i))
+        assert failover.on_standby()
+        busy.busy, busy.proc = True, FakeProc()
+        up[0] = True
+        asyncio.run(failover.check(None, m, t0 + 300))
+        assert asyncio.run(failover.check(None, m, t0 + 1000)) == "on standby, draining for failback"
+        assert asyncio.run(failover.check(None, m, t0 + 1100)) == "on standby, draining for failback"
+        out = asyncio.run(failover.check(None, m, t0 + 1000 + failover.DRAIN_MAX_S + 5))
+        assert out.startswith("failed back (drain timed out") and busy.status == "suspended" and not busy.busy
+        assert not failover.on_standby()
+    finally:
+        failover._report = orig
+
+
+def test_a_stale_draining_state_without_a_start_time_is_repaired():
+    up = [False]
+    rig(up, failback_after_s=0)
+    busy = FakeWorker("w1", "/srv/w/small", busy=True)
+    m = FakeManager(busy)
+    t0 = 7_000_000.0
+    for i in range(4):
+        asyncio.run(failover.check(None, m, t0 + 60 * i))
+    busy.busy, busy.proc = True, FakeProc()
+    up[0] = True
+    asyncio.run(failover.check(None, m, t0 + 300))
+    st = failover.state()
+    db.kv_set(failover.KV, {**st, "draining": True, "draining_since": None})     # as saved by an older build
+    assert asyncio.run(failover.check(None, m, t0 + 400)) == "on standby, draining for failback"
+    assert failover.state()["draining_since"] == t0 + 400                      # now it can time out

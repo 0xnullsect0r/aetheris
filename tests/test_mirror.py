@@ -403,3 +403,29 @@ def test_unchanged_items_are_skipped_and_changed_ones_synced(monkeypatch):
         assert mirror.run_pass()["ok"] and str(other) in [x.rstrip("/") for x in sent]
     finally:
         config.C["mirror"] = old
+
+
+def test_pull_with_files_it_cannot_write_is_partial_not_failed():
+    """Live (12-24): root-owned build output in one repo made rsync exit 23 and the whole failback failed, so the
+    workers stayed on the standby. Now the rest comes back and that repo is reported as partial."""
+    src, dest, state, old = setup(full_max_mb=100)
+    try:
+        repo = make_repo(src / "projects/app")
+        assert mirror.run_pass()["ok"]
+        real = mirror.subprocess.run
+
+        def run(argv, **kw):
+            p = real(argv, **kw)
+            if argv and argv[0] == "rsync" and str(repo) in " ".join(argv[-2:]):
+                return types.SimpleNamespace(returncode=23, stdout=p.stdout,
+                                             stderr='rsync: [generator] chown "out/x" failed: Operation not permitted')
+            return p
+        mirror.subprocess.run = run
+        try:
+            res = mirror.pull()
+        finally:
+            mirror.subprocess.run = real
+        assert res["ok"] and not res["failed"], res
+        assert any("Operation not permitted" in x for x in res["partial"])
+    finally:
+        config.C["mirror"] = old
