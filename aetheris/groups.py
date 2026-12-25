@@ -638,11 +638,11 @@ def on_worker_state(w, st: str) -> None:
 
 
 # ---------------------------------------------------------------- addressing
-def resolve_target(g: dict, text: str, to) -> tuple[str, str | None]:
+def resolve_target(g: dict, text: str, to) -> tuple[str | list[str], str | None]:
     """-> (target, note). target: a project of the group, 'aetheris' or 'room'. `to` (when given) must be one of
     those (ValueError otherwise). Without it: text starting with an agent's title or project key followed by ','
-    or ':' -> that agent; 'Aetheris,' -> aetheris; else the default agent (a one-agent group: that agent); else
-    the room, with a note."""
+    or ':' -> that agent; 'Aetheris,' -> aetheris; else the default agent (a one-agent group: that agent); else the
+    group's live agents (a list when several: each gets it); else the room, with a note."""
     if to is not None:
         if not isinstance(to, str) or not to.strip():
             raise ValueError("to must be one of the group's agents, aetheris or room")
@@ -666,7 +666,20 @@ def resolve_target(g: dict, text: str, to) -> tuple[str, str | None]:
     d = g.get("default_agent") or (g["agents"][0] if len(g["agents"]) == 1 else None)
     if d:
         return d, None
-    return "room", "No agent addressed"
+    # Nobody named and no default (2026-12-24, the owner: "route to the group's agent(s)"): the group's agents that
+    # can answer now (set up, not archived); else the first one that exists (a guest then needs new_work to wake
+    # it, as always); a room whose agents don't exist yet keeps the message, with a note.
+    live = default_targets(g)
+    if live:
+        return live[0] if len(live) == 1 else live, None
+    return "room", "None of this group's agents is set up yet, so nobody got that."
+
+
+def default_targets(g: dict) -> list[str]:
+    from . import app_api
+    known = [p for p in g["agents"] if agent_state(p) != "unknown"]
+    live = [p for p in known if app_api.project_state(p) != "done"]
+    return live or known[:1]
 
 
 # ---------------------------------------------------------------- posting
@@ -683,17 +696,21 @@ def post(bot, g: dict, actor: dict, text: str, to, client_id: str | None, metas:
         target, note = p, None
     else:
         target, note = resolve_target(g, text, to)
+    targets = target if isinstance(target, list) else [target]
     data = {"role": "user", "text": text, "source": "group", "actor": actor, "sender_tag": sender_tag(actor),
-            "to": target}
+            "to": targets[0] if len(targets) == 1 else "agents"}
+    if len(targets) > 1:
+        data["to_all"] = targets
     if client_id:
         data["client_id"] = client_id[:200]
     if metas:
         data["attachments"] = [attachments.public(m) for m in metas]
     # a message to an agent lives in the conversation with that agent; to Aetheris or the room, in the room
-    ev = hub.emit(room(g["id"], target if target not in ("aetheris", "room") else None), "message", data)
+    one = targets[0] if len(targets) == 1 else None
+    ev = hub.emit(room(g["id"], one if one not in (None, "aetheris", "room") else None), "message", data)
     eid = ev["id"] if ev else None
     if is_guest(actor):
-        gaudit("message", g["id"], actor, f"event {eid}, {len(text)} chars, to {target}")
+        gaudit("message", g["id"], actor, f"event {eid}, {len(text)} chars, to {', '.join(targets)}")
         flags = injection_flags(text)
         if flags:
             gaudit("injection_flag", g["id"], actor, "; ".join(flags))
@@ -702,10 +719,11 @@ def post(bot, g: dict, actor: dict, text: str, to, client_id: str | None, metas:
     if note:
         notice(g["id"], note)
     ids = [m["id"] for m in metas]
-    if target == "aetheris":
-        app_api._track(bot, aetheris_turn(bot, g, actor, text, eid))
-    elif target != "room":
-        app_api._track(bot, relay_to_agent(bot, g, actor, target, text, ids, eid))
+    for t in targets:
+        if t == "aetheris":
+            app_api._track(bot, aetheris_turn(bot, g, actor, text, eid))
+        elif t != "room":
+            app_api._track(bot, relay_to_agent(bot, g, actor, t, text, ids, eid))
     return ev or {}
 
 

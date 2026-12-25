@@ -610,7 +610,8 @@ def test_addressing():
     assert groups.resolve_target(g, "TestProject, fix it", None) == ("testproject", None)
     assert groups.resolve_target(g, "other-app: look", None) == ("other-app", None)
     assert groups.resolve_target(g, "Aetheris, who is working?", None) == ("aetheris", None)
-    assert groups.resolve_target(g, "just chatting", None) == ("room", "No agent addressed")
+    # nobody named, no default: every live agent of the group gets it (both are set up and active here)
+    assert groups.resolve_target(g, "just chatting", None) == (["testproject", "other-app"], None)
     assert groups.resolve_target(g, "hi", "other-app") == ("other-app", None)
     assert groups.resolve_target(g, "hi", "room") == ("room", None)
     groups.put("two", groups.validate(snapshot(name="Two", agents=["TestProject", "other-app"],
@@ -628,8 +629,9 @@ def test_addressing():
         r = await c.post("/app/v1/groups/three/messages", json={"text": "nobody in particular"},
                          headers=actor_h(GUEST))
         assert r.status == 202
-        assert "No agent addressed" in notices("group:three")
-        assert room_events("three")[0]["data"]["to"] == "room"
+        assert "No agent addressed" not in " ".join(notices("group:three"))
+        d = room_events("three")[0]["data"]
+        assert d["to"] == "agents" and d["to_all"] == ["testproject", "other-app"]   # each live agent gets it
     with_client(go)
 
 
@@ -808,3 +810,32 @@ def test_guests_talk_to_each_agent_directly():
         other = next(x for x in lst if x["project"] == "other-app")
         assert other["thread"] == "group:two/other-app" and other["last"]["preview"].startswith("Going well")
     with_client(go)
+
+def test_unaddressed_goes_to_the_live_agents_or_the_first_that_exists():
+    fresh()
+    add_worker("TestProject", "w1a2b")
+    add_worker("other-app", "w3c4d")
+    snap = snapshot(name="Fam", agents=["TestProject", "other-app", "not-yet-made"], default_agent=None)
+    groups.put("fam", groups.validate(snap))
+    st = db.kv_get("project_state", {}) or {}
+    st["other-app"] = {"state": "done"}   # archived
+    db.kv_set("project_state", st)
+    g = groups.get("fam")
+    assert groups.resolve_target(g, "hello room", None) == ("testproject", None)   # the only live one
+    st["testproject"] = {"state": "done"}
+    db.kv_set("project_state", st)
+    assert groups.resolve_target(g, "hello room", None)[0] == "testproject"          # none live: the first known
+    groups.put("new", groups.validate(snapshot(name="New", agents=["not-yet-made", "also-not"], default_agent=None)))
+    target, note = groups.resolve_target(groups.get("new"), "hello", None)
+    assert target == "room" and "set up" in note
+
+    async def go(c, _b):
+        st.pop("testproject")
+        st.pop("other-app")
+        db.kv_set("project_state", st)
+        r = await c.post("/app/v1/groups/fam/messages", json={"text": "anyone?"}, headers=actor_h(GUEST))
+        assert r.status == 202
+        assert await until(lambda: db.one("SELECT COUNT(*) n FROM group_turns WHERE group_id='fam'")["n"] == 2)
+    with_client(go)
+    ev = [e for e in room_events("fam") if e["kind"] == "message"][-1]["data"]
+    assert ev["to"] == "agents" and sorted(ev["to_all"]) == ["other-app", "testproject"]
