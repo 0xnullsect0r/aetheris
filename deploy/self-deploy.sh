@@ -61,6 +61,23 @@ else
   [ "$(realpath -m "$SRC")" != "$(realpath -m ~/aetheris)" ] && rsync -a $EX "$SRC"/ ~/aetheris/
 fi
 R 'cd ~/aetheris && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; }' || { echo "[self-deploy] uv sync failed"; exit 2; }
+# extra worker hosts (workers.hosts, aetheris/placement.py): their Aetheris checkout and .venv follow every deploy
+# (the agent runtime there must speak the same protocol). Copied from the brain host, which has the ssh access.
+HOSTS_LIST="$( (cd "$SRC" && "$PY" -c 'import json
+from aetheris import config
+for h in (config.get("workers.hosts") or {}).values():
+    if isinstance(h, dict) and h.get("target") and h.get("enabled", True):
+        print(h["target"], h.get("remote_dir") or "aetheris")' 2>/dev/null) )"
+if [ -n "$HOSTS_LIST" ]; then
+  while read -r HT HD; do
+    [ -n "$HT" ] || continue
+    if R "rsync -a $EX ~/aetheris/ $HT:$HD/ && ssh -o BatchMode=yes $HT 'cd $HD && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; }'"; then
+      echo "[self-deploy] worker host $HT refreshed"
+    else
+      echo "[self-deploy] WARNING: worker host $HT not refreshed (its agents keep the previous code)"
+    fi
+  done <<< "$HOSTS_LIST"
+fi
 R 'cd ~/aetheris && .venv/bin/python -m aetheris.config check' || echo "[self-deploy] WARNING: config check reported problems (see above)"
 
 # systemd units (before the restart, so the brain's one restart picks up its new unit; daemon-reload alone never
