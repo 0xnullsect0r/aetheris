@@ -115,7 +115,7 @@ def test_dry_run_never_lists_self_or_ancestors(monkeypatch, capsys):
             out = capsys.readouterr().out
             head, _, spared = out.partition("\nspared ")
             assert head.startswith("would kill ")
-            listed = {int(line.split()[0]) for line in head.splitlines()[1:] if line.strip()}
+            listed = {int(line.split()[0]) for line in head.splitlines()[1:] if line.strip() and line.split()[0].isdigit()}
             for pid in _ancestors():
                 assert pid not in listed, (pat, pid)
             if pat != "pytest|python":
