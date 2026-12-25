@@ -11,7 +11,7 @@ import _setup  # noqa: E402,F401
 import pytest  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
-from aetheris import api, config, control, db, hold, host, inbox  # noqa: E402
+from aetheris import api, config, control, db, hold, host, inbox, procscan  # noqa: E402
 from aetheris import brain as brain_mod  # noqa: E402
 from aetheris.brain import brain  # noqa: E402
 from aetheris.workers import Worker, manager  # noqa: E402
@@ -19,6 +19,8 @@ from aetheris.workers import Worker, manager  # noqa: E402
 APP, WRK = "app-secret-token", "worker-secret-token"
 H = {"Authorization": f"Bearer {APP}"}
 CALLS: list = []
+SCAN: dict = {}     # procscan host output by mode ("scan" | "kill"), per target; default: nothing runs there
+EMPTY_KILL = '{"units": [], "killed": [], "left": [], "units_left": [], "by_wid": {}}'
 
 
 class FakeProc:
@@ -76,6 +78,13 @@ def fresh(monkeypatch):
         CALLS.append(("sh", cmd))
         return 0, ""
     monkeypatch.setattr(host, "sh", fake_sh)
+
+    async def fake_scan_run(target, cmd, timeout):   # procscan never reaches a real host here
+        mode = "kill" if " kill --names" in cmd else "scan"
+        CALLS.append(("scan", mode, target, cmd.rsplit("' ", 1)[1]))
+        return 0, SCAN.get((mode, target), EMPTY_KILL if mode == "kill" else "")
+    monkeypatch.setattr(procscan, "_run", fake_scan_run)
+    SCAN.clear()
     db.kv_set("owner_stopped", {})
     yield
     manager.workers.clear()
@@ -164,7 +173,7 @@ def test_stop_all_warns_over_bulk_limit_then_stops_with_confirm():
     assert all(w.status == "idle" for w in ws) and not any(c[0] == "runner" for c in CALLS)
     r = run(control.stop_all(manager, True))
     assert r["ok"] and sorted(r["stopped"]) == sorted(w.id for w in ws) and r["would_stop"] == []
-    assert r["text"] == f"Stopped {len(ws)} agents."
+    assert r["text"] == f"Stopped {len(ws)} agents. The workstation: none running."
     assert all(w.status == "stopped" for w in ws)
     assert audits("stop_all_agents")
 
@@ -179,7 +188,186 @@ def test_stop_all_at_or_under_limit_and_empty():
     r = run(control.stop_all(manager, False))
     assert r["ok"] and r["stopped"] == [] and r["text"] == "No agent was running."
     add("one", "One", busy=True)
-    assert run(control.stop_all(manager, True))["text"] == "Stopped 1 agent."
+    assert run(control.stop_all(manager, True))["text"] == "Stopped 1 agent. The workstation: none running."
+
+
+def _kill_report(units, killed, left=(), by_wid=None):
+    import json
+    return json.dumps({"units": units, "killed": killed, "left": list(left), "units_left": [],
+                       "by_wid": by_wid or {}})
+
+
+def test_stop_all_kills_scanned_agents_with_stale_records():
+    """2026-12-25: after a reboot the records listed no live agent while the worker host ran ~30 agent processes:
+    stop_all must kill by scan and say what it killed, not 'No agent was running'."""
+    units = [f"aetheris-agent-w{i}a{i}-17981{i}.service" for i in range(4)]
+    SCAN[("kill", "")] = _kill_report(units, list(range(1000, 1031)), by_wid={"w0a0": 28, "w1a1": 3})
+    r = run(control.stop_all(manager, True))
+    assert r["ok"] and r["text"] == "Stopped 31 processes in 4 agent units on the workstation; 0 left."
+    assert any(c[:2] == ("scan", "kill") and "--only" not in c[3] for c in CALLS)   # unrestricted: every agent
+    assert "scan: Stopped 31 processes" in audits("stop_all_agents")[-1]
+
+
+def test_stop_all_reports_what_is_left_and_unreachable_hosts(monkeypatch):
+    monkeypatch.setattr(procscan, "hosts", lambda: [("", "the workstation"), ("sb", "the standby")])
+    SCAN[("kill", "")] = _kill_report(["aetheris-agent-wx1-1.service"], [11, 12], left=[12])
+
+    async def hang(target, cmd, timeout):
+        if target == "sb":
+            await asyncio.sleep(30)
+        return 0, SCAN.get(("kill", target), "")
+    monkeypatch.setattr(procscan, "_run", hang)
+    monkeypatch.setattr(config, "C", {**config.C, "workers": {**config.C["workers"], "scan_timeout_s": 0.3}})
+    r = run(control.stop_all(manager, True))
+    assert r["text"] == ("Stopped 2 processes in 1 agent unit on the workstation; 1 left. "
+                         "The standby: couldn't check (timeout).")
+
+
+def test_stop_all_preview_counts_scanned_agents():
+    import json
+    SCAN[("scan", "")] = "\n".join(json.dumps(x) for x in [
+        {"kind": "proc", "pid": 5, "ppid": 1, "unit": "aetheris-agent-wq1-1.service", "wid": "wq1", "comm": "claude",
+         "cmd": "claude"},
+        {"kind": "proc", "pid": 6, "ppid": 5, "unit": "", "wid": "wq2", "comm": "cargo", "cmd": "cargo build"},
+        {"kind": "unit", "unit": "aetheris-agent-wq3-1.service", "wid": "wq3", "active": "active"}])
+    r = run(control.stop_all(manager, False))
+    assert not r["ok"] and len(r["would_stop"]) == 3 and "Confirm" in r["text"]
+    assert "wq1 (running on the workstation, not in my records)" in r["would_stop"]
+    assert not any(c[:2] == ("scan", "kill") for c in CALLS)        # a preview kills nothing
+
+
+def test_stop_all_marks_scanned_agents_with_dormant_records_stopped():
+    add("wz9", "Zed", status="suspended")
+    manager.workers.clear()                                            # the record exists, not loaded, not live
+    SCAN[("kill", "")] = _kill_report(["aetheris-agent-wz9-1.service"], [7, 8], by_wid={"wz9": 2})
+    r = run(control.stop_all(manager, True))
+    assert "wz9" in r["stopped"]
+    assert db.one("SELECT status FROM workers WHERE id='wz9'")["status"] == "stopped"
+
+
+def test_stop_agent_also_kills_its_id_by_scan():
+    w = add("wk1", "K", busy=True)
+    SCAN[("kill", "")] = _kill_report(["aetheris-agent-wk1-5.service"], [21, 22, 23], by_wid={"wk1": 3})
+    r = run(control.kill_agent(w, "owner"))
+    assert r["scan"]["killed"] == [21, 22, 23] and r["host"] == "killed"
+    kc = [c for c in CALLS if c[:2] == ("scan", "kill")]
+    assert len(kc) == 1 and "--only wk1" in kc[0][3]                  # only this agent
+    assert audits("agent_kill_scan")
+
+
+def test_procscan_refuses_real_hosts_under_tests(monkeypatch):
+    monkeypatch.setattr(procscan, "_run", procscan._REAL_RUN)
+    r = run(procscan.kill_agents(""))
+    assert "refused" in r["error"] and r["killed"] == []
+    assert "refused" in run(procscan.kill_agents("", only_wids=["w03e1"]))["error"]
+
+
+# ---------- records resync (workers.Manager.resync) and the archive store
+
+def _scan_lines(*rows):
+    import json
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def test_resync_adopts_kills_orphans_and_closes_dead_records(monkeypatch):
+    from aetheris import workers
+    add("wa1", "Alive", status="idle")                    # record + live unit -> re-attached
+    add("wc1", "Stopped", status="stopped")                # owner-stopped record + live unit -> killed
+    db.kv_set("owner_stopped", {"wc1": {"ts": 1, "by": "owner"}})
+    add("wd1", "Shelved", status="idle")                   # archived project + live unit -> killed
+    db.kv_set("project_state", {"shelved": {"state": "done", "ts": 1, "by": "owner"}})
+    add("we1", "Ghost", status="running")                  # says running, nothing on the host -> exited
+    add("wf1", "Busy", status="running", busy=True)        # a turn in flight here: left alone
+    keep = manager.workers.pop("wf1")
+    manager.workers.clear()
+    manager.workers["wf1"] = keep
+    SCAN[("scan", "")] = _scan_lines(
+        {"kind": "unit", "unit": "aetheris-agent-wa1-1.service", "wid": "wa1", "active": "active"},
+        {"kind": "proc", "pid": 50, "ppid": 1, "unit": "aetheris-agent-wb1-1.service", "wid": "wb1",
+         "comm": "cargo", "cmd": "cargo build"},                              # no record at all -> killed
+        {"kind": "unit", "unit": "aetheris-agent-wc1-1.service", "wid": "wc1", "active": "active"},
+        {"kind": "unit", "unit": "aetheris-agent-wd1-1.service", "wid": "wd1", "active": "active"},
+        {"kind": "unit", "unit": "aetheris-agent-wz1-1.service", "wid": "wz1", "active": "failed"})   # not live
+    SCAN[("kill", "")] = _kill_report(["aetheris-agent-wx-1.service"], [50], by_wid={"wx": 1})
+    attached = []
+
+    async def fake_reattach(self):
+        attached.append(self.id)
+        self.set_status("idle")
+        return True
+    monkeypatch.setattr(workers.Worker, "reattach", fake_reattach)
+    rep = run(manager.resync("startup"))
+    assert rep["adopted"] == ["wa1"] and attached == ["wa1"]
+    assert sorted(rep["killed"]) == ["wb1", "wc1", "wd1"]
+    kills = sorted(c[3].split("--only ")[1].split()[0] for c in CALLS if c[:2] == ("scan", "kill"))
+    assert kills == ["wb1", "wc1", "wd1"]                                     # each restricted to its own id
+    assert rep["exited"] == ["we1"] and db.one("SELECT status FROM workers WHERE id='we1'")["status"] == "exited"
+    assert db.one("SELECT status FROM workers WHERE id='wf1'")["status"] == "running"
+    det = " | ".join(audits("orphan_unit_killed"))
+    assert "wb1" in det and "no record" in det and "owner-stopped" in det and "archived" in det
+    assert audits("resync_adopt") and audits("resync_exited") and audits("records_resync")
+    # throttled: a periodic resync right after does nothing
+    assert run(manager.resync("periodic")).get("skipped")
+
+
+def test_resync_never_closes_records_of_an_unreachable_host(monkeypatch):
+    add("we2", "Ghost", status="running")
+    manager.workers.clear()
+    SCAN[("scan", "")] = '{"error": "no python3 on the host"}'
+    rep = run(manager.resync("startup"))
+    assert rep["exited"] == [] and rep["errors"]
+    assert db.one("SELECT status FROM workers WHERE id='we2'")["status"] == "running"
+
+
+def test_reattach_detached_runs_the_startup_resync(monkeypatch):
+    calls = []
+
+    async def fake_resync(why="periodic", force=False):
+        calls.append(why)
+        return {"adopted": ["wq"], "killed": [], "exited": [], "errors": []}
+    monkeypatch.setattr(manager, "resync", fake_resync)
+    monkeypatch.setattr(manager, "_resync_at", 0, raising=False)
+    assert run(manager.reattach_detached()) == ["wq"] and calls == ["startup"]
+
+
+def test_archive_store_wins_over_project_state(tmp_path, monkeypatch):
+    import json
+    from datetime import datetime
+    from aetheris import threads, workers
+    monkeypatch.setattr(threads, "ARCHIVE", tmp_path)
+    now = time.time()
+    iso = lambda t: datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")   # noqa: E731
+    for proj, t in (("ghost-kit", now - 100), ("usb-stick", now - 100), ("restored", now - 500), ("quiet", now)):
+        (tmp_path / f"{proj}-1.json").write_text(json.dumps({"meta": {"project": proj, "archived_at": iso(t)},
+                                                             "workers": [], "messages": []}))
+    db.kv_set("project_state", {
+        "ghost-kit": {"state": "active", "ts": now - 1000, "by": "system"},      # older than the archive
+        "usb-stick": {"state": "active", "ts": now - 10, "by": "rule"},          # newer, but not the owner's
+        "restored": {"state": "active", "ts": now - 50, "by": "owner"}})         # the owner restored it after
+    fixed = workers.reconcile_archived()
+    ps = db.kv_get("project_state", {})
+    assert sorted(fixed) == ["ghost-kit", "usb-stick"]
+    assert ps["ghost-kit"]["state"] == ps["usb-stick"]["state"] == "done" and ps["ghost-kit"]["by"] == "archive"
+    assert ps["restored"]["state"] == "active" and "quiet" not in ps            # no state: nothing invented
+    assert len(audits("project_reconcile")) == 2
+    assert workers.reconcile_archived() == []
+
+
+def test_attach_argv_carries_the_agent_limits(monkeypatch, tmp_path):
+    import json
+    from aetheris import workers
+    monkeypatch.setattr(config, "C", {**config.C, "workers": {**config.C["workers"],
+                                                              "limits": {"memory_max": "9G", "tasks_max": 77}}})
+    w = add("wl1", "Lim")
+    w.cwd = str(tmp_path / "Lim")                    # the local path creates the repo dir: never in the real home
+    w._cmd = lambda: ["claude", "-p"]
+    env = w._env()
+    argv, cwd = w._attach_argv(env)
+    assert json.loads(env["AETHERIS_AGENT_LIMITS"]) == {"memory_max": "9G", "tasks_max": 77}
+    monkeypatch.setattr(workers.Worker, "wh", lambda self: ("ws", "/r"))
+    monkeypatch.setattr(workers.Worker, "_mcp_cfg_dict", lambda self: {})
+    argv, _ = w._attach_argv(w._env())
+    assert "AETHERIS_AGENT_LIMITS='{\"memory_max\":\"9G\",\"tasks_max\":77}'" in argv[-1]
 
 
 def test_state_and_command():
@@ -572,7 +760,7 @@ def test_brain_tool_hold_stop_and_stop_all():
     out = _call(action="stop", worker_id="all")
     assert out.startswith("NOT STOPPED") and all(w.status == "idle" for w in ws)
     assert _call(action="stop_all").startswith("NOT STOPPED")
-    assert _call(action="stop_all", text="confirm") == f"Stopped {len(ws)} agents."
+    assert _call(action="stop_all", text="confirm") == f"Stopped {len(ws)} agents. The workstation: none running."
     assert all(w.status == "stopped" for w in ws)
     w = add("solo", "Solo", busy=True)
     assert _call(action="stop", worker_id="solo") == "solo (Solo) stopped" and w.status == "stopped"

@@ -442,26 +442,20 @@ def test_concurrent_ensure_running_starts_once(monkeypatch):
     from aetheris import workers as W
     starts = []
 
-    async def fake(self):
+    async def inner(self):          # the real _ensure_running returns early when the process runs
+        if self.proc is not None:
+            return
         starts.append(1)
-        await _a.sleep(0.05)
+        await _a.sleep(0.05)        # e.g. capacity_wait: the second message arrives meanwhile
+
         class Pr:
             returncode = None
         self.proc = Pr()
+    monkeypatch.setattr(W.Worker, "_ensure_running", inner)
     w = W.Worker.__new__(W.Worker)
     w.id, w.proc = "wrace", None
-    monkeypatch.setattr(W.Worker, "_ensure_running", fake)
 
     async def go():
-        # the wrapper serialises; the inner start re-checks via self.proc in the real code, here the fake
-        # records each entry: the second call must wait for the first and see the process running
-        async def guarded():
-            lock = w.__dict__.setdefault("_start_lock", _a.Lock())
-            async with lock:
-                if w.proc is not None:
-                    return
-                await fake(w)
-        monkeypatch.setattr(W.Worker, "_ensure_running", lambda self: guarded())
         await _a.gather(w.ensure_running(), w.ensure_running())
-    _a.run(go())
+    _a.run(_a.wait_for(go(), 5))
     assert starts == [1]

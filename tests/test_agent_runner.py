@@ -331,3 +331,79 @@ def test_kill_sigkills_the_whole_tree_at_once(rt, tmp_path):
     assert (rt.dir / "wk" / f"rc.{hdr['gen']}").read_text() == "-9"
     assert a.ev()["type"] == "aetheris_runner_exit"
     assert rt.run("kill", "nothing-here").returncode == 0          # an unknown agent: a no-op
+
+
+# ---------- per-agent limits: the agents' slice and the systemd-run arguments
+
+def test_limits_from_env_defaults_and_validation(monkeypatch):
+    monkeypatch.delenv("AETHERIS_AGENT_LIMITS", raising=False)
+    lim = agent_runner.limits()
+    assert lim["enabled"] and lim["memory_max"] == "12G" and lim["tasks_max"] == 2048 and lim["cpu_weight"] == 50
+    monkeypatch.setenv("AETHERIS_AGENT_LIMITS", json.dumps({"memory_max": "8G", "tasks_max": "512\nX=1",
+                                                            "slice_cpu_quota_percent": 50, "bogus": 1}))
+    lim = agent_runner.limits()
+    assert lim["memory_max"] == "8G" and lim["tasks_max"] is None and "bogus" not in lim   # junk never reaches a unit
+    monkeypatch.setenv("AETHERIS_AGENT_LIMITS", '{"enabled": false}')
+    assert agent_runner.unit_limit_args(agent_runner.limits()) == []
+
+
+def test_unit_limit_args_and_systemd_run_argv(monkeypatch):
+    monkeypatch.setenv("AETHERIS_AGENT_LIMITS", json.dumps({"memory_max": "6G", "tasks_max": 1000, "cpu_weight": 30}))
+    args = agent_runner.unit_limit_args(agent_runner.limits())
+    assert args == ["--slice=aetheris-agents.slice", "-p", "MemoryMax=6G", "-p", "TasksMax=1000", "-p", "CPUWeight=30"]
+    argv = agent_runner.systemd_run_argv("aetheris-agent-wx-1", "/pp", "/cwd", ["py", "serve"], args)
+    assert argv[:5] == ["systemd-run", "--user", "--quiet", "--collect", "--unit=aetheris-agent-wx-1"]
+    assert argv[5:12] == args and argv[-2:] == ["py", "serve"] and "--working-directory=/cwd" in argv
+
+
+def test_slice_text_shares_of_ram_and_cores():
+    lim = dict(agent_runner.LIMIT_DEFAULTS)
+    t = agent_runner.slice_text(lim, cpus=16)
+    for line in ("[Slice]", "MemoryHigh=70%", "MemoryMax=80%", "TasksMax=16384", "CPUWeight=50", "CPUQuota=1280%"):
+        assert line in t.splitlines()
+    lim["slice_cpu_quota_percent"] = None
+    assert "CPUQuota" not in agent_runner.slice_text(lim, cpus=16)
+    deployed = (ROOT / "deploy/aetheris-agents.slice").read_text()   # the reference copy shows the same defaults
+    for line in ("MemoryHigh=70%", "MemoryMax=80%", "TasksMax=16384", "CPUWeight=50"):
+        assert line in deployed.splitlines()
+
+
+def test_ensure_slice_installs_once_and_refreshes_on_change(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_runner, "SLICE_DIR", tmp_path / "systemd/user")
+    calls = []
+    run = lambda argv, **kw: calls.append(argv)   # noqa: E731
+    lim = dict(agent_runner.LIMIT_DEFAULTS)
+    assert agent_runner.ensure_slice(lim, run=run) is True
+    f = tmp_path / "systemd/user/aetheris-agents.slice"
+    assert "MemoryMax=80%" in f.read_text() and calls == [["systemctl", "--user", "daemon-reload"]]
+    assert agent_runner.ensure_slice(lim, run=run) is False and len(calls) == 1          # unchanged: nothing
+    lim["slice_memory_max"] = "75%"
+    assert agent_runner.ensure_slice(lim, run=run) is True and len(calls) == 2
+    assert "MemoryMax=75%" in f.read_text()
+
+
+def test_start_passes_limits_and_falls_back_without_them(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_runner, "BASE", tmp_path / "agents")
+    monkeypatch.setattr(agent_runner, "SLICE_DIR", tmp_path / "systemd/user")
+    monkeypatch.delenv("AETHERIS_RUNNER_NO_SYSTEMD", raising=False)
+    monkeypatch.setenv("AETHERIS_AGENT_LIMITS", json.dumps({"memory_max": "4G"}))
+    monkeypatch.setattr(agent_runner.shutil, "which", lambda n: "/usr/bin/" + n)
+    seen = []
+
+    class R:
+        def __init__(self, rc):
+            self.returncode, self.stderr = rc, "Unknown property" if rc else ""
+
+    def fake_run(argv, **kw):
+        seen.append(argv)
+        if argv[0] == "systemd-run":
+            return R(1 if any(a.startswith("--slice=") for a in argv) else 0)   # an old systemd refuses limits
+        return R(0)
+    monkeypatch.setattr(agent_runner.subprocess, "run", fake_run)
+    agent_runner.start("wlim", ["true"], str(tmp_path))
+    sr = [a for a in seen if a[0] == "systemd-run"]
+    assert len(sr) == 2 and "MemoryMax=4G" in sr[0] and "--slice=aetheris-agents.slice" in sr[0]
+    assert not any(a.startswith("--slice=") for a in sr[1])
+    assert ["systemctl", "--user", "daemon-reload"] in seen
+    assert (tmp_path / "systemd/user/aetheris-agents.slice").exists()
+    assert (tmp_path / "agents/wlim/unit").read_text().startswith("aetheris-agent-wlim-")

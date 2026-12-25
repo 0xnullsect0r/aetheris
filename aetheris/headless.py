@@ -131,6 +131,8 @@ class HeadlessBot(AetherisBot):
     # ---------- lifecycle ----------
     async def start(self, serve: bool = True, loops: bool = True):
         """What setup_hook + on_ready do, minus Discord."""
+        from . import sd_notify
+        sd_notify.start()   # WATCHDOG=1 pings from this loop: systemd restarts a starved brain (WatchdogSec)
         brain.bot = self
         manager.sink = self
         from . import failover

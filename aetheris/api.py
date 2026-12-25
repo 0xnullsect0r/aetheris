@@ -394,11 +394,25 @@ def make_app(bot) -> web.Application:
             str(body.get("reason") or "deploy"), float(body.get("max_wait") or 6 * 3600),
             source=str(body.get("source") or ""), exclude_workers=[str(x) for x in ex if x] if isinstance(ex, list) else []))
 
+    async def control_notice(req: web.Request):
+        """The control service (aetheris.control_service): a notice for the owner's main thread, e.g. "the brain was
+        unresponsive and was restarted" (posted once the brain answers again)."""
+        try:
+            d = await req.json()
+        except Exception:
+            d = {}
+        text = str(d.get("text") or "").strip()[:1000]
+        if not text:
+            return web.json_response({"error": "text required"}, status=422)
+        app_hub.emit("main", "notice", {"text": text, "level": "warn" if d.get("level") == "warn" else "info",
+                                        "source": "control"})
+        return web.json_response({"ok": True})
+
     async def health_info(_req):
         from .version import version as _ver
         return web.json_response({"ok": True, "pid": os.getpid(), "started": STARTED, "version": _ver()})
 
-    app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info),
+    app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info), web.post("/control_notice", control_notice),
                     web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify), web.post("/attach", attach),
                     web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
                     web.get("/busy", busy), web.get("/turn-policy", turn_policy_route),

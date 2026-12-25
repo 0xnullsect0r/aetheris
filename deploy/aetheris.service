@@ -2,17 +2,41 @@
 Description=Aetheris orchestrator (Discord brain + Claude Code workers)
 After=network-online.target
 Wants=network-online.target
+# Restart=always must never give up (the default start limit turns a crash loop into a dead unit)
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=%h/aetheris
 ExecStart=%h/aetheris/.venv/bin/aetheris
 Restart=always
-RestartSec=10
+RestartSec=5
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
 Environment=PYTHONUNBUFFERED=1
 # workers must outlive nothing: stopping Aetheris stops its workers (sessions stay resumable)
 KillMode=control-group
+
+# systemd watchdog: the brain pings WATCHDOG=1 from a task on its event loop (aetheris.sd_notify). A loop starved for
+# WatchdogSec gets SIGABRT (faulthandler prints every thread's stack to the journal), then SIGKILL after
+# TimeoutAbortSec, and Restart=always starts it again. Type stays simple: only the watchdog pings are sent.
+# A changed WatchdogSec takes effect at the next start of the brain (daemon-reload leaves a running brain alone).
+WatchdogSec=90
+NotifyAccess=main
+TimeoutAbortSec=15
+# no core dump of a big Python process on a VM that is short of memory
+LimitCORE=0
+
+# memory: throttle at MemoryHigh, OOM-kill inside the unit at MemoryMax (percent of the VM's RAM). Override in a
+# drop-in (self-deploy writes aetheris.service.d/50-limits.conf from deploy.memory_high / memory_max / tasks_max).
+MemoryHigh=60%
+MemoryMax=75%
+TasksMax=4096
+# The user manager runs at 100 and gives its services 200 (DefaultOOMScoreAdjust): 100 is the lowest a user unit can
+# ask for, so the brain is a later victim than the agents' transient units (200). Its own Claude Code children
+# inherit 100; earlyoom (deploy/vm-memory.sh) prefers `claude`/`node` processes over the brain.
+OOMScoreAdjust=100
+# the kernel OOM-killing one child (a Claude Code CLI) must not stop the whole brain (the default is stop)
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

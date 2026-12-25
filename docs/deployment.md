@@ -21,7 +21,43 @@ See the quick start in the README. The systemd user unit is `deploy/aetheris.ser
    log in to Claude Code (`claude`). Workers never see `ANTHROPIC_API_KEY`; they use that login.
 4. Bind the API to an address the workstation can reach (`api.host`, `api.worker_url`) and set
    `AETHERIS_API_TOKEN`. A tailnet address works well; don't expose the API to the internet.
-5. Install and start the unit on the VM.
+5. Install and start the units on the VM (see "Control service and memory safety" below).
+
+## Control service and memory safety
+
+The brain's own controls live on its single event loop, so a starved loop (or a VM out of memory) takes Stop down
+with it. Three layers keep the owner in control:
+
+- **Control service** (`aetheris/control_service.py`, unit `deploy/aetheris-control.service`): a tiny separate process
+  on `api.host:api.control_port` (default 8788) with the app's Bearer token (`AETHERIS_APP_TOKEN`). It serves
+  `POST /app/v1/control/hold` (stop / resume), `POST /app/v1/control/stop-agents` and `GET /app/v1/control/health`.
+  Stop asks the brain first (3 s); if it doesn't answer, or its turn is still running 5 s later, it SIGKILLs the
+  brain's own Claude Code CLI processes (here and on `brain.subscription_host`), sets the hold in the database and,
+  when the brain is unresponsive (3 failed health checks in 6 s), restarts it hard. Stop all agents asks the brain,
+  then kills agent processes on every host itself (`aetheris.procscan`) and marks the records stopped. Its watchdog
+  restarts the brain after 4 failed health checks 15 s apart (sooner when the brain spins a CPU) and posts a notice
+  once the brain is back. The web app sends its control calls here first (`AETHERIS_CONTROL_URL`, default
+  `AETHERIS_API_URL` on port 8788) and falls back to the brain's own routes.
+- **systemd watchdog** (`deploy/aetheris.service`): `WatchdogSec=90`; the brain pings from its event loop
+  (`aetheris/sd_notify.py`), so a loop starved for 90 s is aborted (stack traces in the journal) and restarted. The
+  unit also sets `RestartSec=5`, `MemoryHigh=60%` / `MemoryMax=75%` / `TasksMax=4096` (override with
+  `deploy.memory_high` / `memory_max` / `tasks_max`, written as a drop-in by the deploy), `OOMScoreAdjust=100`
+  (the lowest a user unit may ask for) and `OOMPolicy=continue` (an OOM-killed child doesn't stop the brain).
+- **VM memory** (`deploy/vm-memory.sh`, run once with sudo; idempotent): zram swap (4-8 GB, zstd; a swapfile if
+  zram is impossible), swappiness for zram, and earlyoom set to prefer `claude`/`node`/browsers and avoid the brain
+  (`aetheris`), the control service (`aetheris-ctl`), sshd and system daemons.
+
+`deploy/self-deploy.sh` installs or refreshes both units before the brain's one restart (daemon-reload never
+restarts a running service; the new unit applies from that restart), then (re)starts `aetheris-control`. A rollback
+puts the previous brain unit back. By hand:
+
+```bash
+cp ~/aetheris/deploy/aetheris.service ~/aetheris/deploy/aetheris-control.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now aetheris-control
+systemctl --user restart aetheris          # only when the brain is idle: picks up the watchdog and limits
+sudo bash ~/aetheris/deploy/vm-memory.sh   # once; --dry-run shows what it would do
+```
 
 ## Container
 

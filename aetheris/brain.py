@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import time
 from datetime import datetime
@@ -1476,13 +1477,13 @@ class Brain:
             return await control.stop_agent(w, "aetheris")
         if name == "stop_all":
             from . import control
-            if not inp.get("confirm"):
-                live = [f"{w.id} ({w.project})" for w in control.live_agents(manager)]
-                if not live:
-                    return "No agent was running."
-                return ("NOT STOPPED (warn the owner first, then call stop_all text=confirm): This would stop "
-                        f"{len(live)} agent{'s' if len(live) != 1 else ''}: {', '.join(live)}.")
-            r = await control.stop_all(manager, bool(inp.get("confirm")), "aetheris")
+            # always through control.stop_all: it scans the hosts for the real agent processes (records go stale
+            # after a restart; counting records said "No agent was running." while 30 processes ran)
+            # the brain never bulk-stops unasked: without confirm it only previews (from the scan too)
+            r = await control.stop_all(manager, bool(inp.get("confirm")), "aetheris",
+                                       preview_only=not inp.get("confirm"))
+            if not r["ok"] and not r["would_stop"]:
+                return r["text"]
             return r["text"] if r["ok"] else ("NOT STOPPED (warn the owner first, then call stop_all text=confirm): "
                                               + r["text"])
         if name == "hold":
@@ -1802,6 +1803,9 @@ async def list_projects() -> str:
     return "\n".join(lines) + ("\n\nworkers:\n" + "\n".join(w) if w else "")
 
 
+SELF_VM_RX = re.compile(r"^/nodes/([^/]+)/qemu/(\d+)(?:/status/(?:reboot|shutdown|stop|reset|suspend|hibernate)|/?$)")
+
+
 async def proxmox_call(method: str, path: str, params_json: str) -> str:
     import aiohttp
     url, tid, sec = (os.environ.get(k, "") for k in ("PROXMOX_URL", "PROXMOX_TOKEN_ID", "PROXMOX_TOKEN_SECRET"))
@@ -1817,6 +1821,25 @@ async def proxmox_call(method: str, path: str, params_json: str) -> str:
     if path.startswith("/api2/json"):
         path = path[len("/api2/json"):]
     hdr = {"Authorization": f"PVEAPIToken={tid}={sec}"}
+    m = SELF_VM_RX.match(path) if method in ("POST", "PUT", "DELETE") else None
+    if m:   # never take down the VM this brain runs on (it rebooted itself mid-outage, 2026-12-25)
+        node, vmid = m.group(1), m.group(2)
+        mine = str(config.get("proxmox.self_vmid") or "") == vmid
+        if not mine:
+            try:
+                async with aiohttp.ClientSession(headers=hdr) as s:
+                    async with s.get(url.rstrip("/") + f"/api2/json/nodes/{node}/qemu/{vmid}/config",
+                                     ssl=None if config.get("proxmox.verify_tls") else False,
+                                     timeout=aiohttp.ClientTimeout(total=15)) as r:
+                        name = ((await r.json()).get("data") or {}).get("name") or ""
+                mine = bool(name) and name.split(".")[0].lower() == socket.gethostname().split(".")[0].lower()
+            except Exception:
+                mine = False
+        if mine:
+            db.audit("brain", "proxmox_self_refused", f"{method} {path}")
+            return (f"ERROR: refused: VM {vmid} is the one I run on. Rebooting, stopping or deleting it takes me "
+                    f"offline (it cut {OWNER} off once): ask {OWNER} to do it, or restart only my service "
+                    "(workers action=restart_self).")
     kw = {"params": {k: str(v) for k, v in params.items()}} if method in ("GET", "DELETE") else {"data": params}
     try:
         async with aiohttp.ClientSession(headers=hdr) as s:

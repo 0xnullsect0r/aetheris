@@ -1,0 +1,24 @@
+# Parent user slice of every Aetheris agent (aetheris/agent_runner.py runs each agent as a transient
+# `systemd-run --user --slice=aetheris-agents.slice` unit). Reference copy with the default limits: the runner
+# writes the real file to ~/.config/systemd/user/aetheris-agents.slice on the worker host from config
+# workers.limits.* (refreshed + daemon-reload whenever it differs), so edit the config, not this file.
+#
+# Check it on the host:  systemctl --user status aetheris-agents.slice
+#                        systemd-cgtop --user   (or: systemctl --user show aetheris-agents.slice -p MemoryCurrent)
+[Unit]
+Description=Aetheris agents (detached worker agents)
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+# workers.limits.slice_memory_high / slice_memory_max: shares of the machine's RAM for all agents together
+MemoryHigh=70%
+MemoryMax=80%
+# workers.limits.slice_tasks_max
+TasksMax=16384
+# workers.limits.slice_cpu_weight: below the desktop's default 100, so the desktop stays responsive
+CPUWeight=50
+# workers.limits.slice_cpu_quota_percent (80) x the number of cores: here for an 8-core machine
+CPUQuota=640%

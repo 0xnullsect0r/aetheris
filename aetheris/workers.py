@@ -428,6 +428,7 @@ class Worker:
             pre = "" if attach_only else (f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
                                           f"/tmp/aetheris-{self.id}-mcp.json && cd {q} && ")
             remote = (pre + f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
+                      f"AETHERIS_AGENT_LIMITS={shlex.quote(agent_limits_json())} "
                       f"AETHERIS_WORKER_ID={shlex.quote(self.id)} PYTHONPATH={shlex.quote(root)} exec "
                       + " ".join(shlex.quote(c) for c in tail))
             ka = int(config.get("workers.ssh_keepalive_s") or 15)
@@ -436,6 +437,7 @@ class Worker:
                      "-o", "ConnectTimeout=30", "-o", "TCPKeepAlive=yes", self.wh()[0], remote], None)
         Path(self.cwd).mkdir(parents=True, exist_ok=True)
         env["PYTHONPATH"] = root
+        env["AETHERIS_AGENT_LIMITS"] = agent_limits_json()
         return tail, self.cwd
 
     async def _spawn(self, argv: list[str], cwd: str | None, env: dict) -> None:
@@ -1208,6 +1210,53 @@ def _reap_local(session_id: str, wid: str = "") -> None:
     subprocess.run(["bash", "-c", reap_cmd(session_id, wid=wid)], capture_output=True, timeout=15)
 
 
+def agent_limits_json() -> str:
+    """workers.limits as the JSON the host's agent_runner reads (AETHERIS_AGENT_LIMITS): the agents' slice and
+    per-unit limits (deploy/aetheris-agents.slice)."""
+    lim = config.get("workers.limits")
+    return json.dumps(lim if isinstance(lim, dict) else {}, separators=(",", ":"))
+
+
+def reconcile_archived() -> list[str]:
+    """The thread archive store wins over project_state: a project archived there (threads.ARCHIVE/*.json) whose
+    state says otherwise is marked done again, unless the owner restored it after that archive (a later state set
+    by the owner). Written directly (no "archived" notice: it already was). -> project keys fixed."""
+    from datetime import datetime
+    from . import threads
+    store: dict[str, float] = {}
+    try:
+        files = list(threads.ARCHIVE.glob("*.json")) if threads.ARCHIVE.exists() else []
+    except OSError:
+        files = []
+    for f in files:
+        try:
+            m = json.loads(f.read_text())["meta"]
+            key = threads.canonical(m["project"])
+            ts = datetime.fromisoformat(str(m["archived_at"])).timestamp()
+        except Exception:
+            continue
+        store[key] = max(store.get(key, 0.0), ts)
+    ps = db.kv_get("project_state", {}) or {}
+    fixed = []
+    for key, ats in sorted(store.items()):
+        cur = ps.get(key)
+        if not cur or cur.get("state") == "done":
+            continue   # never archived by state (a quiet thread closed by auto-archive), or already done
+        if cur.get("by") == "owner" and float(cur.get("ts") or 0) > ats:
+            continue   # restored by the owner after it was archived
+        ps[key] = {**cur, "state": "done", "ts": time.time(), "by": "archive",
+                   "note": f"archived in the archive store; project_state said {cur.get('state')}"}
+        fixed.append(key)
+    if fixed:
+        db.kv_set("project_state", ps)
+        for key in fixed:
+            db.audit("aetheris", "project_reconcile", f"{key}: done (the archive store wins over project_state)")
+    return fixed
+
+
+LIVE_UNIT = ("active", "activating", "deactivating", "reloading", "refreshing")
+
+
 class Capacity(RuntimeError):
     """No room for another agent process (cap, load or memory) within workers.capacity_wait_minutes."""
 
@@ -1310,12 +1359,17 @@ class Manager:
     async def reattach_detached(self) -> list[str]:
         """After our restart: attach again to every detached agent still running on the worker host (none is
         started). -> ids attached."""
-        if not config.get("workers.detached", True):
-            return []
         out = []
+        try:
+            rs = await self.resync("startup" if not getattr(self, "_resync_at", 0) else "periodic")
+            out += rs.get("adopted", [])
+        except Exception:
+            log.exception("records resync failed")
+        if not config.get("workers.detached", True):
+            return out
         for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone')"):
             w = self.get_or_load(r["id"])
-            if w is None or w.proc_alive() or not w.detached():
+            if w is None or w.proc_alive() or not w.detached() or w.id in out:
                 continue
             pos = (db.kv_get(KV_RUNNER_POS, {}) or {}).get(w.id)
             if not pos:
@@ -1328,6 +1382,103 @@ class Manager:
         if out:
             db.audit("aetheris", "runner_reattach_all", ", ".join(out))
         return out
+
+    async def resync(self, why: str = "periodic", force: bool = False) -> dict:
+        """Records resync with what really runs (after any restart, and every workers.resync_s): the archive store
+        is reconciled into project_state, then every agent host is scanned (aetheris.procscan). Each live agent unit
+        (or agent-tagged process) aetheris-agent-<wid>-<gen>: an open record of an active project -> re-attached
+        (the reattach path; it is running again); no record, a stopped/gone record (owner-stopped included) or an
+        archived project -> killed (orphan_unit_killed). Records that say running/idle with nothing on their
+        (scanned, reachable) host -> exited. -> {"adopted", "killed", "exited", "errors"}"""
+        now = time.time()
+        lock = self.__dict__.setdefault("_resync_lock", asyncio.Lock())
+        if lock.locked() or (not force and why != "startup"
+                             and now - getattr(self, "_resync_at", 0) < float(config.get("workers.resync_s") or 300)):
+            return {"adopted": [], "killed": [], "exited": [], "errors": [], "skipped": True}
+        async with lock:
+            self._resync_at = now
+            return await self._resync(why)
+
+    async def _resync(self, why: str) -> dict:
+        from . import procscan
+        rep: dict = {"adopted": [], "killed": [], "exited": [], "errors": []}
+        try:
+            reconcile_archived()
+        except Exception:
+            log.exception("reconciling the archive store")
+        scans = await procscan.scan_everywhere()
+        seen: dict[str, set] = {}
+        stopped_marks = owner_stopped()
+        for sc in scans:
+            t, lab = sc.get("host") or "", sc.get("label") or sc.get("host") or "this machine"
+            if sc.get("error"):
+                rep["errors"].append(f"{lab}: {sc['error']}")
+                continue
+            units: dict[str, list] = {}
+            for u in sc.get("units") or []:
+                if u.get("wid") and u.get("active") in LIVE_UNIT:
+                    units.setdefault(u["wid"], []).append(u.get("unit"))
+            wids = set(units) | {p["wid"] for p in sc.get("procs") or [] if p.get("wid")}
+            seen[t] = wids
+            for wid in sorted(wids):
+                r = db.one("SELECT * FROM workers WHERE id=?", wid)
+                if r is None:
+                    bad = "no record"
+                elif r["status"] in ("stopped", "gone"):
+                    bad = "owner-stopped" if wid in stopped_marks else f"its record is {r['status']}"
+                elif is_archived(r["project"]):
+                    bad = f"project {r['project']} is archived"
+                else:
+                    bad = None
+                if bad:
+                    k = await procscan.kill_agents(t, only_wids=[wid])
+                    ul = ", ".join(k.get("units") or units.get(wid) or []) or "-"
+                    msg = (f"{wid} on {lab} ({why}): {bad}; units {ul}, {len(k.get('killed') or [])} pid(s) killed, "
+                           f"{len(k.get('left') or [])} left"
+                           + (f", error {k['error']}" if k.get("error") else ""))
+                    log.warning("orphan agent killed: %s", msg)
+                    db.audit("aetheris", "orphan_unit_killed", msg[:600])
+                    rep["killed"].append(wid)
+                    continue
+                w = self.get_or_load(wid)
+                if w is None or w.proc_alive() or w.relaying():
+                    continue
+                if (w.wh()[0] or "") != t:
+                    db.audit("aetheris", "unit_on_other_host", f"{wid} runs on {lab}, its record says "
+                             f"{w.wh()[0] or 'this machine'} ({why}); left alone")
+                    continue
+                if not w.detached():
+                    continue
+                try:
+                    ok = await w.reattach()
+                except Exception as e:
+                    ok = False
+                    log.exception("resync: re-attaching %s", wid)
+                    rep["errors"].append(f"{wid}: {type(e).__name__}")
+                if ok:
+                    rep["adopted"].append(wid)
+                    db.audit("aetheris", "resync_adopt", f"{wid} ({w.project}) on {lab} ({why}): re-attached, "
+                             f"status {w.status}")
+                else:
+                    db.audit("aetheris", "resync_adopt_failed", f"{wid} ({w.project}) on {lab} ({why})")
+        for r in db.q("SELECT id, status FROM workers WHERE status IN ('running','idle')"):
+            w = self.get_or_load(r["id"])
+            if w is None or w.busy or w.proc_alive() or w.relaying():
+                continue
+            sl = w.__dict__.get("_start_lock")
+            if sl is not None and sl.locked():
+                continue   # starting right now: its unit may not exist yet
+            t = w.wh()[0] or ""
+            if t not in seen or w.id in seen[t]:
+                continue   # its host wasn't scanned (unreachable), or it really runs there
+            w.set_status("exited")
+            rep["exited"].append(w.id)
+            db.audit("aetheris", "resync_exited", f"{w.id} ({w.project}): its record said {r['status']} but"
+                     f" nothing of it runs on {procscan.label(t)} ({why})")
+        if rep["adopted"] or rep["killed"] or rep["exited"] or rep["errors"]:
+            db.audit("aetheris", "records_resync", f"{why}: adopted {rep['adopted'] or '-'}, killed {rep['killed'] or '-'}"
+                     f", exited {rep['exited'] or '-'}, errors {rep['errors'] or '-'}"[:900])
+        return rep
 
     def load(self):
         # workers mid-turn when Aetheris went down: the proactive loop resumes them once their session is free
@@ -1531,8 +1682,10 @@ class Manager:
     def reattach_orphans(self, sessions: set | None) -> list[str]:
         """Every worker whose process still runs on the worker host but is cut off from us (orphaned by a restart)
         gets its output relay re-attached (relay_orphan), so no running worker is left with a dead thread stream.
-        Idempotent: a worker already being relayed is skipped; a relay whose session ended stops by itself.
+        Idempotent: a worker already being relayed is skipped; a relay whose session ended stops by itself. It
+        also starts the periodic records resync (resync: at most every workers.resync_s) in the background.
         -> ids re-attached now."""
+        self._resync_soon()
         if not sessions:
             return []
         out = []
@@ -1556,6 +1709,17 @@ class Manager:
                 if p and p.returncode is None:
                     p.kill()
         return out
+
+    def _resync_soon(self) -> None:
+        if time.time() - getattr(self, "_resync_at", 0) < float(config.get("workers.resync_s") or 300):
+            return
+        t = getattr(self, "_resync_task", None)
+        if t is not None and not t.done():
+            return
+        try:
+            self._resync_task = asyncio.get_running_loop().create_task(self.resync("periodic"))
+        except RuntimeError:
+            pass
 
     async def suspend_idle(self, after_s: int = 1800):
         for w in list(self.workers.values()):

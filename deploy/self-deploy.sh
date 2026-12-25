@@ -63,6 +63,19 @@ fi
 R 'cd ~/aetheris && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; }' || { echo "[self-deploy] uv sync failed"; exit 2; }
 R 'cd ~/aetheris && .venv/bin/python -m aetheris.config check' || echo "[self-deploy] WARNING: config check reported problems (see above)"
 
+# systemd units (before the restart, so the brain's one restart picks up its new unit; daemon-reload alone never
+# restarts a running service, and a new WatchdogSec only applies from its next start). The previous brain unit is
+# kept as aetheris.service.prev for the rollback. Memory/task limits from config go in a drop-in.
+LIM=""
+for kv in "MemoryHigh=$(cfg deploy.memory_high)" "MemoryMax=$(cfg deploy.memory_max)" "TasksMax=$(cfg deploy.tasks_max)"; do
+  [ -n "${kv#*=}" ] && [ "${kv#*=}" != None ] && LIM="$LIM$kv\n"
+done
+R "U=~/.config/systemd/user; mkdir -p \$U/aetheris.service.d && \
+   { [ -f \$U/aetheris.service ] && cp -a \$U/aetheris.service \$U/aetheris.service.prev || rm -f \$U/aetheris.service.prev; } && \
+   for u in aetheris.service aetheris-control.service; do cmp -s ~/aetheris/deploy/\$u \$U/\$u || cp ~/aetheris/deploy/\$u \$U/\$u; done && \
+   if [ -n '$LIM' ]; then printf '[Service]\n%b' '$LIM' > \$U/aetheris.service.d/50-limits.conf; else rm -f \$U/aetheris.service.d/50-limits.conf; fi && \
+   systemctl --user daemon-reload" || echo "[self-deploy] WARNING: could not install the systemd units"
+
 # Restart only when nothing is in flight, so no reply is ever cut off. The brain does the restart itself
 # (POST /restart): it checks idle and asks systemd to restart in the same event-loop step, so no message can
 # slip in between a poll and the restart. If it is still busy after WAIT seconds the restart stays queued in
@@ -122,11 +135,15 @@ if [ -n "$ok" ]; then
   # long-term memory reindex timer (idempotent)
   R 'mkdir -p ~/.config/systemd/user && cp ~/aetheris/deploy/aetheris-recall.service ~/aetheris/deploy/aetheris-recall.timer ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now aetheris-recall.timer' \
     || echo "[self-deploy] WARNING: could not install aetheris-recall.timer"
+  # the control service (Stop / watchdog that work while the brain is wedged): tiny, restarted on every deploy
+  R 'systemctl --user enable aetheris-control >/dev/null 2>&1; systemctl --user restart aetheris-control && rm -f ~/.config/systemd/user/aetheris.service.prev' \
+    || echo "[self-deploy] WARNING: could not (re)start aetheris-control"
   echo "[self-deploy] OK — brain healthy on new version"
   exit 0
 fi
 
 echo "[self-deploy] UNHEALTHY after restart — rolling back"
-R 'rm -rf ~/aetheris && mv ~/aetheris.bak ~/aetheris && { [ -f ~/.config/aetheris/config.yaml.bak ] && mv ~/.config/aetheris/config.yaml.bak ~/.config/aetheris/config.yaml || true; } && cd ~/aetheris && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; } && systemctl --user restart aetheris'
+# the old unit back first (the old code may not ping the systemd watchdog), then the old control service or none
+R 'U=~/.config/systemd/user; rm -rf ~/aetheris && mv ~/aetheris.bak ~/aetheris && { [ -f ~/.config/aetheris/config.yaml.bak ] && mv ~/.config/aetheris/config.yaml.bak ~/.config/aetheris/config.yaml || true; } && cd ~/aetheris && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; } && { [ -f $U/aetheris.service.prev ] && mv $U/aetheris.service.prev $U/aetheris.service; systemctl --user daemon-reload; true; } && systemctl --user restart aetheris; if [ -f ~/aetheris/aetheris/control_service.py ]; then systemctl --user restart aetheris-control; else systemctl --user disable --now aetheris-control 2>/dev/null; fi; true'
 echo "[self-deploy] rolled back. The new code is pushed to git but NOT live; report what failed."
 exit 1

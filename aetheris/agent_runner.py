@@ -16,6 +16,12 @@ holds open read-write (it never sees EOF), its stdout goes to a file. The orches
   python -m aetheris.agent_runner list            {wid: status} for every agent dir here
   python -m aetheris.agent_runner serve WID GEN   (internal) the service itself
 
+Limits (so a swarm of agents can't overload the host): every unit runs in the parent user slice
+aetheris-agents.slice (MemoryHigh/MemoryMax as a share of RAM, TasksMax, a CPUWeight below the desktop's 100, a
+CPUQuota of a share of all cores; written to ~/.config/systemd/user/ and daemon-reloaded whenever it is missing or
+differs) with per-unit MemoryMax / TasksMax / CPUWeight. The values come from the orchestrator's workers.limits.*
+as JSON in AETHERIS_AGENT_LIMITS ({"enabled": false} = none); without it the defaults below apply.
+
 A dropped link or an orchestrator restart therefore costs nothing: the agent keeps working and the orchestrator
 re-attaches from the byte offset it had read. Stdlib only (it runs from the host's aetheris checkout).
 """
@@ -23,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -33,6 +40,82 @@ from pathlib import Path
 
 BASE = Path(os.environ.get("AETHERIS_AGENT_DIR") or Path.home() / ".cache/aetheris-agents")
 POLL_S = 0.1
+
+
+SLICE = "aetheris-agents.slice"
+SLICE_DIR = Path(os.environ.get("AETHERIS_SYSTEMD_USER_DIR") or Path.home() / ".config/systemd/user")
+LIMIT_DEFAULTS = {"enabled": True, "memory_max": "12G", "tasks_max": 2048, "cpu_weight": 50,
+                  "slice_memory_high": "70%", "slice_memory_max": "80%", "slice_tasks_max": 16384,
+                  "slice_cpu_weight": 50, "slice_cpu_quota_percent": 80}
+_VAL = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?[KMGT%]?|infinity)$")
+
+
+def limits() -> dict:
+    """workers.limits from AETHERIS_AGENT_LIMITS over LIMIT_DEFAULTS; values that aren't plain systemd sizes,
+    counts or percentages are dropped (they end up in a unit file)."""
+    out = dict(LIMIT_DEFAULTS)
+    try:
+        given = json.loads(os.environ.get("AETHERIS_AGENT_LIMITS") or "{}")
+    except ValueError:
+        given = {}
+    if isinstance(given, dict):
+        out.update({k: v for k, v in given.items() if k in LIMIT_DEFAULTS})
+    for k, v in list(out.items()):
+        if k != "enabled" and (v in (None, "", 0, "0") or not _VAL.match(str(v))):
+            out[k] = None
+    out["enabled"] = bool(out.get("enabled"))
+    return out
+
+
+def slice_text(lim: dict, cpus: int | None = None) -> str:
+    """The aetheris-agents.slice unit for these limits (deploy/aetheris-agents.slice shows the defaults)."""
+    rows = ["# Written by aetheris.agent_runner from workers.limits (see deploy/aetheris-agents.slice).",
+            "# Every Aetheris agent unit runs in this slice, so all of them together can't take the machine.",
+            "[Unit]", "Description=Aetheris agents (detached worker agents)", "Before=slices.target", "",
+            "[Slice]", "CPUAccounting=yes", "MemoryAccounting=yes", "TasksAccounting=yes"]
+    for key, prop in (("slice_memory_high", "MemoryHigh"), ("slice_memory_max", "MemoryMax"),
+                      ("slice_tasks_max", "TasksMax"), ("slice_cpu_weight", "CPUWeight")):
+        if lim.get(key) is not None:
+            rows.append(f"{prop}={lim[key]}")
+    q = lim.get("slice_cpu_quota_percent")
+    if q is not None:
+        try:
+            rows.append(f"CPUQuota={int(float(str(q).rstrip('%')) * (cpus or os.cpu_count() or 1))}%")
+        except ValueError:
+            pass
+    return "\n".join(rows) + "\n"
+
+
+def ensure_slice(lim: dict, run=None) -> bool:
+    """Install or refresh ~/.config/systemd/user/aetheris-agents.slice (+ daemon-reload) when it is missing or
+    differs. -> changed."""
+    text = slice_text(lim)
+    path = SLICE_DIR / SLICE
+    try:
+        if path.read_text() == text:
+            return False
+    except OSError:
+        pass
+    SLICE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+    try:
+        (run or subprocess.run)(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30)
+    except Exception as e:
+        sys.stderr.write(f"agent_runner: daemon-reload failed: {e}\n")
+    return True
+
+
+def unit_limit_args(lim: dict) -> list[str]:
+    """systemd-run arguments that put one agent unit in the slice with its own limits."""
+    if not lim.get("enabled"):
+        return []
+    out = [f"--slice={SLICE}"]
+    for key, prop in (("memory_max", "MemoryMax"), ("tasks_max", "TasksMax"), ("cpu_weight", "CPUWeight")):
+        if lim.get(key) is not None:
+            out += ["-p", f"{prop}={lim[key]}"]
+    return out
 
 
 def _dir(wid: str) -> Path:
@@ -120,12 +203,19 @@ def _reap(sid: str) -> None:
                 pass
 
 
+def systemd_run_argv(unit: str, pp: str, cwd: str, me: list[str], limit_args: list[str]) -> list[str]:
+    return ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", *limit_args,
+            "-p", "KillMode=mixed", "-p", "TimeoutStopSec=15",
+            f"--setenv=PYTHONPATH={pp}", f"--setenv=AETHERIS_AGENT_DIR={BASE}",
+            f"--working-directory={cwd}", *me]
+
+
 def start(wid: str, argv: list[str], cwd: str) -> str:
     d = _dir(wid)
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(d, 0o700)
     gen = str(int(time.time() * 1000))
-    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "AETHERIS_AGENT_LIMITS")}
     spec = d / f"spec.{gen}.json"
     fd = os.open(spec, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -148,15 +238,23 @@ def start(wid: str, argv: list[str], cwd: str) -> str:
     pp = os.environ.get("PYTHONPATH") or str(Path(__file__).resolve().parent.parent)
     unit = f"aetheris-agent-{wid}-{gen}"
     if shutil.which("systemd-run") and os.environ.get("AETHERIS_RUNNER_NO_SYSTEMD") != "1":
-        r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
-                            "-p", "KillMode=mixed", "-p", "TimeoutStopSec=15",
-                            f"--setenv=PYTHONPATH={pp}", f"--setenv=AETHERIS_AGENT_DIR={BASE}",
-                            f"--working-directory={cwd}", *me],
-                           capture_output=True, text=True, timeout=30)
-        if r.returncode == 0:
-            (d / "unit").write_text(unit)
-            return gen
-        sys.stderr.write(f"agent_runner: systemd-run failed ({r.stderr.strip()[:200]}); using setsid\n")
+        lim = limits()
+        extra = unit_limit_args(lim)
+        if extra:
+            try:
+                ensure_slice(lim)
+            except Exception as e:
+                sys.stderr.write(f"agent_runner: installing {SLICE} failed ({e}); per-unit limits only\n")
+                extra = [a for a in extra if not a.startswith("--slice=")]
+        r = None
+        for args in ([extra, []] if extra else [[]]):   # limits refused (an old systemd): run without them
+            r = subprocess.run(systemd_run_argv(unit, pp, cwd, me, args), capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                (d / "unit").write_text(unit)
+                return gen
+            sys.stderr.write(f"agent_runner: systemd-run {'with limits ' if args else ''}failed "
+                             f"({r.stderr.strip()[:200]})\n")
+        sys.stderr.write("agent_runner: using setsid\n")
     subprocess.Popen(me, cwd=cwd, env={**env, "PYTHONPATH": pp, "AETHERIS_AGENT_DIR": str(BASE)}, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=open(d / f"err.{gen}.log", "ab"), start_new_session=True)
     (d / "unit").write_text("")

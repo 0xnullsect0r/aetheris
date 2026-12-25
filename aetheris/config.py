@@ -95,6 +95,15 @@ DEFAULTS: dict = {
         "max_agents": 20, "max_agents_standby": 8, "wave_size": 4, "wave_seconds": 60,
         "max_load_per_cpu": 0.85, "max_mem_percent": 85, "capacity_wait_minutes": 20,
         "backend": "cli",              # cli | sdk (Agent SDK, aetheris.worker_sdk; falls back to cli)
+        # per-agent limits on the worker host (aetheris.agent_runner, deploy/aetheris-agents.slice): every agent unit
+        # runs in the user slice aetheris-agents.slice (all agents together: slice_*; RAM shares, a CPUWeight below
+        # the desktop's 100, CPUQuota = slice_cpu_quota_percent x cores) with its own MemoryMax/TasksMax/CPUWeight
+        "limits": {"enabled": True, "memory_max": "12G", "tasks_max": 2048, "cpu_weight": 50,
+                   "slice_memory_high": "70%", "slice_memory_max": "80%", "slice_tasks_max": 16384,
+                   "slice_cpu_weight": 50, "slice_cpu_quota_percent": 80},
+        # the agent hosts are scanned for the processes that really run (aetheris.procscan): Stop all, and the
+        # records resync at startup and every resync_s (live units adopted, orphans killed, dead records closed)
+        "scan_timeout_s": 10, "resync_s": 300,
         # more worker hosts (aetheris.placement): id -> {target: ssh target, remote_dir: Aetheris checkout there
         # (with .venv), home: worker user's home (default: parent of an absolute remote_dir), label, max_agents,
         # auto: eligible for automatic placement, enabled}. Never the failover standby (the mirror overwrites it).
@@ -105,7 +114,7 @@ DEFAULTS: dict = {
         "placement": {"mode": "pinned", "default_id": "main", "transfer_timeout_s": 3600, "verify_seconds": 20,
                       "tree_exclude": ["node_modules", ".venv", "venv", "__pycache__", "*.pyc", ".gradle", ".next"]},
     },
-    "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
+    "api": {"host": "127.0.0.1", "port": 8787, "worker_url": "", "control_port": 8788},
     # The app (Android + web, github.com/0xnullsect0r/aetheris-app): /app/v1/* on the API above, enabled by
     # AETHERIS_APP_TOKEN in .env. Events are kept retention_days; stream_thinking asks the API for summarized
     # thinking so the app can show it.
@@ -197,7 +206,7 @@ DEFAULTS: dict = {
         "greeting": "Hello, {owner}. I'm listening.",
     },
     "ssh": {"enabled": False, "key": "~/.ssh/aetheris_master", "hosts": {}},
-    "proxmox": {"enabled": False, "description": "", "verify_tls": False},
+    "proxmox": {"enabled": False, "description": "", "verify_tls": False, "self_vmid": None},
     "sunshine": {"enabled": False, "api_url": "https://localhost:47990", "user": "sunshine",
                  "password_file": "~/.config/sunshine/password.txt",
                  "units": ["app-dev.lizardbyte.app.Sunshine", "sunshine"]},
@@ -227,7 +236,12 @@ DEFAULTS: dict = {
     "selfcheck": {"enabled": True, "hour": 3},
     "verify": {"screenshot_cmd": ""},   # verify_threads: a command on the worker host that screenshots the live
                                         # desktop showing Discord and prints the image path ("" = API check only)
-    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 10},
+    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 10,
+               "memory_high": "", "memory_max": "", "tasks_max": ""},
+    # the control service (python -m aetheris.control_service): Stop/Stop all even when the brain is hung, and a
+    # watchdog that restarts a brain whose /health keeps failing
+    "control": {"watchdog": True, "watchdog_seconds": 15, "watchdog_fails": 4,
+                "watchdog_cpu_percent": 90, "startup_grace_seconds": 120},
     # Continuous copy of the worker host's sessions, repos and state onto a standby host (python -m aetheris.mirror,
     # run on the worker host by deploy/aetheris-mirror.timer). dest: ssh target; dest_root: prefix on the
     # destination ("" = same absolute paths). Repos over full_repo_max_mb are copied as work in progress only.

@@ -1,3 +1,4 @@
+import faulthandler
 import logging
 import sys
 
@@ -14,6 +15,9 @@ def main():
     if missing:
         sys.exit(f"missing settings in {config.ENV_FILE}: {', '.join(missing)}; run `python -m aetheris.config check`")
     _single_instance()
+    # systemd's watchdog (deploy/aetheris.service) sends SIGABRT to a starved event loop: print every thread's stack
+    # to the journal first, so the cause is visible (the unit sets LimitCORE=0: no core dump of a big process)
+    faulthandler.enable(sys.stderr, all_threads=True)
     if config.DISCORD_ENABLED:
         from .bot import run
     else:   # headless: the app is the only surface

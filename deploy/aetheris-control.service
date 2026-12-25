@@ -1,0 +1,26 @@
+[Unit]
+Description=Aetheris control service (Stop Aetheris / Stop all agents / brain watchdog, independent of the brain)
+After=network-online.target
+Wants=network-online.target
+# deliberately no Requires/BindsTo/After on aetheris.service: this must run while the brain is wedged or down
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/aetheris
+ExecStart=%h/aetheris/.venv/bin/python -m aetheris.control_service
+Restart=always
+RestartSec=2
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Environment=PYTHONUNBUFFERED=1
+# small and favoured under contention: it has to answer when the VM is under pressure
+MemoryHigh=128M
+MemoryMax=192M
+TasksMax=64
+CPUWeight=1000
+IOWeight=1000
+OOMScoreAdjust=100
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

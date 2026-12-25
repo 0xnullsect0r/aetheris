@@ -103,6 +103,19 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   max_mem_percent: 85
   capacity_wait_minutes: 20        # a start waits this long for room, then fails with the reason
   backend: cli                     # cli (claude -p) | sdk (Claude Agent SDK; not detached; falls back to cli)
+  limits:                          # per-agent limits on the worker host, so a swarm can't overload it
+    enabled: true                  # every agent unit runs in the user slice aetheris-agents.slice (written to
+                                   # ~/.config/systemd/user/ by aetheris/agent_runner.py; see deploy/)
+    memory_max: 12G                # one agent unit (its claude plus every build/emulator under it) at most
+    tasks_max: 2048                # processes+threads of one agent unit
+    cpu_weight: 50                 # one agent unit's CPU share among the agents
+    slice_memory_high: 70%         # all agents together: throttled above this share of RAM...
+    slice_memory_max: 80%          # ...and OOM-killed above this one (the desktop keeps the rest)
+    slice_tasks_max: 16384
+    slice_cpu_weight: 50           # below the desktop's default 100: the desktop stays responsive
+    slice_cpu_quota_percent: 80    # all agents together get at most 80% of every core (CPUQuota = 80% x cores)
+  scan_timeout_s: 10               # one host's process scan / scan-kill (Stop all agents, aetheris/procscan.py)
+  resync_s: 300                    # records resync: live agent units adopted, orphans killed, dead records closed
   hosts: {}                        # more worker hosts (aetheris/placement.py), id -> {target: ssh target, remote_dir:
                                    # Aetheris checkout there (with .venv), home (default: parent of an absolute
                                    # remote_dir), label, max_agents, auto: eligible for auto placement, enabled}.
@@ -137,6 +150,15 @@ api:                               # the brain's HTTP API, used by the workers' 
   host: 127.0.0.1                  # bind address; anything but loopback requires AETHERIS_API_TOKEN in .env
   port: 8787
   worker_url: ""                   # how workers reach it when they run elsewhere, e.g. http://203.0.113.5:8787
+  control_port: 8788               # the control service (aetheris/control_service.py, deploy/aetheris-control.service):
+                                   # Stop Aetheris / Stop all agents that work while the brain is wedged; same host
+
+control:                           # the control service's watchdog over the brain
+  watchdog: true
+  watchdog_seconds: 15             # GET the brain's /health this often
+  watchdog_fails: 4                # restart the brain hard after this many failures in a row
+  watchdog_cpu_percent: 90         # ... or after 2 when the brain process uses more CPU than this
+  startup_grace_seconds: 120       # a brain younger than this is left alone
 
 app:                               # the Aetheris app (Android + web): /app/v1/* on the API above, on only when
                                    #   AETHERIS_APP_TOKEN is set in .env (the app's web server holds the same token)
@@ -276,6 +298,7 @@ proxmox:                           # the `proxmox` tool; URL and token go in .en
   enabled: false
   description: ""                  # e.g. "The token only sees pool LAB (node pve1)."
   verify_tls: false
+  self_vmid: null                  # the VM id Aetheris itself runs on: the tool refuses to reboot/stop/delete it (also matched by VM name = hostname)
 
 sunshine:                          # the `sunshine` tool: Sunshine/Moonlight on the worker host
   enabled: false
@@ -360,6 +383,9 @@ deploy:                            # used by deploy/self-deploy.sh
                                    # restarts itself only when no turn/message/compaction is in flight (never
                                    # mid-turn); if it is still busy then, the restart stays queued in the brain.
   unit: aetheris                   # systemd --user unit the brain restarts itself with
+  memory_high: ""                  # the brain unit's MemoryHigh / MemoryMax / TasksMax (drop-in written by the deploy;
+  memory_max: ""                   # "" = the unit's defaults: 60%, 75%, 4096), e.g. "55%" or "6G"
+  tasks_max: ""
   wait_for_workers_minutes: 10     # the self-restart also waits this long for worker turns in flight (a restart
                                    # cuts them off); after that only the brain's own turns block it. The builder
                                    # running the deploy is never waited for; /busy lists which turns still hold it

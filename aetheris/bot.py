@@ -368,6 +368,8 @@ class AetherisBot(discord.Client, Sink):
 
     # ---------- lifecycle ----------
     async def setup_hook(self):
+        from . import sd_notify
+        sd_notify.start()   # WATCHDOG=1 pings from this loop: systemd restarts a starved brain (WatchdogSec)
         brain.bot = self
         manager.sink = self
         failover.apply_saved()
