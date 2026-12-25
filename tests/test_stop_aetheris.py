@@ -373,3 +373,29 @@ def test_local_shell_cancel_kills_the_whole_group(monkeypatch):
             pass
         assert await _gone("sleep 32.3")
     run(go())
+
+
+def test_stop_during_inline_wait_cancels_the_self_jobbed_call(env):
+    """run_shell/ssh go through jobs.run, which waits inline for INLINE_S before detaching: a Stop in that window
+    must cancel the real call, not leave it running untracked."""
+    g, brain = env
+    state = {"cancelled": False}
+
+    async def go():
+        async def long():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+            return "late"
+        brain_mod.Brain._tool = lambda self, n, i, k: jobs.run("ssh", "sleep", long(), k, 600, None)
+        config.C["tools"]["background_after_s"] = 5
+        t = asyncio.ensure_future(brain._run_tool("ssh", {"host": "web", "command": "sleep 30"}, "main"))
+        await asyncio.sleep(0.1)
+        r = await brain.kill_turn("main")
+        assert r["tools"] == 1
+        await asyncio.sleep(0.05)
+        assert t.done()
+    run(go())
+    assert state["cancelled"]

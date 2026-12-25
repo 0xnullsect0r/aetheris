@@ -1387,7 +1387,11 @@ class Brain:
             return await task
         # a call still running after `after` seconds goes on as a background job: the chat is never blocked for
         # minutes (the owner can be answered meanwhile; the result is reported when it finishes)
-        done, _ = await asyncio.wait({task}, timeout=after)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=after)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
         if done:
             return task.result()
         return jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key, after=after)

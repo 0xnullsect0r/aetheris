@@ -88,7 +88,11 @@ async def run(kind: str, label: str, coro: Awaitable[str], conv_key: str, timeou
     if background is False or (background is None and timeout <= LONG_TIMEOUT):
         return await task
     if background is None:
-        done, _ = await asyncio.wait({task}, timeout=INLINE_S)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=INLINE_S)
+        except asyncio.CancelledError:
+            task.cancel()      # the caller was cancelled (Stop) while waiting inline: the call dies with it
+            raise
         if done:
             return task.result()
     _ensure_table()
