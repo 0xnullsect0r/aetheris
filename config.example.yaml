@@ -102,7 +102,10 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   max_load_per_cpu: 0.85           # ...and none while the host's load per CPU or memory use is above these
   max_mem_percent: 85
   capacity_wait_minutes: 20        # a start waits this long for room, then fails with the reason
-  backend: cli                     # cli (claude -p) | sdk (Claude Agent SDK; not detached; falls back to cli)
+  backend: cli                     # cli (claude -p) | sdk (Claude Agent SDK, run inside the detached runtime on the
+                                   # worker host, which needs claude-agent-sdk in its checkout's .venv; falls back to
+                                   # cli, audit worker_sdk_fallback)
+  backend_overrides: {}            # per project, read at each start: {project: sdk|cli} (e.g. {sdkcanary: sdk})
   limits:                          # per-agent limits on the worker host, so a swarm can't overload it
     enabled: true                  # every agent unit runs in the user slice aetheris-agents.slice (written to
                                    # ~/.config/systemd/user/ by aetheris/agent_runner.py; see deploy/)
@@ -165,17 +168,16 @@ app:                               # the Aetheris app (Android + web): /app/v1/*
   retention_days: 90               # app events (messages, thinking, tool calls) are kept this long
   stream_thinking: true            # ask the API for summarized thinking so the app can show it while it streams
 
-groups:                            # guest groups: shared rooms for the owner's guests (docs/groups.md); the web app
-                                   #   pushes each group's snapshot to /app/v1/groups/<id>
+groups:                            # the owner's guests, in the threads of the agents they are granted
+                                   #   (docs/groups.md); the web app pushes each guest's snapshot to /app/v1/guests/<id>
   hook: true                       # every worker session runs scripts/hooks/guest_policy.py (PreToolUse): edits,
                                    #   pushes, deploys, ssh, images and Pass are blocked in turns that answer a guest
-                                   #   unless that group allows them or the owner approved
-  wake_secrets: {}                 # waking a guest's AI routine (docs/groups.md "Addresses"): per AI address, pass://
+                                   #   unless that guest's permissions allow them or the owner approved
+  wake_secrets: {}                 # waking a guest's AI routine (docs/groups.md "Pings"): per AI address, pass://
                                    #   refs read into memory at service start, e.g. {alex-claude: {token:
                                    #   "pass://Vault/Item/password", fire_url: "pass://Vault/Item/fire_url"}}
-  full_history: []                 # group ids (or true) whose guests see each agent's WHOLE conversation (the owner's
-                                   #   project thread mirrored in, earlier history backfilled once), not just their own
-  aetheris_model: ""               # the restricted Aetheris in rooms ("Aetheris, ..."); empty = models.brain (API)
+  full_history: []                 # only for scripts/migrate_rooms_to_threads.py: old group ids whose guests saw
+                                   #   everything (each guest snapshot now carries its own full_history)
 
 behaviour:                         # the generic rules, enforced in code where possible
   act_first: true                  # hard rule: fix/do it and report afterwards (restart its own service if needed);

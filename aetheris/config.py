@@ -104,6 +104,7 @@ DEFAULTS: dict = {
         # the agent hosts are scanned for the processes that really run (aetheris.procscan): Stop all, and the
         # records resync at startup and every resync_s (live units adopted, orphans killed, dead records closed)
         "scan_timeout_s": 10, "resync_s": 300,
+        "backend_overrides": {},       # project -> cli | sdk, read at each start (e.g. one sdk canary project)
         # more worker hosts (aetheris.placement): id -> {target: ssh target, remote_dir: Aetheris checkout there
         # (with .venv), home: worker user's home (default: parent of an absolute remote_dir), label, max_agents,
         # auto: eligible for automatic placement, enabled}. Never the failover standby (the mirror overwrites it).
@@ -119,11 +120,11 @@ DEFAULTS: dict = {
     # AETHERIS_APP_TOKEN in .env. Events are kept retention_days; stream_thinking asks the API for summarized
     # thinking so the app can show it.
     "app": {"retention_days": 90, "stream_thinking": True},
-    # guest groups (groups.py, docs/groups.md): hook = every worker session gets the guest-turn PreToolUse hook;
-    # aetheris_model = the model of the restricted Aetheris in group rooms (empty = models.brain)
-    # full_history: group ids (or true = all) whose guests see the agents' whole conversation, not only their own
-    # exchanges (the owner's project thread is mirrored into it, earlier history backfilled once)
-    "groups": {"hook": True, "aetheris_model": "", "wake_secrets": {}, "full_history": []},
+    # guests in agent threads (groups.py, docs/groups.md): hook = every worker session gets the guest-turn PreToolUse
+    # hook; wake_secrets = per AI address, Pass refs of its routine token and fire URL (wake_secrets.py);
+    # full_history = only read by scripts/migrate_rooms_to_threads.py (old group ids whose guests saw everything;
+    # now each guest snapshot's full_history)
+    "groups": {"hook": True, "wake_secrets": {}, "full_history": []},
     "behaviour": {
         "act_first": True,             # hard rule: fix/do it and report after; ask only for money or the irreversible
         "fact_check": True,            # hard rule in the prompt + code: unchecked status claims are sent back to verify

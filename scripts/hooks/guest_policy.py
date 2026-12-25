@@ -3,7 +3,7 @@
 """Claude Code PreToolUse hook for Aetheris workers: the guest-turn policy (docs/groups.md, "Enforcement").
 
 Every worker session gets this hook through --settings (workers.py, Worker.hook_settings). While a worker's turn
-answers a message from a group guest (origin guest:<id>@<gid> or guest_agent:<id>@<gid>), it blocks:
+answers a message from a guest (origin guest:<id>@<agent> or guest_agent:<id>@<agent>), it blocks:
   - Edit / Write / MultiEdit / NotebookEdit and mutating shell commands (git commit, merge, rebase, reset, rm, mv,
     redirects into files, sed -i, ...) unless the request's `edit` permission is allow;
   - git push (tags too), gh pr create/merge, gh release, gh repo changes unless `push` is allow;
@@ -43,7 +43,7 @@ NEVER = "never"
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 NEVER_TOOLS = {"mcp__aetheris__ssh", "mcp__aetheris__send_image", "mcp__aetheris__sunshine",
                "mcp__aetheris__memory_search", "mcp__aetheris__archive_search", "mcp__aetheris__aetheris_status",
-               "mcp__aetheris__post_to_room"}   # a guest turn's reply already goes to its group, and only there
+               "mcp__aetheris__ping_guest", "mcp__aetheris__post_to_room"}   # a guest turn's reply is the answer
 SAFE_MCP = {"mcp__aetheris__ask_human", "mcp__aetheris__tell_owner", "mcp__aetheris__request_approval",
             "mcp__aetheris__job_status"}
 
@@ -111,14 +111,14 @@ def decide(actions: list[str], policy: dict, owner: str = "the owner", tool: str
     use: list[str] = []
     for a in actions:
         if a == NEVER:
-            return "deny", [a], (f"not available while answering a group guest: {tool or 'this'} is never used for "
+            return "deny", [a], (f"not available while answering a guest: {tool or 'this'} is never used for "
                                  f"a guest's request ({owner} does that personally)")
         if perms.get(a) == "allow":
             continue
         if a in grants:
             use.append(a)
             continue
-        return "deny", [a], f"needs {owner}'s approval: call request_approval ({a}={perms.get(a)} for this group request)"
+        return "deny", [a], f"needs {owner}'s approval: call request_approval ({a}={perms.get(a)} for this guest request)"
     return "allow", use, ""
 
 

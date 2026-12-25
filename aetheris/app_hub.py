@@ -130,6 +130,10 @@ class Hub:
         try:
             persist = kind not in LIVE_KINDS if persist is None else persist
             payload, _ = cut(data or {})
+            guest_view = persist and thread.startswith("project:") and kind in ("message", "notice")
+            if guest_view:
+                from . import groups
+                groups.annotate(thread, kind, payload)   # guest-turn tag, addresses a message names (pings)
             ev: dict = {"ts": time.time(), "thread": thread, "kind": kind}
             if turn:
                 ev["turn"] = turn
@@ -142,13 +146,12 @@ class Hub:
             self.publish(ev)
             if kind == "message" and payload.get("role") not in ("user", "system") and not thread.startswith("group:"):
                 log_delivery(thread, payload, ev.get("id"))
-            if persist and thread.startswith("project:") and kind in ("message", "notice", "question") \
-                    and config.get("groups.full_history"):
+            if guest_view:
                 try:
                     from . import groups
-                    groups.mirror_event(thread, ev)   # guests with full history see the agent's whole conversation
+                    groups.after_emit(thread, ev)   # a ping: notify the person, wake their AI (docs/groups.md)
                 except Exception:
-                    log.exception("group mirror of %s failed", thread)
+                    log.exception("guest ping from %s failed", thread)
             return ev
         except Exception:
             log.exception("app event %s/%s failed", thread, kind)

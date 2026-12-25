@@ -355,8 +355,8 @@ def make_app(bot) -> web.Application:
         _events[qid] = asyncio.Event()
         return web.json_response({"id": qid})
 
-    async def room_post_route(req: web.Request):
-        """A worker writes in one of its groups (worker MCP post_to_room), signed as its own agent by groups.py."""
+    async def ping_guest_route(req: web.Request):
+        """A worker pings its guests in its own thread (worker MCP ping_guest), signed as its own agent by groups.py."""
         from . import groups
         try:
             d = await req.json()
@@ -364,11 +364,15 @@ def make_app(bot) -> web.Application:
             d = None
         if not isinstance(d, dict) or not d.get("worker_id") or not isinstance(d.get("text"), str):
             return web.json_response({"error": "worker_id and text required"}, status=422)
-        ev, why = groups.worker_post(str(d["worker_id"]), str(d.get("group") or ""), d["text"],
-                                     str(d.get("to") or ""))
+        ev, why = groups.worker_ping(str(d["worker_id"]), d["text"], str(d.get("to") or ""))
         if ev is None:
             return web.json_response({"ok": False, "error": why}, status=409)
-        return web.json_response({"ok": True, "event_id": ev.get("id"), "sender": ev["data"].get("sender_tag")})
+        return web.json_response({"ok": True, "event_id": ev.get("id"), "sender": ev["data"].get("sender_tag"),
+                                  "to": ev["data"].get("to_names")})
+
+    async def room_post_gone(_req):
+        return web.json_response({"ok": False, "error": "rooms were removed: use ping_guest (write in your own "
+                                  "thread, to the guest's addresses)"}, status=410)
 
     async def health(_req):
         return web.json_response({"ok": True})
@@ -418,7 +422,8 @@ def make_app(bot) -> web.Application:
                     web.get("/busy", busy), web.get("/turn-policy", turn_policy_route),
                     web.post("/turn-policy/consume", turn_policy_consume),
                     web.post("/turn-policy/blocked", turn_policy_blocked),
-                    web.post("/request_approval", request_approval_route), web.post("/room_post", room_post_route)])
+                    web.post("/request_approval", request_approval_route), web.post("/ping_guest", ping_guest_route),
+                    web.post("/room_post", room_post_gone)])
     from . import app_api
     app_api.add_routes(app, bot)
     return app

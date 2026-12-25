@@ -173,9 +173,10 @@ TOOLS = [
         "hosts (the worker hosts with their live agents) | move (worker_id + host: hard-stops the agent, copies its "
         "session and repo to that host and resumes the same session there; refused when the repo has uncommitted, "
         "unpushed or stashed work unless text='sync' (copies the working tree as it is); undone if it fails) | "
-        "room (you yourself write in a group's shared room, signed as you: project = the group id or name, text = "
-        "the message, worker_id = whom it's for: 'room' or people's addresses like 'sam,sam-claude' (an AI "
-        "address wakes that person's AI); never claims to be the owner or an agent). "
+        "ping (you yourself ping the owner's guests in an agent's own thread, signed as you; there are no group "
+        "rooms: project = the agent (project key) the guest has access to, text = the message, worker_id = "
+        "people's addresses like 'sam,sam-claude' (a person is notified, an AI address wakes that person's AI); "
+        "never claims to be the owner or an agent). "
         "host: on start_planner/start_builder the worker host to start on (null = the repo's host or "
         "workers.placement). cwd: project "
         "directory (created if missing). Unused fields null."),
@@ -184,7 +185,7 @@ TOOLS = [
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
                                                              "budget", "restart_self", "hold", "stop_all",
-                                                             "hosts", "move", "room"]},
+                                                             "hosts", "move", "ping"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT,
                        "host": NSTR},
         "required": ["action", "project", "cwd", "text", "worker_id", "thread_id", "host"]}},
@@ -447,9 +448,9 @@ def _g_workers(i):
                               "sync_tree": (i.get("text") or "").strip().lower() == "sync"}
     if a == "hosts":
         return "worker_hosts", {}
-    if a == "room":
-        return "room_post", {"group": i.get("project") or "", "text": i.get("text") or "",
-                             "to": i.get("worker_id") or "room"}
+    if a == "ping":
+        return "guest_ping", {"agent": i.get("project") or "", "text": i.get("text") or "",
+                              "to": i.get("worker_id") or ""}
     if a == "send":
         return "send_to_worker", {"worker_id": i.get("worker_id") or "", "text": i.get("text") or ""}
     if a == "stop":
@@ -1462,7 +1463,7 @@ class Brain:
         if name == "answer_question":
             from . import api
             if (db.one("SELECT by_guest FROM questions WHERE id=?", inp["qid"]) or {"by_guest": 0})["by_guest"]:
-                return (f"ERROR: {inp['qid']} is a group guest's approval request: only {OWNER} answers it, from its "
+                return (f"ERROR: {inp['qid']} is a guest's approval request: only {OWNER} answers it, from its "
                         "card in the app. Tell them it is waiting; never answer it for them.")
             if not api.answer_question(inp["qid"], inp["text"], by=config.NAME.lower()):
                 return f"ERROR: no pending question {inp['qid']}"
@@ -1517,11 +1518,11 @@ class Brain:
             on = {"host_name": inp["host"]} if inp.get("host") else {}
             return await self.bot.open_worker("builder", inp["project"], inp["cwd"], inp["task"], inp.get("thread_id"),
                                               **on)
-        if name == "room_post":
+        if name == "guest_ping":
             from . import groups
-            ev, why = groups.aetheris_post(inp["group"], inp["text"], inp["to"])
-            return (f"posted in the room as {config.NAME} (event {ev.get('id')}, to {', '.join(ev['data'].get('to_names') or [inp['to']])})"
-                    if ev else f"ERROR: not posted: {why}")
+            ev, why = groups.aetheris_ping(inp["agent"], inp["text"], inp["to"])
+            return (f"posted in {inp['agent']}'s thread as {config.NAME} (event {ev.get('id')}, to "
+                    f"{', '.join(ev['data'].get('to_names') or [inp['to']])})" if ev else f"ERROR: not posted: {why}")
         if name == "worker_hosts":
             from . import placement
             return "\n".join(placement.describe(manager)) + f"\n(placement mode: {placement.mode()})"

@@ -125,10 +125,11 @@ without `AETHERIS_APP_TOKEN` the app routes return 404 and nothing below runs. T
   goes to the worker), or goes to the brain with the wake word / `to: aetheris`. App turns run in the background
   under the brain's per-key lock and count in `busy()`, so a deploy never restarts mid-turn. The owner's Discord
   and voice messages are labelled by `app_hub.origin()` so the app shows where they came from.
-- **Guest groups** (`groups.py`, `groups_api.py`). Rooms `group:<gid>` where the owner's guests (and their own AI
-  agents) talk to a set of agents: untrusted guest envelopes, replies mirrored through a secret guard, a restricted
-  group Aetheris, approvals only the owner answers, and a PreToolUse hook (`scripts/hooks/guest_policy.py`) that
-  enforces each group's permissions during guest turns. [groups.md](groups.md).
+- **Guests** (`groups.py`, `groups_api.py`). The owner's guests (and their own AI agents) talk to the agents they
+  are granted, in each agent's own thread `project:<agent>`: untrusted guest envelopes, a per-guest view of the
+  thread through a secret guard, pings that notify a person or wake their AI, approvals only the owner answers, and a
+  PreToolUse hook (`scripts/hooks/guest_policy.py`) that enforces each guest's permissions during guest turns.
+  [groups.md](groups.md).
 
 ## Headless
 

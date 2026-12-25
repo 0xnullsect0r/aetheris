@@ -459,12 +459,7 @@ class WorkerStream:
                                            "activity": state_activity(self.w, st),
                                            "background": background_obj(self.w),
                                            "last_activity": getattr(self.w, "last_activity", 0) or 0})
-        threads_changed()
-        try:
-            from . import groups
-            groups.on_worker_state(self.w, st)   # `working` indicators in the rooms of the groups it is in
-        except Exception:
-            log.exception("group working indicator failed")
+        threads_changed()   # guests' streams turn worker_state into `working` (groups.stream_view)
 
 
 def background_obj(w) -> dict:

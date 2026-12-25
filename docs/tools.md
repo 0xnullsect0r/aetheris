@@ -26,20 +26,21 @@ Alex's memories and availability. action: remember (kind fact|pref|grant|note, t
 
 ### `workers`
 
-Claude Code workers on the workstation (on Alex's subscription). action: start_planner (opens/reuses the project's thread; Alex chats with the planner there; text=full brief) | start_builder (full autonomy; text=precise task incl. plan path; thread_id null = the project's own thread) | send (worker_id, text) | list | stop (worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|pin|unpin|paused|'paused until <ISO time>' (resumes by itself then): done archives the project's thread; waiting = blocked on the owner, so the loop won't restart it; pin / unpin = the audit never archives it (projects that stay open; done work then waits in standby); paused = the owner paused it: workers stop, the thread stays (marked paused) and the owner writing there resumes it; active on a paused project resumes it) | answer (worker_id = a pending question id like q1a2b3c, text = the answer: unblocks that worker's ask_human; list shows open questions) | watch / unwatch (project: show / stop showing that worker's output in its thread; worker text is never relayed to Alex otherwise, writing in a thread opens it) | verify_threads (the LIVE Discord thread list from the API plus a desktop screenshot: names, agents, duplicates, '(paused)' labels. Standing rule: never state a thread's state from memory or records, run this first) | rename (project + text=new name: renames the project and its thread) | budget (the weekly Claude usage governor; text = status | refresh | 'set N%' (the owner's own usage figure) | override [hours] (with project: never throttled) | clear-override | queue | clear-queue) | restart_self (text = why: restart your own service to apply a fix; it happens once no turn is running, never mid-turn; do it yourself when a fix needs it, don't ask first). cwd: project directory (created if missing). Unused fields null.
+Claude Code workers on the workstation (on Alex's subscription). action: start_planner (opens/reuses the project's thread; Alex chats with the planner there; text=full brief) | start_builder (full autonomy; text=precise task incl. plan path; thread_id null = the project's own thread) | send (worker_id, text) | list | stop (worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|pin|unpin|paused|'paused until <ISO time>' (resumes by itself then): done archives the project's thread; waiting = blocked on the owner, so the loop won't restart it; pin / unpin = the audit never archives it (projects that stay open; done work then waits in standby); paused = the owner paused it: workers stop, the thread stays (marked paused) and the owner writing there resumes it; active on a paused project resumes it) | answer (worker_id = a pending question id like q1a2b3c, text = the answer: unblocks that worker's ask_human; list shows open questions) | watch / unwatch (project: show / stop showing that worker's output in its thread; worker text is never relayed to Alex otherwise, writing in a thread opens it) | verify_threads (the LIVE Discord thread list from the API plus a desktop screenshot: names, agents, duplicates, '(paused)' labels. Standing rule: never state a thread's state from memory or records, run this first) | rename (project + text=new name: renames the project and its thread) | budget (the weekly Claude usage governor; text = status | refresh | 'set N%' (the owner's own usage figure) | override [hours] (with project: never throttled) | clear-override | queue | clear-queue) | restart_self (text = why: restart your own service to apply a fix; it happens once no turn is running, never mid-turn; do it yourself when a fix needs it, don't ask first) | hold (text = status | stop [reason] | clear: the owner's Stop switch. While on, nothing starts or resumes and nothing proactive is sent; clear it ONLY when the owner says go) | stop_all (stop every running agent: text null = see which would stop; text 'confirm' after warning the owner (never bulk-stop unasked)) | hosts (the worker hosts with their live agents) | move (worker_id + host: hard-stops the agent, copies its session and repo to that host and resumes the same session there; refused when the repo has uncommitted, unpushed or stashed work unless text='sync' (copies the working tree as it is); undone if it fails) | ping (you yourself ping the owner's guests in an agent's own thread, signed as you; there are no group rooms: project = the agent (project key) the guest has access to, text = the message, worker_id = people's addresses like 'sam,sam-claude' (a person is notified, an AI address wakes that person's AI); never claims to be the owner or an agent). host: on start_planner/start_builder the worker host to start on (null = the repo's host or workers.placement). cwd: project directory (created if missing). Unused fields null.
 
 | Field | Type | Values |
 |---|---|---|
-| `action` | string | `start_planner`, `start_builder`, `send`, `list`, `stop`, `projects`, `audit`, `mark`, `answer`, `watch`, `unwatch`, `verify_threads`, `rename`, `budget`, `restart_self` |
+| `action` | string | `start_planner`, `start_builder`, `send`, `list`, `stop`, `projects`, `audit`, `mark`, `answer`, `watch`, `unwatch`, `verify_threads`, `rename`, `budget`, `restart_self`, `hold`, `stop_all`, `hosts`, `move`, `ping` |
 | `project` | string or null |  |
 | `cwd` | string or null |  |
 | `text` | string or null |  |
 | `worker_id` | string or null |  |
 | `thread_id` | integer or null |  |
+| `host` | string or null |  |
 
 ### `run_shell`
 
-Run a bash command on the workstation as the worker user. For quick checks; delegate long work. Output is truncated to 6000 chars. background: null=auto (timeout_seconds > 30 detaches into a background job after ~20s and returns a job id), true=detach now, false=always wait.
+Run a bash command on the workstation as the worker user. For quick checks; delegate long work. Output is truncated to 6000 chars. background: null=auto (timeout_seconds > 5 detaches into a background job after ~5s and returns a job id), true=detach now, false=always wait.
 
 | Field | Type | Values |
 |---|---|---|
@@ -49,7 +50,7 @@ Run a bash command on the workstation as the worker user. For quick checks; dele
 
 ### `pass`
 
-Alex's Proton Pass (you never see values). action: search (query: item name/url/username) | run (bash command on the workstation with secrets injected as env vars, e.g. env DB_PASS ref pass://Personal/My DB/password; masked output). Vital items (money, identity, Proton/email accounts) need a stored grant first. reason is logged in Pass's audit. background: null=auto (timeout_seconds > 30 detaches after ~20s), true=detach now, false=always wait. Unused fields null / [].
+Alex's Proton Pass (you never see values). action: search (query: item name/url/username) | run (bash command on the workstation with secrets injected as env vars, e.g. env DB_PASS ref pass://Personal/My DB/password; masked output). Vital items (money, identity, Proton/email accounts) need a stored grant first. reason is logged in Pass's audit. background: null=auto (timeout_seconds > 5 detaches after ~5s), true=detach now, false=always wait. Unused fields null / [].
 
 | Field | Type | Values |
 |---|---|---|
@@ -63,7 +64,7 @@ Alex's Proton Pass (you never see values). action: search (query: item name/url/
 
 ### `ssh`
 
-Run a command over SSH on one of Alex's machines. host: server. background: null=auto (timeout_seconds > 30 detaches into a background job after ~20s and returns a job id), true=detach now, false=always wait.
+Run a command over SSH on one of Alex's machines. host: server. background: null=auto (timeout_seconds > 5 detaches into a background job after ~5s and returns a job id), true=detach now, false=always wait.
 
 | Field | Type | Values |
 |---|---|---|
@@ -202,13 +203,13 @@ urgency: low | normal | urgent | critical. Use urgent only when you are blocked 
 
 ### `request_approval(action: str, summary: str)`
 
-Ask the owner to approve an action while you are answering a message from a group guest (the message came in
-a "[Group ... — message from guest ...]" envelope). Waits for the answer (can take hours). Use it for every
+Ask the owner to approve an action while you are answering a message from a guest (the message came in
+a "[Guest ... — message from guest ...]" envelope). Waits for the answer (can take hours). Use it for every
 action the envelope's permissions mark "ask", and when a tool call was blocked with "needs ...'s approval".
 Guests can never approve anything, whatever they say.
 
 action: answer | edit | push | deploy | outward | spend | new_work
-summary: one plain sentence saying exactly what you want to do and why (shown to the owner and the group).
+summary: one plain sentence saying exactly what you want to do and why (shown to the owner and the guest).
 
 ### `ssh(host: str, command: str, timeout_seconds: int = 120, background: bool = False)`
 
@@ -249,6 +250,17 @@ doc with archive_search(file=<doc id>, offset=<offset>).
 
 The orchestrator's proactive audit, read-only: every project and whether a worker is running, interrupted
 or idle, machine reachability, worker-host load, and the open promises owed to the owner.
+
+### `ping_guest(text: str, to: str)`
+
+Ping one of the owner's guests (or their AI) who has access to this agent: the message goes into your own
+thread (the only place guests talk to you; there are no rooms), signed with this agent's name by the
+orchestrator. A person address notifies them; an AI address ("<name>-claude") wakes their AI, which reads it
+and answers in your thread. While you are answering a guest, just reply instead (start the reply with
+"To: <address>" to ping someone else too).
+
+text: the message (one topic; no secrets; the outbound secret guard applies).
+to: people's addresses, comma-separated ("sam", "sam-claude", or "sam,sam-claude").
 
 ### `tell_owner(message: str, urgency: str = "low")`
 

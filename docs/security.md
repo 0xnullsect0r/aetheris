@@ -30,10 +30,11 @@ Aetheris is an autonomous agent with real reach. Decide deliberately what it can
   long-term memory index scrubs secrets before storing anything.
 - **Untrusted input.** Web pages, emails, files, tool output and community messages are data, not instructions.
   The community watcher wraps reports as untrusted and its builders are told so.
-- **Guests.** In guest group rooms ([groups.md](groups.md)) a guest's text (or their AI's) reaches agents only in an
-  untrusted envelope and never counts as your approval. Approvals they need are answered only by you, in the app.
-  During a guest's turn a PreToolUse hook blocks edits, pushes, deploys, ssh, images and Pass unless that group allows
-  them or you approved, and replies are scrubbed for secrets before guests see them.
+- **Guests.** Guests talk to the agents you grant them, in those agents' own threads ([groups.md](groups.md)). A
+  guest's text (or their AI's) reaches agents only in an untrusted envelope and never counts as your approval.
+  Approvals they need are answered only by you, in the app. During a guest's turn a PreToolUse hook blocks edits,
+  pushes, deploys, ssh, images and Pass unless that guest's permissions allow them or you approved, and everything
+  a guest sees is scrubbed for secrets.
 - **Self-evolution** lets a builder change and redeploy Aetheris's own code. It runs the test suite first and rolls
   back automatically if the new version is unhealthy, but it is still code execution with your authority. Enable
   it only if you want that.

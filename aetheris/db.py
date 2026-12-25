@@ -67,13 +67,17 @@ CREATE TABLE IF NOT EXISTS groups (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL, updated REAL, archived REAL
 );  -- guest groups (groups.py): the web app's snapshot (agents, rules, members, tokens, permissions); archived =
 --   deleted by the owner (its room history is kept under thread group-archived:<id>:<ts>, hidden)
+CREATE TABLE IF NOT EXISTS guests (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL, updated REAL, archived REAL
+);  -- the owner's guests (groups.py, docs/groups.md): the web app's snapshot (granted agents, addresses, tokens,
+--   permissions, rules); archived = removed by the owner. The old `groups` table only feeds the rooms migration.
 CREATE TABLE IF NOT EXISTS group_turns (
   id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, project TEXT NOT NULL, worker_id TEXT,
   event_id INTEGER, actor TEXT, origin TEXT, text TEXT, attachments TEXT, permissions TEXT, grants TEXT,
   worker_turn INTEGER, status TEXT NOT NULL, created REAL, updated REAL
-);  -- a room message relayed to an agent and the worker turn that answers it (mirrored back into the room).
---   status: queued | approval | running | done | failed | cancelled; origin: guest:<id>@<gid> |
---   guest_agent:<id>@<gid> | NULL (the owner); grants: approved actions for this turn (turn-policy)
+);  -- a guest's message relayed to an agent and the worker turn that answers it (group_id = the guest id).
+--   status: queued | approval | running | done | failed | cancelled; origin: guest:<id>@<project> |
+--   guest_agent:<id>@<project>; grants: approved actions for this turn (turn-policy)
 CREATE INDEX IF NOT EXISTS ix_group_turns_status ON group_turns(status, worker_id);
 """
 
