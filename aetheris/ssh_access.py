@@ -46,8 +46,11 @@ async def run(host: str, command: str, timeout: int = 120, audit: bool = True) -
     port = ent[2]
     if audit:  # the proactive loop's reachability probes are not logged
         db.audit("aetheris", "ssh", f"{host}({user}@{addr}:{port}): {command[:400]}")
-    argv = ["ssh", "-i", key(), "-p", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=12", f"{user}@{addr}", command]
+    from .host import abort_soon, killable
+    prefix = ["ssh", "-i", key(), "-p", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+              "-o", "ConnectTimeout=12", f"{user}@{addr}"]
+    wrapped, kill_cmd = killable(command)   # an abort (Stop, timeout) kills the command on the host too
+    argv = prefix + [wrapped]
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -55,10 +58,12 @@ async def run(host: str, command: str, timeout: int = 120, audit: bool = True) -
             stdin=asyncio.subprocess.DEVNULL)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
+        abort_soon(prefix, kill_cmd)
         proc.kill()
         return f"(timed out after {timeout}s on {host})"
     except asyncio.CancelledError:
         if proc and proc.returncode is None:
+            abort_soon(prefix, kill_cmd)
             proc.kill()
         raise
     except Exception as e:

@@ -308,3 +308,68 @@ def test_owner_message_cuts_idle_precompaction(env, monkeypatch):
         assert out == "reply to: hi"
     run(go())
     assert state["cut"]
+
+
+def _alive(pattern):
+    import subprocess
+    return subprocess.run(["pgrep", "-f", pattern], capture_output=True).returncode == 0
+
+
+async def _gone(pattern, within=3.0):
+    for _ in range(int(within / 0.05)):
+        if not _alive(pattern):
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+def test_killable_remote_command_dies_with_its_children_on_abort():
+    """Killing our ssh client doesn't stop the remote command; the kill command must take its whole group."""
+    from aetheris import host
+
+    async def go():
+        wrapped, kill = host.killable("sleep 31.7 & sleep 31.7; echo late")
+        p = await asyncio.create_subprocess_exec("bash", "-c", wrapped, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            if _alive("sleep 31.7"):
+                break
+        p.kill()                                   # our end goes away; the "remote" command keeps running
+        await p.wait()
+        await asyncio.sleep(0.1)
+        assert _alive("sleep 31.7")
+        await host.abort_remote(["bash", "-c"], kill)
+        assert await _gone("sleep 31.7")
+    run(go())
+
+
+def test_killable_keeps_output_and_exit_code():
+    from aetheris import host
+
+    async def go():
+        wrapped, _ = host.killable("echo hi; exit 7")
+        p = await asyncio.create_subprocess_exec("bash", "-c", wrapped, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.STDOUT)
+        out, _ = await p.communicate()
+        return p.returncode, out.decode()
+    assert run(go()) == (7, "hi\n")
+
+
+def test_local_shell_cancel_kills_the_whole_group(monkeypatch):
+    from aetheris import host
+    monkeypatch.setattr(config, "WORKER_HOST", "")
+
+    async def go():
+        t = asyncio.ensure_future(host.sh("sleep 32.3 & sleep 32.3", 60))
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            if _alive("sleep 32.3"):
+                break
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+        assert await _gone("sleep 32.3")
+    run(go())
