@@ -125,10 +125,24 @@ STEP_PERSIST_S = 15
 KV_RUNNER_POS = "runner_pos"   # worker id -> [generation, byte offset read] of its detached agent's output
 
 
-def backend() -> str:
-    """workers.backend: cli (claude -p, the default) | sdk (the Agent SDK, aetheris.worker_sdk)."""
-    b = str(config.get("workers.backend") or "cli").strip().lower()
-    return b if b in ("cli", "sdk") else "cli"
+def _backend_value(v) -> str | None:
+    b = v.strip().lower() if isinstance(v, str) else ""
+    return b if b in ("cli", "sdk") else None
+
+
+def backend(project: str | None = None) -> str:
+    """workers.backend: cli (claude -p, the default) | sdk (the Agent SDK, aetheris.worker_sdk). A project named in
+    workers.backend_overrides ({project: cli|sdk}) uses its own (read at each start: a canary needs no global
+    flip). Anything else -> cli."""
+    if project:
+        ov = config.get("workers.backend_overrides") or {}
+        if isinstance(ov, dict) and project in ov:
+            b = _backend_value(ov.get(project))
+            if b:
+                return b
+    return _backend_value(config.get("workers.backend")) or "cli"
+
+SDK_START_S = 200   # the detached SDK start: the runner allows the session 150 s to come up, plus the ssh link
 
 
 
@@ -375,8 +389,9 @@ class Worker:
         return False
 
     def detached(self) -> bool:
-        """This worker runs under the detached runtime (aetheris.agent_runner): its process outlives our link."""
-        return bool(config.get("workers.detached", True)) and backend() != "sdk"
+        """This worker runs under the detached runtime (aetheris.agent_runner): its process outlives our link. On
+        either backend: an SDK session runs inside the runner on the worker host (aetheris.worker_sdk.host_serve)."""
+        return bool(config.get("workers.detached", True))
 
     def _runner_py(self) -> tuple[str, str]:
         if self.wh()[0]:
@@ -409,15 +424,20 @@ class Worker:
                 continue
         return {}
 
-    def _attach_argv(self, env: dict, attach_only: bool = False) -> tuple[list[str], str | None]:
+    def _attach_argv(self, env: dict, attach_only: bool = False,
+                     sdk: dict | None = None) -> tuple[list[str], str | None]:
         """argv of the attach process (ssh to the worker host, or local): starts the agent detached unless it runs
-        already (attach_only: never start it), then streams its output from where we stopped reading."""
+        already (attach_only: never start it), then streams its output from where we stopped reading. sdk: the
+        Agent SDK session spec (worker_sdk.spec_for): the runner runs that session instead of the claude argv."""
         gen, off = getattr(self, "_rt_gen", "") or "", int(getattr(self, "_rt_offset", 0) or 0)
         if not gen:
             gen, off = self._runner_pos()
         py, root = self._runner_py()
         tail = [py, "-m", "aetheris.agent_runner", "attach", self.id, gen or "-", str(off)]
-        if not attach_only:
+        if not attach_only and sdk is not None:
+            tail += ["--reap", self.session_id, "--sdk", json.dumps(sdk, separators=(",", ":")), "--",
+                     "claude" if self.wh()[0] else str(config.CLAUDE_BIN)]
+        elif not attach_only:
             tail += ["--reap", self.session_id, "--"] + self._cmd()
         if self.wh()[0]:
             from . import failover, placement
@@ -490,6 +510,8 @@ class Worker:
 
     def _on_header(self, h: dict) -> None:
         self._rt_gen, self._rt_offset = str(h.get("gen") or ""), int(h.get("offset") or 0)
+        if "sdk" in h:   # what the running agent is (an SDK session interrupts through its control channel)
+            self.backend = "sdk" if h.get("sdk") else "cli"
         self._save_pos(force=True)
 
     async def ensure_running(self):
@@ -543,6 +565,8 @@ class Worker:
                         raise RepoMissing(f"{self.project}'s repo ({config.tilde(self.cwd)}) isn't on the standby host "
                                           f"(missing or empty there), so its agent can't run until "
                                           f"{config.WORKSTATION} is back (the work there is untouched)")
+            if backend(self.project) == "sdk" and await self._start_sdk_detached(env):
+                return
             argv, cwd = self._attach_argv(env)
             await self._spawn(argv, cwd, env)
             self._via_runner = True
@@ -554,11 +578,10 @@ class Worker:
             self.set_status("idle")
             log.info("worker %s started detached pid=%s", self.id, self.proc.pid)
             return
-        if backend() == "sdk" and await self._start_sdk():
+        if backend(self.project) == "sdk" and await self._start_sdk():
             return
         self.backend = "cli"
         if self.wh()[0]:
-            import shlex
             cfg = json.dumps(self._mcp_cfg_dict())
             # A Aetheris restart kills the ssh link but not the remote claude, which keeps working orphaned (its
             # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
@@ -598,6 +621,72 @@ class Worker:
         self._reader = asyncio.create_task(self._read_loop())
         self.set_status("idle")
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
+
+    async def _start_sdk_detached(self, env: dict) -> bool:
+        """workers.backend: sdk under the detached runtime: the runner on the worker host runs the SDK session
+        (worker_sdk.host_serve), so it outlives our link and our restarts like a CLI agent. The runner's header is
+        read here: an SDK that can't start there (not installed, the session failed) -> audit worker_sdk_fallback,
+        False (the caller starts the CLI agent instead)."""
+        from . import governor, worker_sdk
+        h: dict = {}
+        try:
+            sysp = (prompts.planner_prompt(str(Path(self.cwd) / "PLAN.md")) if self.kind == "planner"
+                    else prompts.builder_prompt())
+            model = governor.builder_model(self.kind, self.project) or config.WORKER_MODEL
+            mcp = self._mcp_config()   # a file path (remote: written by the attach prefix): no token on argv
+            settings = (json.dumps(self.hook_settings(mcp), separators=(",", ":"))
+                        if config.get("groups.hook", True) else None)
+            spec = worker_sdk.spec_for(self, model, sysp, mcp, settings, self.started_once, app_hub.enabled())
+            argv, cwd = self._attach_argv(env, sdk=spec)
+            await self._spawn(argv, cwd, env)
+
+            async def header() -> dict:
+                for _ in range(20):   # skip anything a login shell might print before the runner's header
+                    raw = await self.proc.stdout.readline()
+                    if not raw:
+                        return {}
+                    ev = _jsonl(raw)
+                    if ev and ev.get("type") == "aetheris_runner":
+                        return ev
+                return {}
+            try:
+                h = await asyncio.wait_for(header(), SDK_START_S)
+            except asyncio.TimeoutError:
+                await self.runner("stop", 40)   # it may still be coming up: never leave it beside the CLI agent
+                raise RuntimeError(f"the runner gave no answer in {SDK_START_S}s")
+            if not h.get("alive"):
+                err = h.get("error") or ""
+                if not err and self.proc.stderr:
+                    try:
+                        err = (await asyncio.wait_for(self.proc.stderr.read(), 5)).decode(errors="replace")
+                    except Exception:
+                        pass
+                raise RuntimeError((err or "the runner did not start it").strip()[-300:])
+        except Exception as e:
+            p = self.proc
+            if p is not None and p.returncode is None:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
+            self.proc = None
+            db.audit("aetheris", "worker_sdk_fallback", f"{self.id}: {type(e).__name__}: {e}"[:300])
+            log.warning("worker %s: detached Agent SDK start failed (%s); using the CLI", self.id, e)
+            return False
+        self._via_runner = True
+        self._expect_header = False
+        self.backend = "sdk"
+        self._on_header(h)   # an agent that already ran (a race with another start) keeps what it is
+        self.started_once = True
+        self.started_at = time.time()
+        self._reader = asyncio.create_task(self._read_loop())
+        if h.get("turn_open"):
+            self.busy = True
+            self.set_status("running")
+        else:
+            self.set_status("idle")
+        log.info("worker %s started detached on the Agent SDK pid=%s", self.id, self.proc.pid)
+        return True
 
     async def _start_sdk(self) -> bool:
         """workers.backend: sdk — the session through the Agent SDK (aetheris.worker_sdk); False = use the CLI."""
@@ -835,6 +924,18 @@ class Worker:
         app = app_stream.worker_stream(self)
         if app:
             app.interrupted = True
+        if (getattr(self, "_via_runner", False) and getattr(self, "backend", "cli") == "sdk"
+                and self.proc is not None and self.proc.returncode is None):
+            try:   # a detached SDK session: its runner ends the turn through the SDK and keeps the process
+                from . import worker_sdk
+                self.proc.stdin.write((json.dumps(worker_sdk.INTERRUPT) + "\n").encode())
+                await self.proc.stdin.drain()
+                self.busy = False
+                self.set_status("idle")
+                db.audit("aetheris", "worker_interrupt", f"{self.id} (sdk, detached)")
+                return
+            except Exception:
+                log.exception("worker %s: detached SDK interrupt failed; ending the process", self.id)
         if self.proc is not None and hasattr(self.proc, "interrupt") and self.proc.returncode is None:
             try:   # the Agent SDK ends the turn and keeps the process
                 await self.proc.interrupt()

@@ -1,37 +1,49 @@
 # Workers on the Claude Agent SDK instead of the headless CLI: verdict
 
-> **Update 2026-12-24: an optional SDK backend exists; it is opt-in, off by default, and has never run live.**
-> `workers.backend: sdk` starts a worker through `aetheris/worker_sdk.py`, which wraps the SDK in the process shape the
-> worker code already uses (events, the app's live view, group rooms and the proactive loop read it unchanged). The
-> default is `cli`, and `cli` is also used automatically when the SDK can't start (audit `worker_sdk_fallback`). What
-> it adds is the one gain named below: interrupt ends a turn without killing the process. Where it stands:
+> **Update 2026-12-24 (later): the SDK backend is detached and has a per-project canary switch; it has still not
+> run live.** `workers.backend: sdk` (global) or `workers.backend_overrides: {<project>: sdk}` (per project, read at
+> each start; default `{}`) starts a worker through the Claude Agent SDK. Where it stands:
 >
-> - **Not detached.** `Worker.detached()` is false on the sdk backend, so an SDK worker runs as a child of the
->   orchestrator and does not survive an orchestrator restart (it is resumed by session id afterwards, like the old
->   non-detached CLI path). CLI workers keep the detached runtime (`aetheris.agent_runner`).
-> - **Missing standby repo check.** On a remote worker host the SDK runs the CLI through a per-worker ssh wrapper
->   with the same reap, MCP config and subscription-only login (`ANTHROPIC_API_KEY` removed) as the CLI path, but
->   `workers.py` `_start_sdk` does not yet do the CLI path's standby check (`failover.on_standby()` -> repo missing or
->   empty -> `RepoMissing`) and runs a bare `mkdir -p` where the CLI path refuses to create the directory on the
->   standby. The fix is written but not applied: `/tmp/sdk-repo-check.patch`, with two `xfail(strict)` tests in
->   `tests/test_worker_backend.py` that flip when it lands.
-> - **Not live-tested.** Only offline tests cover it. Cross-backend resume (a CLI session resumed by the SDK and the
->   reverse) holds by construction (one session file format, one flag) but was never run live.
-> - An unknown process exit (no exit status after the stream ends) now counts as a crash (rc -1) unless the stream
->   ended normally on a `result` event, so crash handling no longer takes a lost process for a clean exit.
+> - **Detached, like CLI workers.** With `workers.detached` on (the default) the SDK session runs *inside* the
+>   detached runtime on the worker host: `agent_runner attach ... --sdk <spec> -- claude` starts a service whose
+>   `serve` process owns the `ClaudeSDKClient` (`worker_sdk.host_serve`). It writes every raw SDK message as one
+>   stream-json line to the runner's output file and feeds the input FIFO's lines to the session, so the
+>   orchestrator attaches exactly as to a CLI agent: same header/offset protocol, reattach after a dropped link or an
+>   orchestrator restart, `stop`, hard `kill` (the service and its `claude` child, which is the pid recorded), and
+>   resume by session id after a stop. The runner's header carries `"sdk": true`, so a reattached worker knows its
+>   backend whatever the flag says now.
+> - **Interrupt keeps the process.** The orchestrator writes `{"type": "aetheris_control", "op": "interrupt"}`
+>   down the attach link; the runner calls `client.interrupt()` (the CLI ends the turn with a `result`, the process
+>   and session stay). If that fails the runner ends the process (the CLI's interrupt behaviour).
+> - **Subscription only.** The runner strips `ANTHROPIC_API_KEY` from the agent's environment and the SDK's
+>   environment is made exactly that before it spawns `claude` (the host's own login).
+> - **No secret on a command line.** The SDK gets the worker's MCP config as a file path (`--mcp-config <file>`),
+>   the same file the CLI path uses; the session spec on the attach argv holds the model, the appended prompt, the
+>   hook settings, the name and the session id.
+> - **Fallback.** The orchestrator reads the runner's header at start. If the SDK can't start there
+>   (claude-agent-sdk missing in the host checkout's `.venv`, or the session fails its initialize handshake; the
+>   runner answers `{"alive": false, "sdk": true, "error": ...}`, exit 4), no header within 200 s (the runner is
+>   stopped first), or the link fails, it audits `worker_sdk_fallback` and starts the CLI agent, still detached.
+> - `workers.detached: false` keeps the older in-process path (`worker_sdk.SDKProcess`, dies with the orchestrator).
+> - The standby repo check runs before any SDK start (detached or not). Fixed alongside: a stray local
+>   `import shlex` in `Worker._start` made the *detached* standby check raise `UnboundLocalError` (it affected CLI
+>   workers on the standby too); there was no test for that path, now there is.
+> - **Host requirement.** The worker host's checkout needs claude-agent-sdk in its `.venv` (`uv sync` there):
+>   self-deploy rsyncs the code to the worker copy but does not `uv sync` it.
+> - **Version coupling.** The SDK drives each host's own `claude`. claude-agent-sdk 0.2.193 requires Claude Code
+>   >= 2.0.0 (`MINIMUM_CLAUDE_CODE_VERSION`) and bundles 2.1.346 (it only warns on an older CLI). Checked
+>   2026-12-24: the workstation runs Claude Code 2.1.346, and an initialize handshake through the runner against it worked
+>   (no turn sent).
 >
-> Remaining before it could be the default:
+> Tests: `tests/test_worker_sdk.py` runs the real runner with the real SDK against a fake `claude` that speaks the
+> stream-json + control protocol (a turn, interrupt keeps the pid, drop + reattach at the byte offset, stop, resume
+> as a new generation, hard kill, crash rc, a session that fails to start, a missing SDK);
+> `tests/test_worker_backend.py` covers the orchestrator side (argv/spec, fallbacks, overrides, reattach, interrupt,
+> standby).
 >
-> 1. Detachment: run the SDK client inside `agent_runner` on the worker host (so the process outlives our link), or
->    explicitly accept that an orchestrator restart kills SDK workers and they resume cold.
-> 2. Apply the `RepoMissing` / no-`mkdir`-on-standby fix to `_start_sdk` (`/tmp/sdk-repo-check.patch`).
-> 3. CLI version compatibility on remote hosts: the local SDK drives each host's own `claude`; pin or check the
->    versions so an SDK upgrade can't break a host whose CLI lags.
-> 4. One live canary: a single worker on `sdk`, through a turn, an interrupt, a restart/resume and a failover.
-> 5. A `restore_project` (un-archive) test that the restored worker starts through the configured backend (see
->    "Un-archive and restore" below).
->
-> The verdict below still describes the trade-off.
+> Remaining before it could be the default: the live canary (a single `sdkcanary` project through a turn, an
+> interrupt, a stop/kill, a resume, an orchestrator restart with reattach, and a failover), and a `restore_project`
+> (un-archive) test that the restored worker starts through the configured backend.
 
 **Verdict: not clearly better. Keep `claude -p --input-format stream-json` as the workers' default** (the opt-in
 `workers.backend: sdk` above came later, at the owner's request).

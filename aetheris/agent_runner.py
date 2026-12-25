@@ -4,11 +4,14 @@ An agent (a Claude Code worker) runs under a transient `systemd-run --user` serv
 user systemd), so nothing ties it to the ssh link the orchestrator talks over: its stdin is a FIFO the service
 holds open read-write (it never sees EOF), its stdout goes to a file. The orchestrator's ssh only *attaches*:
 
-  python -m aetheris.agent_runner attach WID GEN OFFSET [--reap SID] [-- CMD...]
+  python -m aetheris.agent_runner attach WID GEN OFFSET [--reap SID] [--sdk SPEC] [-- CMD...]
       start the agent if it isn't running (only when CMD is given), then forward our stdin lines into its FIFO
       and stream its output file from OFFSET (when GEN is the running generation; else from 0). First line out:
-      {"type": "aetheris_runner", "gen", "offset", "started", "alive", "turn_open"}; when the agent ends:
+      {"type": "aetheris_runner", "gen", "offset", "started", "alive", "turn_open", "sdk"}; when the agent ends:
       {"type": "aetheris_runner_exit", "rc"} and we exit. Our stdin closing (the link dropped) never stops it.
+      --sdk SPEC (JSON, aetheris.worker_sdk.spec_for): the agent is a Claude Agent SDK session the service runs
+      itself (worker_sdk.host_serve; CMD = the claude to run). When it can't start (the SDK isn't installed here,
+      or its session fails to come up) the header says {"alive": false, "sdk": true, "error": ...} and we exit 4.
   python -m aetheris.agent_runner stop WID        end the agent (TERM, then KILL)
   python -m aetheris.agent_runner kill WID        HARD kill: SIGKILL the service, the agent and every process
                                                   under them (its unit's whole cgroup too), at once
@@ -23,7 +26,8 @@ differs) with per-unit MemoryMax / TasksMax / CPUWeight. The values come from th
 as JSON in AETHERIS_AGENT_LIMITS ({"enabled": false} = none); without it the defaults below apply.
 
 A dropped link or an orchestrator restart therefore costs nothing: the agent keeps working and the orchestrator
-re-attaches from the byte offset it had read. Stdlib only (it runs from the host's aetheris checkout).
+re-attaches from the byte offset it had read. Stdlib only (it runs from the host's aetheris checkout), except an
+Agent SDK agent (--sdk), which needs claude-agent-sdk in the checkout's venv.
 """
 from __future__ import annotations
 
@@ -156,7 +160,8 @@ def status(wid: str) -> dict:
     out = d / f"out.{gen}.jsonl" if gen else None
     size = out.stat().st_size if out and out.exists() else 0
     return {"wid": wid, "gen": gen, "alive": alive, "pid": pid, "rc": int(rc) if rc.lstrip("-").isdigit() else None,
-            "size": size, "turn_open": turn_open(out) if out and out.exists() else False}
+            "size": size, "turn_open": turn_open(out) if out and out.exists() else False,
+            "sdk": bool(gen) and (d / f"sdk.{gen}").exists()}
 
 
 def turn_open(path: Path, tail: int = 256 * 1024) -> bool:
@@ -210,7 +215,7 @@ def systemd_run_argv(unit: str, pp: str, cwd: str, me: list[str], limit_args: li
             f"--working-directory={cwd}", *me]
 
 
-def start(wid: str, argv: list[str], cwd: str) -> str:
+def start(wid: str, argv: list[str], cwd: str, sdk: dict | None = None) -> str:
     d = _dir(wid)
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(d, 0o700)
@@ -219,7 +224,7 @@ def start(wid: str, argv: list[str], cwd: str) -> str:
     spec = d / f"spec.{gen}.json"
     fd = os.open(spec, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"argv": argv, "cwd": cwd, "env": env}, f)
+        json.dump({"argv": argv, "cwd": cwd, "env": env, "sdk": sdk}, f)
     fifo = d / "in"
     try:
         fifo.unlink()
@@ -232,7 +237,14 @@ def start(wid: str, argv: list[str], cwd: str) -> str:
                 old.unlink()
             except OSError:
                 pass
+    for old in d.glob("sdk.*"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
     (d / f"out.{gen}.jsonl").touch(mode=0o600)
+    if sdk is not None:
+        (d / f"sdk.{gen}").touch(mode=0o600)
     (d / "gen").write_text(gen)
     me = [sys.executable, "-m", "aetheris.agent_runner", "serve", wid, gen]
     pp = os.environ.get("PYTHONPATH") or str(Path(__file__).resolve().parent.parent)
@@ -272,6 +284,8 @@ def serve(wid: str, gen: str) -> int:
     fin = os.open(d / "in", os.O_RDWR)   # read-write: the FIFO always has a writer, so the agent never sees EOF
     out = os.open(d / f"out.{gen}.jsonl", os.O_WRONLY | os.O_APPEND)
     err = os.open(d / f"err.{gen}.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    if spec.get("sdk") is not None:
+        return _serve_sdk(d, gen, spec, fin, out, err)
     try:
         p = subprocess.Popen(spec["argv"], cwd=spec["cwd"], env=spec["env"], stdin=fin, stdout=out, stderr=err)
     except OSError as e:
@@ -291,6 +305,41 @@ def serve(wid: str, gen: str) -> int:
     rc = p.wait()
     (d / f"rc.{gen}").write_text(str(rc))
     return 0
+
+
+def _serve_sdk(d: Path, gen: str, spec: dict, fin: int, out: int, err: int) -> int:
+    """serve for an Agent SDK session: this process owns the SDK client (aetheris.worker_sdk.host_serve); the
+    child pid recorded is its `claude` process."""
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        from aetheris import worker_sdk
+        rc = worker_sdk.host_serve(spec["sdk"], spec["argv"][0] if spec.get("argv") else "claude", spec["cwd"],
+                                   spec["env"], fin, out, err,
+                                   lambda pid: (d / f"child.{gen}").write_text(str(pid)))
+    except Exception as e:
+        os.write(err, f"agent_runner: the Agent SDK session failed: {type(e).__name__}: {e}\n".encode())
+        rc = 4
+    if not _read(d / f"rc.{gen}"):   # a hard kill may have written it already
+        (d / f"rc.{gen}").write_text(str(rc))
+    return 0
+
+
+def sdk_missing() -> str:
+    """'' when this python can run Agent SDK sessions, else why not."""
+    import importlib.util
+    try:
+        if importlib.util.find_spec("claude_agent_sdk") is not None:
+            return ""
+    except (ImportError, ValueError):
+        pass
+    return f"claude-agent-sdk is not installed for {sys.executable} on this host (run `uv sync` in its checkout)"
+
+
+def _err_tail(d: Path, gen: str, n: int = 600) -> str:
+    try:
+        return (d / f"err.{gen}.log").read_text(errors="replace")[-n:].strip()
+    except OSError:
+        return ""
 
 
 def stop(wid: str, wait_s: float = 10) -> dict:
@@ -355,29 +404,44 @@ def kill(wid: str, wait_s: float = 3) -> dict:
     return {**status(wid), "killed": killed}
 
 
-def attach(wid: str, gen: str, offset: int, cmd: list[str], reap: str = "") -> int:
+SDK_START_S = 150   # an SDK session's start includes its initialize handshake with the CLI (the SDK allows 60 s)
+
+
+def attach(wid: str, gen: str, offset: int, cmd: list[str], reap: str = "", sdk: dict | None = None) -> int:
     st = status(wid)
     started = False
     if not st["alive"]:
         if not cmd:
             print(json.dumps({"type": "aetheris_runner", "gen": st["gen"], "alive": False, "started": False,
-                              "rc": st["rc"]}), flush=True)
+                              "rc": st["rc"], "sdk": st["sdk"]}), flush=True)
             return 3
+        if sdk is not None and sdk_missing():
+            print(json.dumps({"type": "aetheris_runner", "gen": st["gen"], "alive": False, "started": False,
+                              "sdk": True, "error": sdk_missing()}), flush=True)
+            return 4
         if reap:
             _reap(reap)
-        start(wid, cmd, os.getcwd())
+        new = start(wid, cmd, os.getcwd(), sdk)
         started = True
         t0 = time.time()
-        while time.time() - t0 < 15 and not status(wid)["pid"]:
+        while time.time() - t0 < (SDK_START_S if sdk is not None else 15):
+            s = status(wid)
+            if s["pid"] or s["rc"] is not None:
+                break
             time.sleep(0.1)
         st = status(wid)
+        if sdk is not None and not st["pid"] and st["rc"] is not None:
+            print(json.dumps({"type": "aetheris_runner", "gen": new, "alive": False, "started": True, "sdk": True,
+                              "rc": st["rc"], "error": _err_tail(_dir(wid), new) or f"exited rc={st['rc']}"}),
+                  flush=True)
+            return 4
     d = _dir(wid)
     cur = st["gen"]
     if cur != gen:
         offset = 0
     path = d / f"out.{cur}.jsonl"
     print(json.dumps({"type": "aetheris_runner", "gen": cur, "offset": offset, "started": started,
-                      "alive": st["alive"] or started, "turn_open": st["turn_open"]}), flush=True)
+                      "alive": st["alive"] or started, "turn_open": st["turn_open"], "sdk": st["sdk"]}), flush=True)
 
     def pump():
         try:
@@ -440,8 +504,13 @@ def main(argv: list[str]) -> int:
                 i = rest.index("--reap")
                 reap = rest[i + 1]
                 rest = rest[:i] + rest[i + 2:]
+            sdk = None
+            if "--sdk" in rest:
+                i = rest.index("--sdk")
+                sdk = json.loads(rest[i + 1])
+                rest = rest[:i] + rest[i + 2:]
             wid, gen, off = rest[0], rest[1] if len(rest) > 1 else "", int(rest[2]) if len(rest) > 2 else 0
-            rc = attach(wid, gen if gen not in ("-", "") else "", off, cmd, reap)
+            rc = attach(wid, gen if gen not in ("-", "") else "", off, cmd, reap, sdk)
             try:
                 sys.stdout.flush()
             except Exception:
@@ -467,6 +536,8 @@ def main(argv: list[str]) -> int:
             print(json.dumps(res))
             return 0
     except BrokenPipeError:
+        if op == "attach":
+            os._exit(141)   # the stdin pump thread holds stdin: a normal shutdown would abort on its lock
         return 141
     print(f"unknown op {op}", file=sys.stderr)
     return 2
