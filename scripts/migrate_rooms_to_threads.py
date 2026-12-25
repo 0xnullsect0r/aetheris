@@ -274,11 +274,17 @@ def plan_messages(c, groups: list[dict]) -> Plan:
     return pl
 
 
-def run(db: Path, apply: bool, full_history, archive_dir: Path, purge_archived: bool) -> dict:
+def run(db: Path, apply: bool, full_history, archive_dir: Path, purge_archived: bool,
+        include_archived: list[str] | None = None) -> dict:
+    """include_archived: ids of archived groups to migrate like live ones (rooms the owner deleted in the app
+    before this migration existed: their guests, tokens and history must not be stranded)."""
     c = sqlite3.connect(str(db))
     c.row_factory = sqlite3.Row
     c.execute(GUESTS_DDL)
     live, archived = load_groups(c)
+    inc = set(include_archived or [])
+    live = live + [g for g in archived if g["id"] in inc]
+    archived = [g for g in archived if g["id"] not in inc]
     guests = build_guests(live, full_history)
     have = {r["id"] for r in c.execute("SELECT id FROM guests WHERE archived IS NULL")}
     pl = plan_messages(c, live)
@@ -354,6 +360,7 @@ def main(argv=None) -> int:
     ap.add_argument("--full-history", default=None, help="group ids (comma-separated) or 'all'; default: config")
     ap.add_argument("--archive-dir", type=Path, default=None)
     ap.add_argument("--purge-archived", action="store_true")
+    ap.add_argument("--include-archived", default="", help="archived group ids (comma-separated) to migrate too")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     db = (a.db or default_db()).expanduser()
@@ -362,7 +369,8 @@ def main(argv=None) -> int:
         return 2
     fh = (True if a.full_history == "all" else [x for x in a.full_history.split(",") if x]) \
         if a.full_history is not None else config_full_history()
-    rep = run(db, a.apply, fh, (a.archive_dir or db.parent / "archive" / "rooms").expanduser(), a.purge_archived)
+    rep = run(db, a.apply, fh, (a.archive_dir or db.parent / "archive" / "rooms").expanduser(), a.purge_archived,
+              [x for x in a.include_archived.split(",") if x])
     if a.json:
         print(json.dumps(rep, indent=1))
         return 0
