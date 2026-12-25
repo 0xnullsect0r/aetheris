@@ -1,6 +1,5 @@
-# Aetheris — Copyright (C) 2026 Ari Cummings
 # SPDX-License-Identifier: AGPL-3.0-or-later (GNU Affero General Public License v3)
-"""Waking a guest's own AI when someone writes to it in a group (docs/groups.md, "Addresses"; Ari, 2026-12-24).
+"""Waking a guest's own AI when someone writes to it in a group (docs/groups.md, "Addresses"; 2026-12-24).
 
 A group's snapshot lists each member's addresses: `<name>` (the person: a notification only, sent by the web app)
 and `<name>-claude` (their AI). A message addressed to an AI address (`to`, or an @mention in an agent's reply)

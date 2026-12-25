@@ -92,7 +92,7 @@ DEFAULTS: dict = {
     "app": {"retention_days": 90, "stream_thinking": True},
     # guest groups (groups.py, docs/groups.md): hook = every worker session gets the guest-turn PreToolUse hook;
     # aetheris_model = the model of the restricted Aetheris in group rooms (empty = models.brain)
-    "groups": {"hook": True, "aetheris_model": ""},
+    "groups": {"hook": True, "aetheris_model": "", "wake_secrets": {}},
     "behaviour": {
         "act_first": True,             # hard rule: fix/do it and report after; ask only for money or the irreversible
         "fact_check": True,            # hard rule in the prompt + code: unchecked status claims are sent back to verify

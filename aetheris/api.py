@@ -134,6 +134,13 @@ def make_app(bot) -> web.Application:
             asyncio.get_running_loop().run_in_executor(None, voice.warm_assistant)
     app.on_startup.append(_warm_voice)
 
+    async def _wake_secrets(_app):
+        # credentials for waking guests' AIs, from the vault, in the background (startup isn't held up)
+        if config.get("groups.wake_secrets"):
+            from . import wake_secrets
+            asyncio.get_running_loop().create_task(wake_secrets.load_all())
+    app.on_startup.append(_wake_secrets)
+
     async def ask(req: web.Request):
         d = await req.json()
         qid = "q" + secrets.token_hex(3)

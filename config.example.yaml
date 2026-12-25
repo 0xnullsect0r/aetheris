@@ -104,6 +104,9 @@ groups:                            # guest groups: shared rooms for the owner's 
   hook: true                       # every worker session runs scripts/hooks/guest_policy.py (PreToolUse): edits,
                                    #   pushes, deploys, ssh, images and Pass are blocked in turns that answer a guest
                                    #   unless that group allows them or the owner approved
+  wake_secrets: {}                 # waking a guest's AI routine (docs/groups.md "Addresses"): per AI address, pass://
+                                   #   refs read into memory at service start, e.g. {alex-claude: {token:
+                                   #   "pass://Vault/Item/password", fire_url: "pass://Vault/Item/fire_url"}}
   aetheris_model: ""               # the restricted Aetheris in rooms ("Aetheris, ..."); empty = models.brain (API)
 
 behaviour:                         # the generic rules, enforced in code where possible

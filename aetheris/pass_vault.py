@@ -11,12 +11,15 @@ money, identity, the vault account itself, primary email accounts, 2FA seeds) ne
 "you can use X" (a stored grant memory) or approved it before.
 """
 import asyncio
+import logging
 import json
 import re
 import shlex
 
 from . import availability as av
 from . import config, db, host
+
+log = logging.getLogger("aetheris.pass_vault")
 
 VITAL = re.compile(config.get("secrets_vault.vital_pattern") or config.DEFAULT_VITAL, re.I)
 # on the worker host, written by deploy/pass-setup.sh; holds PROTON_PASS_AGENT_TOKEN (+ PROTON_PASS_AGENT_EXPIRES)
@@ -269,6 +272,58 @@ for f in c.get("extra_fields") or []:
         names.append(f["name"])
 print(", ".join(dict.fromkeys(names)) or "(no non-empty fields)")
 """  # prints field NAMES only, never values
+
+VALUE = r"""import json, subprocess, sys, base64
+r = subprocess.run(["pass-cli", "item", "view", "--vault-name", sys.argv[1], "--item-title", sys.argv[2], "--output", "json"],
+                   capture_output=True, text=True)
+try:
+    c = json.loads(r.stdout)["item"]["content"]
+except Exception:
+    print("AETHERIS_VALUE_ERR " + " ".join((r.stderr or "").split())[-160:]); sys.exit(0)
+want = sys.argv[3].lower()
+val = None
+if want == "note":
+    val = c.get("note")
+for typ, body in (c.get("content") or {}).items():
+    if val is None and isinstance(body, dict):
+        for k, v in body.items():
+            if k.lower() == want and isinstance(v, (str, int)):
+                val = str(v)
+        if val is None and want == "url" and body.get("urls"):
+            val = body["urls"][0]
+for f in c.get("extra_fields") or []:
+    if val is None and isinstance(f, dict) and (f.get("name") or "").lower() == want:
+        inner = f.get("content") or {}
+        val = next((str(v) for v in inner.values() if isinstance(v, (str, int))), None) if isinstance(inner, dict) else None
+print("AETHERIS_VALUE " + base64.b64encode((val or "").encode()).decode() if val else "AETHERIS_VALUE_ERR no such field")
+"""  # prints the value base64-encoded, for the caller's memory only
+
+
+async def read_secret(ref: str, reason: str) -> str | None:
+    """The value of a pass:// reference (vault/item/field), for a service credential the code itself needs (e.g. a
+    webhook token loaded at start). Kept in memory by the caller, never logged; vital items need a grant as usual.
+    -> the value, or None (with the reason in the log, never the value)."""
+    import base64
+    m = re.match(r"^pass://([^/]+)/(.+)/([^/]+)$", ref or "")
+    if not m:
+        log.warning("read_secret: not a pass://vault/item/field reference")
+        return None
+    if is_vital(ref) and not granted(ref):
+        log.warning("read_secret: %s looks vital and has no grant", ref)
+        return None
+    db.audit("aetheris", "pass_read", f"{reason} | ref={ref}")
+    rc, out = await _sh(_prefix(reason) + "python3 -c " + shlex.quote(VALUE) + " "
+                        + " ".join(shlex.quote(x) for x in m.groups()), 60)
+    for line in (out or "").splitlines():
+        if line.startswith("AETHERIS_VALUE "):
+            try:
+                return base64.b64decode(line.split(" ", 1)[1]).decode()
+            except Exception:
+                return None
+    err = next((l for l in (out or "").splitlines() if l.startswith("AETHERIS_VALUE_ERR")), "no answer")
+    log.warning("read_secret %s failed: %s", ref, err[:200])
+    return None
+
 
 FIELD_MISSING_RX = re.compile(r"Field '([^']*)' not found in item '([^']*)'")
 
