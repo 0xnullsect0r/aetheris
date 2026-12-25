@@ -19,16 +19,18 @@ def ssh_opts(connect: int = 30) -> list[str]:
             "-o", f"ControlPath={CONTROL_DIR}/%C"]
 
 
-def argv(cmd: str, local: bool = False) -> list[str]:
-    """argv that runs cmd on the worker host (for long-running streams, e.g. tail -F); local=True: on this host."""
-    if config.WORKER_HOST and not local:
-        return ["ssh", *ssh_opts(), config.WORKER_HOST, "cd ~ && bash -lc " + shlex.quote(cmd)]
+def argv(cmd: str, local: bool = False, target: str | None = None) -> list[str]:
+    """argv that runs cmd on the worker host (for long-running streams, e.g. tail -F); local=True: on this host;
+    target: another worker host's ssh target ("" = this host; None = workers.host, aetheris.placement)."""
+    t = config.WORKER_HOST if target is None else target
+    if t and not local:
+        return ["ssh", *ssh_opts(), t, "cd ~ && bash -lc " + shlex.quote(cmd)]
     return ["bash", "-lc", cmd]
 
 
-async def sh(cmd: str, timeout: int = 60, local: bool = False) -> tuple[int, str]:
-    """Run cmd on the worker host (local=True: on the brain's own host)."""
-    argv_ = argv(cmd, local)
+async def sh(cmd: str, timeout: int = 60, local: bool = False, target: str | None = None) -> tuple[int, str]:
+    """Run cmd on the worker host (local=True: on the brain's own host; target: another worker host)."""
+    argv_ = argv(cmd, local, target)
     proc = await asyncio.create_subprocess_exec(*argv_, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL,
                                                 cwd=str(config.HOME))

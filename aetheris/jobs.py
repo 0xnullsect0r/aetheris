@@ -155,6 +155,22 @@ def cancel(jid: str) -> bool:
     return True
 
 
+def cancel_conv(conv_key: str) -> list:
+    """Stop (Brain.kill_turn): cancel every running job a conversation's brain started. -> the cancelled tasks"""
+    out = []
+    for jid, t in list(_tasks.items()):
+        if t.done():
+            continue
+        try:
+            r = db.one("SELECT conv_key FROM jobs WHERE id=?", jid)
+        except Exception:
+            r = None
+        if r and r["conv_key"] == conv_key:
+            t.cancel()
+            out.append(t)
+    return out
+
+
 def status_text(jid: str | None, action: str = "status") -> str:
     if not jid:
         rows = recent(12)

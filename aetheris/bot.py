@@ -1751,7 +1751,7 @@ class AetherisBot(discord.Client, Sink):
 
     # ---------- workers ----------
     async def open_worker(self, kind: str, project: str, cwd: str, brief: str, thread_id: int | None,
-                          from_queue: bool = False) -> str:
+                          from_queue: bool = False, host_name: str | None = None) -> str:
         """Start work in a repo. One canonical worker per repo and kind: if one is actively working there, nothing
         is started (an error names it; for the assistant's own repo the task is queued for it instead); if the
         repo has a suspended/idle canonical worker, it is RESUMED with the task, never duplicated."""
@@ -1811,8 +1811,14 @@ class AetherisBot(discord.Client, Sink):
             canon = manager.canonical(cwd, kind)
             if canon is not None:
                 return await self._resume_canonical(canon, project, brief, sessions)
+        from . import placement
+        try:   # which worker host (explicit host_name, the repo's current host, or by load: workers.placement)
+            ph, cwd = await placement.choose(manager, cwd, host_name)
+        except placement.PlacementError as e:
+            return f"ERROR: not started: {e}"
         q = shlex.quote(cwd)
-        await host.sh(f"[ -e {q} ] || {{ mkdir -p {q}" + (f" && git -C {q} init -q" if kind == "planner" else "") + "; }", 30)
+        await host.sh(f"[ -e {q} ] || {{ mkdir -p {q}" + (f" && git -C {q} init -q" if kind == "planner" else "") + "; }", 30,
+                      **({} if ph.default else {"target": ph.target}))
         # one thread per project: reuse the project's thread unless one was given explicitly
         thread_id = thread_id or threads.thread_for(project)
         t = await self.get_thread(thread_id) if thread_id else None
@@ -1827,7 +1833,7 @@ class AetherisBot(discord.Client, Sink):
             if kind == "planner":
                 open_thread(t.id)  # the owner chats with planners in their thread
         retired = []  # nothing is superseded at start any more: an existing canonical worker is resumed above
-        w = manager.create(project, cwd, kind, t.id if t is not None else None, brief[:500])
+        w = manager.create(project, cwd, kind, t.id if t is not None else None, brief[:500], host=ph.id)
         role = "Planner" if kind == "planner" else "Builder"
         # the thread-start notice never pings the owner (no mention, suppressed notification)
         if t is not None:
@@ -1839,6 +1845,7 @@ class AetherisBot(discord.Client, Sink):
         ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
         db.audit("aetheris", "worker_start_verified" if ok else "worker_start_dead", f"{w.id}: {detail}")
         where = f" in thread {t.jump_url} (thread_id {t.id})" if t is not None else " (no Discord thread)"
+        where += "" if ph.default else f" on host {ph.id} ({ph.label})"
         out = (f"started {kind} {w.id}{where}; verified: {detail}" if ok else
                f"ERROR: {kind} {w.id} was launched but is NOT running: {detail}")
         return out + (f"; retired superseded {', '.join(retired)}" if retired else "") + budget_note
@@ -2400,6 +2407,10 @@ class AetherisBot(discord.Client, Sink):
                 return await inter.response.send_message("No.", ephemeral=True)
             await inter.response.defer()
             from . import control
+            if worker_id.lower() in ("aetheris", "main", "brain"):   # hard-kill the orchestrator's running turn
+                from .brain import brain
+                r = await control.stop_aetheris(brain, "owner", "/stop aetheris")
+                return await inter.followup.send(r["text"])
             if worker_id in ("all", "all!"):   # the owner's own explicit /stop all ('all!' skips the count warning)
                 r = await control.stop_all(manager, True, "owner")
                 return await inter.followup.send(r["text"])

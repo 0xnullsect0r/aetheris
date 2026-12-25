@@ -229,7 +229,7 @@ class Bot:
 
 def test_failover_report_posts_host_event_and_skips_report_to_main(monkeypatch):
     calls = []
-    monkeypatch.setattr(events, "host", lambda t: calls.append(t))
+    monkeypatch.setattr(events, "host", lambda t, urgency="normal": calls.append(t))
     bot = Bot()
 
     async def run():
@@ -260,3 +260,33 @@ def test_failover_report_on_hold_stays_quiet_even_with_events_off(monkeypatch):
         await asyncio.sleep(0.01)
     asyncio.run(run())
     assert bot.reports == []
+
+
+def test_allow_events_off_holds_events_while_on_hold(monkeypatch):
+    from aetheris import events, hold
+    events._buf.clear()
+    monkeypatch.setattr(events, "enabled", lambda: True)
+    monkeypatch.setattr(hold, "active", lambda: True)
+    monkeypatch.setattr(hold, "allow_events", lambda: False)
+    events.post("host", None, "standby took over")
+    assert events._buf == []
+    monkeypatch.setattr(hold, "allow_events", lambda: True)
+    events.post("host", None, "standby took over")
+    assert len(events._buf) == 1
+    events._buf.clear()
+
+
+def test_urgent_host_event_keeps_its_urgency(monkeypatch):
+    from aetheris import app_hub, events
+    events._buf.clear()
+    events._sent.clear()
+    monkeypatch.setattr(events, "enabled", lambda: True)
+    out = []
+    monkeypatch.setattr(app_hub, "emit", lambda thread, kind, data=None, *a, **k: out.append(data))
+    events.host("moving the workers failed", "urgent")
+    events.post("host", None, "something minor")
+    events.flush()
+    assert out and out[-1]["urgency"] == "urgent"
+    events.host("all fine")
+    events.flush()
+    assert out[-1]["urgency"] == "normal"

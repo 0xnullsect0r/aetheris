@@ -69,8 +69,11 @@ def active() -> bool:
     return bool(state()["active"])
 
 
-def set_hold(by: str, reason: str = "") -> dict:
-    db.kv_set(KV, {"active": True, "since": time.time(), "by": by, "reason": reason[:300]})
+def set_hold(by: str, reason: str = "", until_owner: bool = False) -> dict:
+    """until_owner: the app's Stop (control.stop_aetheris): the orchestrator's turn was killed, and the hold (with
+    no background brain turns) lasts only until the owner's next message, which starts a fresh turn."""
+    db.kv_set(KV, {"active": True, "since": time.time(), "by": by, "reason": reason[:300],
+                   "until_owner": bool(until_owner)})
     db.audit(by or "owner", "hold_on", reason[:300])
     _emit()
     return state()
@@ -85,6 +88,23 @@ def clear(by: str, note: str = "") -> dict:
     db.audit(by or "owner", "hold_off", (note + (f" (ended directives {ended})" if ended else ""))[:300])
     _emit()
     return state()
+
+
+def brain_stopped() -> bool:
+    """Stop was pressed and the owner hasn't written since: no background (non-owner) brain turn runs on main."""
+    f = db.kv_get(KV) or {}
+    return bool(f.get("active") and f.get("until_owner"))
+
+
+def owner_wrote() -> bool:
+    """The owner's next message after Stop: the Stop hold ends (directives are left alone) and that message wakes a
+    fresh orchestrator turn. -> True when a Stop hold was lifted."""
+    if not brain_stopped():
+        return False
+    db.kv_set(KV, {"active": False, "cleared": time.time(), "by": "owner"})
+    db.audit("owner", "hold_off", "the owner wrote after Stop: the orchestrator starts fresh")
+    _emit()
+    return True
 
 
 def _emit() -> None:

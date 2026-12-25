@@ -6,8 +6,35 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+
+
+def _pin_checkout():
+    """Make this checkout's `aetheris` the only one importable. It is a namespace package (no __init__.py), so any
+    other sys.path entry holding an aetheris/ dir (e.g. PYTHONPATH pointing at a deployed copy) merges into it and
+    can shadow or add modules: the tests would then silently test the wrong code."""
+    def foreign(entry):
+        try:
+            d = Path(entry or ".").resolve()
+        except OSError:
+            return False
+        return d != ROOT and (d / "aetheris").is_dir()
+    sys.path[:] = [e for e in sys.path if not foreign(e)]
+    while str(ROOT) in sys.path:
+        sys.path.remove(str(ROOT))
     sys.path.insert(0, str(ROOT))
+    for name, mod in list(sys.modules.items()):   # anything already imported from elsewhere is dropped
+        if name == "aetheris" or name.startswith("aetheris."):
+            f = getattr(mod, "__file__", None)
+            if f and not Path(f).resolve().is_relative_to(ROOT):
+                del sys.modules[name]
+    import aetheris
+    paths = [Path(p).resolve() for p in aetheris.__path__]
+    if paths != [ROOT / "aetheris"]:
+        raise SystemExit(f"tests/_setup.py: `aetheris` resolves to {paths}, not this checkout ({ROOT / 'aetheris'}). "
+                         "Unset PYTHONPATH (scripts/test.sh does).")
+
+
+_pin_checkout()
 
 CONFIG = """
 assistant: {name: Aetheris}

@@ -66,6 +66,10 @@ class FW(Worker):
     async def interrupt(self):
         self.interrupted = True
 
+    async def kill_on_host(self):    # the square Stop's host half (control.kill_agent): nothing leaves the test
+        self.stopped = True
+        return {}
+
 
 def fresh(token=APP):
     config.APP_TOKEN, config.API_TOKEN = token, WRK
@@ -253,11 +257,13 @@ def test_control():
         P = "/app/v1/threads/project%3Atestproject/control"
         assert (await c.post("/app/v1/threads/main/control", json={"action": "stop"}, headers=H)).status == 409
         assert (await c.post(P, json={"action": "explode"}, headers=H)).status == 422
-        assert (await c.post(P, json={"action": "interrupt"}, headers=H)).status == 409   # not running
         w.busy = True
-        r = await c.post(P, json={"action": "interrupt"}, headers=H)
-        assert r.status == 200 and w.interrupted and "interrupted" in (await r.json())["text"]
-        w.busy = False
+        r = await c.post(P, json={"action": "interrupt"}, headers=H)   # the square Stop: a hard kill, not a soft
+        d = await r.json()                                             # interrupt that keeps the process
+        assert r.status == 200 and w.stopped and not w.busy and not getattr(w, "interrupted", False)
+        assert d["status"] == "stopped" and d["worker"] == "w1a2b" and "stopped (hard kill)" in d["text"]
+        db.ex("UPDATE workers SET status='idle' WHERE id='w1a2b'")
+        w.stopped = False
         assert (await c.post(P, json={"action": "resume"}, headers=H)).status == 409       # not paused
         assert (await (await c.post(P, json={"action": "pause"}, headers=H)).json())["ok"]
         assert (await c.post(P, json={"action": "pause"}, headers=H)).status == 409

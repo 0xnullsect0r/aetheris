@@ -10,6 +10,8 @@ holds open read-write (it never sees EOF), its stdout goes to a file. The orches
       {"type": "aetheris_runner", "gen", "offset", "started", "alive", "turn_open"}; when the agent ends:
       {"type": "aetheris_runner_exit", "rc"} and we exit. Our stdin closing (the link dropped) never stops it.
   python -m aetheris.agent_runner stop WID        end the agent (TERM, then KILL)
+  python -m aetheris.agent_runner kill WID        HARD kill: SIGKILL the service, the agent and every process
+                                                  under them (its unit's whole cgroup too), at once
   python -m aetheris.agent_runner status WID      one JSON line
   python -m aetheris.agent_runner list            {wid: status} for every agent dir here
   python -m aetheris.agent_runner serve WID GEN   (internal) the service itself
@@ -220,6 +222,41 @@ def stop(wid: str, wait_s: float = 10) -> dict:
     return status(wid)
 
 
+def kill(wid: str, wait_s: float = 3) -> dict:
+    """The owner's hard Stop: SIGKILL the service, the agent and every descendant (tool shells, MCP servers, ...)
+    at once, no TERM wait; with systemd also every process left in the unit's cgroup. The rc file is written
+    (-9) so any attach still streaming ends. -> status + {"killed": [pids]}."""
+    from aetheris import safe_kill
+    st = status(wid)
+    d = _dir(wid)
+    gen = st["gen"]
+    if not gen:
+        return {**st, "killed": []}
+    spid = int(_read(d / f"serve.{gen}", "0") or 0)
+    cpid = int(_read(d / f"child.{gen}", "0") or 0)
+    roots = [p for p in (spid, cpid) if p and _pid_alive(p)]
+    killed = safe_kill.kill_tree(*roots)
+    if spid and spid in roots:
+        try:   # the service leads its own session/group (setsid / systemd): anything else left in that group
+            if os.getpgid(spid) == spid and spid != os.getpgrp():
+                os.killpg(spid, signal.SIGKILL)
+        except OSError:
+            pass
+    unit = _read(d / "unit")
+    if unit and shutil.which("systemctl"):
+        try:
+            subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", unit], capture_output=True,
+                           timeout=10)
+        except Exception:
+            pass
+    t0 = time.time()
+    while time.time() - t0 < wait_s and any(_pid_alive(p) for p in killed):
+        time.sleep(0.05)
+    if not _read(d / f"rc.{gen}"):
+        (d / f"rc.{gen}").write_text("-9")
+    return {**status(wid), "killed": killed}
+
+
 def attach(wid: str, gen: str, offset: int, cmd: list[str], reap: str = "") -> int:
     st = status(wid)
     started = False
@@ -316,6 +353,9 @@ def main(argv: list[str]) -> int:
             return serve(argv[1], argv[2])
         if op == "stop":
             print(json.dumps(stop(argv[1])))
+            return 0
+        if op == "kill":
+            print(json.dumps(kill(argv[1])))
             return 0
         if op == "status":
             print(json.dumps(status(argv[1])))

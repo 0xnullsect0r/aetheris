@@ -111,9 +111,12 @@ class SDKProcess:
         return p
 
     async def _read(self) -> None:
+        last_type, clean = None, False
         try:
             async for msg in self.client._query.receive_messages():   # raw stream-json dicts, control handled
+                last_type = msg.get("type") if isinstance(msg, dict) else None
                 await self.stdout.q.put((json.dumps(msg) + "\n").encode())
+            clean = True
         except Exception as e:
             self.stderr.lines.append(f"aetheris: sdk stream ended: {type(e).__name__}: {e}")
         finally:
@@ -124,7 +127,12 @@ class SDKProcess:
                     rc = await asyncio.wait_for(proc.wait(), 10)
                 except Exception:
                     rc = None
-            self.returncode = rc if rc is not None else 0
+            if rc is None:
+                # the exit status is unknown: only a stream that ended normally right after a result event counts
+                # as a clean exit; anything else is a crash (-1) so the worker's crash handling sees it
+                rc = 0 if clean and last_type == "result" else -1
+                self.stderr.lines.append(f"aetheris: sdk process exit status unknown; treated as rc={rc}")
+            self.returncode = rc
             await self.stdout.q.put(b"")
             self._done.set()
 

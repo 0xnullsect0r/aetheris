@@ -86,6 +86,11 @@ def show_question_card(qid: str, force: bool = False) -> bool:
     if dup:
         db.kv_set(CARDS_SHOWN, (shown + [qid])[-300:])   # never shown twice under two ids
         db.audit("aetheris", "question_card_duplicate", f"{qid} = {dup}")
+        prev = db.one("SELECT status, answer FROM questions WHERE id=?", dup)
+        if prev and prev["status"] == "answered" and not data.get("by_guest"):
+            # a repeat of a question answered within limbo.repeat_window_hours: it gets the same answer (by
+            # Aetheris, never as the owner's) instead of hanging unseen
+            answer_question(qid, prev["answer"] or "", by="aetheris")
         return False
     _app_question(qid, "question", data)
     db.kv_set(CARDS_SHOWN, (shown + [qid])[-300:])
@@ -95,7 +100,14 @@ def show_question_card(qid: str, force: bool = False) -> bool:
 
 def duplicate_card(qid: str, data: dict, shown: list[str]) -> str | None:
     """The id of a still-pending card already shown that asks the same thing (same project, same text or nearly):
-    the audit, limbo and the worker itself could each raise the same question under a new id."""
+    the audit, limbo and the worker itself could each raise the same question under a new id. A question the audit
+    raised (limbo) is also a duplicate of the same project's question answered within limbo.repeat_window_hours
+    (the same text after ids/numbers/case are ignored, or nearly): the audit re-asked those every tick."""
+    from . import limbo, threads
+    if limbo.raised_by_rule(qid) and data.get("project") and not data.get("by_guest"):
+        prev = limbo.recent_answer(threads.canonical(data["project"]), str(data.get("question") or ""))
+        if prev is not None and prev["id"] != qid:
+            return prev["id"]
     from .proactive import _pwords
     text = " ".join(str(data.get("question") or "").split()).lower()
     if not text:
@@ -343,6 +355,21 @@ def make_app(bot) -> web.Application:
         _events[qid] = asyncio.Event()
         return web.json_response({"id": qid})
 
+    async def room_post_route(req: web.Request):
+        """A worker writes in one of its groups (worker MCP post_to_room), signed as its own agent by groups.py."""
+        from . import groups
+        try:
+            d = await req.json()
+        except Exception:
+            d = None
+        if not isinstance(d, dict) or not d.get("worker_id") or not isinstance(d.get("text"), str):
+            return web.json_response({"error": "worker_id and text required"}, status=422)
+        ev, why = groups.worker_post(str(d["worker_id"]), str(d.get("group") or ""), d["text"],
+                                     str(d.get("to") or ""))
+        if ev is None:
+            return web.json_response({"ok": False, "error": why}, status=409)
+        return web.json_response({"ok": True, "event_id": ev.get("id"), "sender": ev["data"].get("sender_tag")})
+
     async def health(_req):
         return web.json_response({"ok": True})
 
@@ -377,7 +404,7 @@ def make_app(bot) -> web.Application:
                     web.get("/busy", busy), web.get("/turn-policy", turn_policy_route),
                     web.post("/turn-policy/consume", turn_policy_consume),
                     web.post("/turn-policy/blocked", turn_policy_blocked),
-                    web.post("/request_approval", request_approval_route)])
+                    web.post("/request_approval", request_approval_route), web.post("/room_post", room_post_route)])
     from . import app_api
     app_api.add_routes(app, bot)
     return app

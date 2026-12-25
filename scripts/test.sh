@@ -3,6 +3,8 @@
 # Usage: scripts/test.sh [python]   (default: .venv/bin/python, else python3)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# test this checkout, never a deployed copy a stale PYTHONPATH points at (aetheris is a namespace package: both merge)
+unset PYTHONPATH
 PY=${1:-$( [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3 )}
 fail=0
 for t in tests/test_*.py; do

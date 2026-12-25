@@ -23,8 +23,8 @@ route. A group id matches `^[a-z0-9][a-z0-9-]{0,39}$`.
 | `GET groups` | `{"groups": [{"id", "name", "agents": [{"project", "title", "state"}], "default_agent", "last"}]}`. `state` is `working`, `idle`, or `unknown` (no such project yet). `last` is the room's last message `{ts, preview, event_id, sender_tag}` or `null`. |
 | `GET groups/<gid>/events?before=&after=&limit=` | Same envelope as `GET threads/<t>/events` (`{"events", "more"}`), but only the room's `message` and `notice` events. `after` pages forward. A room never holds project-thread events. |
 | `POST groups/<gid>/messages` | Body `{"text", "to"?, "client_id"?, "attachments"?}` plus the **required** header `X-Aetheris-Actor` (below). Returns `202 {"ok": true, "event_id"}`. Returns `422` for a missing or invalid actor, an actor who isn't in the snapshot, or a bad `to`. |
-| `GET groups/<gid>/agents/<project>/events` | **The guests' direct conversation with one agent** (the design since 2026-12-24: guests talk to each agent the way the owner talks to a project, no shared room, no addressing). Same query and result as the room's events, for thread `group:<gid>/<project>`. `404` for an agent that isn't in the group. |
-| `POST groups/<gid>/agents/<project>/messages` | Body `{"text", "client_id"?, "attachments"?}` plus `X-Aetheris-Actor`. Every message goes straight to that agent: wrapped in the untrusted envelope, the guest hook in force, its reply (and notices about it) back in `group:<gid>/<project>`. `422` for an agent that isn't in the group. `GET groups` lists each agent with its `thread` and `last` message. |
+| `GET groups/<gid>/agents/<project>/events` | **The guests' direct conversation with one agent** (the design since 2026-12-24: guests talk to each agent the way the owner talks to a project, no shared room, no addressing). Same query and result as the room's events, for thread `group:<gid>/<project>`. Also served (read-only) for a **past agent**: one that has left the group but whose conversation still holds events. `404` for any other project. |
+| `POST groups/<gid>/agents/<project>/messages` | Body `{"text", "client_id"?, "attachments"?}` plus `X-Aetheris-Actor`. Every message goes straight to that agent: wrapped in the untrusted envelope, the guest hook in force, its reply (and notices about it) back in `group:<gid>/<project>`. `404` for an agent that isn't in the group now, past agents included (their conversations are read-only); `422` for a bad actor (checked first). `GET groups` lists each agent with its `thread` and `last` message, and `past_agents`: `[{"project", "title", "thread", "last"}]` (newest first; `last` = ts of the newest event there) for every `group:<gid>/<project>` conversation whose project is no longer one of the group's agents. |
 | `GET groups/<gid>/attachments/<att>` | Serves an attachment only when an event in that room references it. Returns `404` otherwise. Uploads still use `POST attachments`. |
 | `GET turn-policy?worker=<id>` | `{"origin": "guest:<id>@<gid>" \| "guest_agent:<id>@<gid>" \| null, "permissions", "grants", ...}`. |
 | `POST turn-policy/consume` | Body `{"worker", "action"}`. Uses one approval grant. Returns `200 {"ok": true}`, or `409` when there is no grant. |
@@ -57,20 +57,39 @@ Actions are `answer`, `edit`, `push`, `deploy`, `outward`, `spend` and `new_work
 `X-Aetheris-Actor` is `base64url(JSON)` and holds one of these:
 - `{"type": "owner"}`;
 - `{"type": "guest", "id": "3", "name": "Guest A"}`;
-- `{"type": "guest_agent", "id": "7", "name": "Guest A's Claude", "guest_id": "3"}`.
+- `{"type": "guest_agent", "id": "7", "name": "Guest A's Claude", "guest_id": "3", "sign": "Report helper"}`
+  (`sign` optional).
 
 A guest has to be in the snapshot's `members`. A guest agent's token has to be in `tokens`, with its `guest_id`
 in `members`. Names come from the snapshot, so a header can't rename anyone. The web app checks membership first;
 this check is defence in depth.
+
+`sign` is the name of the AI session that wrote (one token is often shared by several). It is shown next to the
+token's name, never instead of it, and is refused (422) unless it is up to 48 plain ASCII letters, digits, spaces and
+`. ' _ -`, and names none of: the owner, the assistant, a role word (owner, admin, system, ...), one of the group's
+agents (key or title) anywhere in it, or, as the whole signature, a member, an address or another token.
+
+The owner's own agents never post with a guest token. A worker writes in its group with the worker MCP tool
+`post_to_room(text, group?, to?)` (worker API `POST /room_post {worker_id, group, text, to}`): the backend signs it
+as that worker's project (`{"type": "agent", "id": <project>, "name": <title>, "worker": <id>}`), only for groups
+that have the agent, through the outbound secret guard, and never during a guest turn (the reply is the post; the
+guest policy hook also refuses the tool then). Its addresses wake AI addresses like any agent message.
 
 ### Room events
 
 A `message` gains these fields:
 - `actor`: `owner`, `guest`, `guest_agent`, `agent` (`{"type": "agent", "id": <project>, "name": <title>}`) or
   `aetheris`;
-- `sender_tag`: the owner's name (`owner.name`), the guest's name, the token's name, `"<title> (agent)"` or
-  `"Aetheris"`;
-- `to`: the resolved target (a project, `aetheris` or `room`), plus `client_id` and `attachments`.
+- `sender_tag`: the owner's name (`owner.name`), the guest's name, the token's name (`"<sign> (via <token
+  name>)"` when signed), `"<title> (agent)"` or `"Aetheris"`;
+- `to`: the resolved target (a project, `aetheris` or `room`), plus `client_id` and `attachments`;
+- `to_names`: display names of the addressees (`addresses`, else the target agent or Aetheris), e.g.
+  `["Andrew", "Andrew's Claude"]`. The events API adds it to older rows too.
+
+With full history, a project-thread message relayed from another group is copied as its real sender (that guest or
+their AI); only messages from the same group are skipped. A copied agent reply's `reply_to` is the running guest
+turn's sender, else whoever last wrote to the agent before it (a guest, their AI, or the owner), live and in
+backfill.
 
 `notice` events carry `source: "group"`. An approval notice also carries `approval: <qid>`.
 

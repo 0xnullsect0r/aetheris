@@ -168,20 +168,26 @@ TOOLS = [
         "it happens once no turn is running, never mid-turn; do it yourself when a fix needs it, don't ask first) | "
         "hold (text = status | stop [reason] | clear: the owner's Stop switch. While on, nothing starts or resumes "
         "and nothing proactive is sent; clear it ONLY when the owner says go) | stop_all (stop every running agent: "
-        "text null = see which would stop; text 'confirm' after warning the owner (never bulk-stop unasked)). "
-        "cwd: project "
+        "text null = see which would stop; text 'confirm' after warning the owner (never bulk-stop unasked)) | "
+        "hosts (the worker hosts with their live agents) | move (worker_id + host: hard-stops the agent, copies its "
+        "session and repo to that host and resumes the same session there; refused when the repo has uncommitted, "
+        "unpushed or stashed work unless text='sync' (copies the working tree as it is); undone if it fails). "
+        "host: on start_planner/start_builder the worker host to start on (null = the repo's host or "
+        "workers.placement). cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
-                                                             "budget", "restart_self", "hold", "stop_all"]},
-                       "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
-        "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
+                                                             "budget", "restart_self", "hold", "stop_all",
+                                                             "hosts", "move"]},
+                       "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT,
+                       "host": NSTR},
+        "required": ["action", "project", "cwd", "text", "worker_id", "thread_id", "host"]}},
     {'name': 'run_shell',
      'description': f'Run a bash command on {WS} as the worker user. For quick checks; delegate '
-                    'long work. Output is truncated to 6000 chars. background: null=auto (timeout_seconds > 30 '
-                    'detaches into a background job after ~20s and returns a job id), true=detach now, false=always '
+                    'long work. Output is truncated to 6000 chars. background: null=auto (timeout_seconds > 5 '
+                    'detaches into a background job after ~5s and returns a job id), true=detach now, false=always '
                     'wait.',
      'strict': True,
      'input_schema': {'type': 'object',
@@ -194,7 +200,7 @@ TOOLS = [
         f"{config.possessive(OWNER)} Proton Pass (you never see values). action: search (query: item name/url/username) | "
         f"run (bash command on {WS} with secrets injected as env vars, e.g. env DB_PASS ref pass://Personal/My DB/"
         "password; masked output). Vital items (money, identity, Proton/email accounts) need a stored grant first. "
-        "reason is logged in Pass's audit. background: null=auto (timeout_seconds > 30 detaches after ~20s), "
+        "reason is logged in Pass's audit. background: null=auto (timeout_seconds > 5 detaches after ~5s), "
         "true=detach now, false=always wait. Unused fields null / []."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["search", "run"]},
@@ -206,7 +212,7 @@ TOOLS = [
     {'name': 'ssh',
      'description': (f"Run a command over SSH on one of {config.possessive(OWNER)} machines. host: "
                      f"{' | '.join(sorted(ssh_access.hosts())) or '(none)'}. background: null=auto "
-                     '(timeout_seconds > 30 detaches into a background job after ~20s and returns a job id), '
+                     '(timeout_seconds > 5 detaches into a background job after ~5s and returns a job id), '
                      'true=detach now, false=always wait.'),
      'strict': True,
      'input_schema': {'type': 'object',
@@ -426,11 +432,17 @@ def _g_memory(i):
 
 def _g_workers(i):
     a = i.get("action")
+    on = {"host": i["host"]} if i.get("host") else {}   # a worker host named for the start (placement)
     if a == "start_planner":
-        return a, {"project": i.get("project") or "", "cwd": i.get("cwd") or "", "brief": i.get("text") or ""}
+        return a, {"project": i.get("project") or "", "cwd": i.get("cwd") or "", "brief": i.get("text") or "", **on}
     if a == "start_builder":
         return a, {"project": i.get("project") or "", "cwd": i.get("cwd") or "", "task": i.get("text") or "",
-                   "thread_id": i.get("thread_id")}
+                   "thread_id": i.get("thread_id"), **on}
+    if a == "move":
+        return "move_agent", {"worker_id": i.get("worker_id") or "", "host": i.get("host") or "",
+                              "sync_tree": (i.get("text") or "").strip().lower() == "sync"}
+    if a == "hosts":
+        return "worker_hosts", {}
     if a == "send":
         return "send_to_worker", {"worker_id": i.get("worker_id") or "", "text": i.get("text") or ""}
     if a == "stop":
@@ -722,7 +734,7 @@ def compact_prompt(conversation: str) -> str:
             f"\n\n<conversation>\n{conversation[-150000:]}\n</conversation>")
 
 
-SELF_JOBBED = {"run_shell", "ssh", "pass_run", "job_status", "job", "hold", "stop_all", "stop_worker"}   # these detach through jobs.run themselves
+SELF_JOBBED = {"run_shell", "ssh", "pass_run", "pass", "job_status", "job", "hold", "stop_all", "stop_worker"}   # these detach through jobs.run themselves
 
 
 def _governor_line() -> str:
@@ -748,6 +760,8 @@ class Brain:
         self.app_turns: dict[str, object] = {}  # key -> app_stream.BrainTurn of the running turn (app on)
         self.turn_tasks: dict[str, dict] = {}   # key -> {"task", "owner": bool, "since"} of the turn running now
         self._preempted: dict[str, str] = {}    # key -> why its running turn was interrupted (inbox)
+        self._killing: dict[str, float] = {}    # key -> when Stop hard-killed its running turn
+        self.tool_tasks: dict[str, set] = {}    # key -> the orchestrator's tool calls in flight (background jobs too)
 
     # ---------- context ----------
     def context_block(self, where: str) -> str:
@@ -895,6 +909,47 @@ class Brain:
         db.audit("aetheris", "turn_preempted", f"{key} ({'owner' if cur.get('owner') else 'background'} turn): {why}")
         return True
 
+    async def kill_turn(self, key: str = "main", by: str = "owner", wait: float = 5.0) -> dict:
+        """The owner's Stop: a HARD kill of the orchestrator, not a request. The running turn of key (and its voice
+        side turn) is cancelled, every tool call it has in flight is aborted (background jobs included; their
+        processes are killed), the Claude Code CLI process is killed, and the owner's queued messages are dropped,
+        so nothing more is sent from that turn. Worker agents are not touched. The next owner message starts a
+        fresh turn. -> {killed, turns, tools, dropped}"""
+        from . import inbox, sub_brain
+        keys = [key, key + VOICE_SESSION_SUFFIX]
+        tasks = []
+        for k in keys:
+            cur = self.turn_tasks.get(k)
+            t = cur and cur.get("task")
+            if t and not t.done():
+                self._killing[k] = time.time()
+                self._preempted.pop(k, None)
+                t.cancel()                   # first: the turn can't act on anything that follows (no API fallback)
+                tasks.append(t)
+        tools = [t for t in list(self.__dict__.get("tool_tasks", {}).get(key, ())) if not t.done()]
+        for t in tools:
+            t.cancel()
+        tools += [t for t in jobs.cancel_conv(key) if t not in tools]   # shell/ssh jobs it detached itself
+        clis = sum(1 for k in keys if sub_brain.kill_cli(k))
+        dropped = inbox.drop(key)
+        if tasks or tools:
+            done, pending = await asyncio.wait(set(tasks) | set(tools), timeout=wait)
+            if pending:
+                log.error("Stop: %d task(s) of %s still running after %.0fs", len(pending), key, wait)
+        for k in keys:
+            if not (self.turn_tasks.get(k) or {}).get("task"):
+                self._killing.pop(k, None)
+        self.activity.pop(key, None)
+        db.audit(by, "brain_killed", f"{key}: {len(tasks)} turn(s), {len(tools)} tool call(s), {clis} CLI process(es) "
+                                     f"killed; {dropped} queued message(s) dropped")
+        return {"killed": bool(tasks), "turns": len(tasks), "tools": len(tools), "dropped": dropped}
+
+    def _was_killed(self, key: str, child) -> bool:
+        me = asyncio.current_task()
+        if not child.cancelled() or (me is not None and me.cancelling()):
+            return False
+        return self.__dict__.setdefault("_killing", {}).pop(key, None) is not None
+
     async def handle(self, key: str, text: str, where: str, on_progress=None, on_notice=None,
                      auto_ack: bool = False, images: list[str] | None = None, _app_thread=None,
                      _owner_batch: bool = False) -> str:
@@ -904,9 +959,15 @@ class Brain:
         of this turn's user message; history keeps a text stand-in).
         The owner's messages to main go through aetheris.inbox (instant ack, batched, preempting background turns);
         _owner_batch/_app_thread are inbox's own call."""
-        from . import inbox
+        from . import hold, inbox
         owner_msg = (key == "main" and not where.startswith("background") and not is_voice(where)
                      and not (text or "").lstrip().startswith("("))
+        if key == "main" and not _owner_batch:
+            if owner_msg or (is_voice(where) and not (text or "").lstrip().startswith("(")):
+                hold.owner_wrote()            # after Stop: the owner's next message wakes a fresh orchestrator
+            elif hold.brain_stopped():
+                db.audit("aetheris", "turn_skipped_stopped", f"{key}: {where}: {(text or '')[:200]}")
+                return ""                     # Stop: no background turn until the owner writes again
         if owner_msg and not _owner_batch and inbox.enabled():
             return await inbox.submit(self, key, text, where, on_progress, on_notice, auto_ack, images)
         app_thread = _app_thread if _owner_batch else app_stream.brain_input(key, text, where)
@@ -917,7 +978,7 @@ class Brain:
         lock = self.locks.setdefault(key, asyncio.Lock())
         reruns = 0
         while True:
-            if not _owner_batch and inbox.has_pending(key):
+            if not _owner_batch and inbox.owner_waiting(key):
                 await inbox.wait_idle(key, 900)      # the owner's messages first
             self.activity[key] = "waiting for the previous message to finish" if lock.locked() else "thinking"
             # Compaction holds the lock only for its final splice (a DB read+write). If a reply would wait on it,
@@ -928,7 +989,7 @@ class Brain:
             async with lock:
                 if waited_on_compact and on_notice:
                     await _safe(on_notice, COMPACT_DONE)
-                if not _owner_batch and inbox.has_pending(key) and reruns < 20:
+                if not _owner_batch and inbox.owner_waiting(key) and reruns < 20:
                     reruns += 1
                     continue                          # an owner message came in while this waited: it goes first
                 child = asyncio.get_running_loop().create_task(
@@ -939,6 +1000,10 @@ class Brain:
                     self._preempted.pop(key, None)
                     return r
                 except asyncio.CancelledError:
+                    if self._was_killed(key, child):
+                        if _owner_batch:
+                            raise inbox.Killed()
+                        return ""                     # Stop: nothing more is sent from this turn
                     me = asyncio.current_task()
                     if not child.cancelled() or (me is not None and me.cancelling()) or key not in self._preempted:
                         raise
@@ -1005,8 +1070,21 @@ class Brain:
             try:
                 from . import governor
                 governor.OWNER.set(True)
+                child = asyncio.get_running_loop().create_task(
+                    sub_brain.turn(self, key, text, where, on_progress, False, session_key=sk, voice=True))
+                self.turn_tasks[sk] = {"task": child, "owner": True, "since": time.time()}
                 try:
-                    reply = await sub_brain.turn(self, key, text, where, on_progress, False, session_key=sk, voice=True)
+                    try:
+                        reply = await child
+                    finally:
+                        if self.turn_tasks.get(sk, {}).get("task") is child:
+                            self.turn_tasks.pop(sk, None)
+                except asyncio.CancelledError:
+                    if not self._was_killed(sk, child):
+                        raise
+                    if em:
+                        em.end("interrupted")
+                    return ""                         # Stop: nothing more is said from this turn
                 except sub_brain.Unavailable as e:
                     db.audit("aetheris", "voice_fallback", f"{e}"[:300])
                     log.warning("voice side session unavailable (%s); the normal main turn takes it", e)
@@ -1048,13 +1126,30 @@ class Brain:
                     return
                 async with lock:
                     self.activity[key] = "tidying up its memory (compacting)"
+                    t = asyncio.get_running_loop().create_task(sub_brain.precompact(key))
+                    self.__dict__.setdefault("_precompact_tasks", {})[key] = t
                     try:
-                        await sub_brain.precompact(key)
+                        await t
+                    except asyncio.CancelledError:
+                        if not t.cancelled() or (asyncio.current_task() and asyncio.current_task().cancelling()):
+                            raise
+                        db.audit("aetheris", "precompact_yielded", f"{key}: the owner wrote; compaction later")
                     finally:
+                        self._precompact_tasks.pop(key, None)
                         self.activity.pop(key, None)
             finally:
                 self._precompacting.discard(key)
         asyncio.get_running_loop().create_task(later())
+
+    def yield_precompact(self, key: str) -> bool:
+        """The owner wrote: a compaction holding key's lock while idle gives way at once (it runs again after the
+        next turn; Claude Code writes a compaction only when it completes, so a cut one leaves the session as it
+        was). -> True when one was cancelled."""
+        t = self.__dict__.get("_precompact_tasks", {}).get(key)
+        if t is None or t.done():
+            return False
+        t.cancel()
+        return True
 
     async def _dispatch_turn(self, key, text, where, on_progress, auto_ack, images):
         """brain.backend: subscription runs the turn on the owner's Claude subscription (sub_brain); if it can't
@@ -1067,6 +1162,8 @@ class Brain:
             try:
                 return await sub_brain.turn(self, key, text, where, on_progress, auto_ack, images=images)
             except sub_brain.Unavailable as e:
+                if key in self.__dict__.get("_killing", {}):
+                    raise asyncio.CancelledError()   # killed by Stop: never rerun on the API
                 self.__dict__.setdefault("sub_unavailable", {})[key] = str(e)[:160]
                 db.audit("aetheris", "sub_fallback", f"{key}: {e}"[:400])
                 log.warning("subscription turn unavailable for %s (%s); %s", key, e,
@@ -1281,11 +1378,15 @@ class Brain:
                 return f"ERROR: {type(e).__name__}: {e}"
         after = float(config.get("tools.background_after_s") or 0)
         never = set(config.get("tools.never_background") or []) | SELF_JOBBED
+        # every call is its own task, tracked so the owner's Stop can abort it (kill_turn), wherever it runs
+        task = asyncio.ensure_future(go())
+        live = self.__dict__.setdefault("tool_tasks", {}).setdefault(key, set())
+        live.add(task)
+        task.add_done_callback(live.discard)
         if after <= 0 or name in never or (name == "workers" and (inp or {}).get("action") in ("list", "hold", "stop", "stop_all", "answer")):
-            return await go()
+            return await task
         # a call still running after `after` seconds goes on as a background job: the chat is never blocked for
         # minutes (the owner can be answered meanwhile; the result is reported when it finishes)
-        task = asyncio.ensure_future(go())
         done, _ = await asyncio.wait({task}, timeout=after)
         if done:
             return task.result()
@@ -1398,9 +1499,25 @@ class Brain:
             ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
             return f"sent to {w.id}; verified: {detail}" if ok else f"ERROR: sent to {w.id} but it is NOT running: {detail}"
         if name == "start_planner":
-            return await self.bot.open_worker("planner", inp["project"], inp["cwd"], inp["brief"], None)
+            on = {"host_name": inp["host"]} if inp.get("host") else {}
+            return await self.bot.open_worker("planner", inp["project"], inp["cwd"], inp["brief"], None, **on)
         if name == "start_builder":
-            return await self.bot.open_worker("builder", inp["project"], inp["cwd"], inp["task"], inp.get("thread_id"))
+            on = {"host_name": inp["host"]} if inp.get("host") else {}
+            return await self.bot.open_worker("builder", inp["project"], inp["cwd"], inp["task"], inp.get("thread_id"),
+                                              **on)
+        if name == "worker_hosts":
+            from . import placement
+            return "\n".join(placement.describe(manager)) + f"\n(placement mode: {placement.mode()})"
+        if name == "move_agent":
+            from . import placement
+            w = manager.get_or_load(inp["worker_id"])
+            if not w:
+                return "ERROR: no such worker"
+            if not inp.get("host"):
+                return "ERROR: host is required (workers action=hosts lists them)"
+            # a long copy goes on as a background job by itself (tools.background_after_s) and reports when done
+            r = await placement.move_agent(w, inp["host"], sync_tree=bool(inp.get("sync_tree")), by="aetheris")
+            return r.text if r.ok else f"ERROR: {r.text}"
         if name in ("run_shell", "ssh"):
             from . import safe_kill
             why = safe_kill.check(inp.get("command") or "")
@@ -1410,7 +1527,7 @@ class Brain:
         if name == "run_shell":
             t = max(5, min(int(inp.get("timeout_seconds") or 60), 900))
             return await jobs.run("run_shell", inp["command"], run_shell(inp["command"], t), key, t,
-                                  inp.get("background"))
+                                  _bg(inp, key))
         if name == "job_status":
             return jobs.status_text(inp.get("job_id") or None, inp.get("action") or "status")
         if name == "pass_search":
@@ -1422,13 +1539,13 @@ class Brain:
             t = max(5, min(int(inp.get("timeout_seconds") or 120), 900))
             return await jobs.run("pass_run", inp["command"],
                                   pass_vault.run_with_secrets(inp["command"], refs, inp["reason"], t), key, t,
-                                  inp.get("background"))
+                                  _bg(inp, key))
         if name == "proxmox":
             return await proxmox_call(inp["method"], inp["path"], inp.get("params_json") or "{}")
         if name == "ssh":
             t = max(5, min(int(inp.get("timeout_seconds") or 120), 1800))
             return await jobs.run("ssh", f"{inp['host']}: {inp['command']}",
-                                  ssh_access.run(inp["host"], inp["command"], t), key, t, inp.get("background"))
+                                  ssh_access.run(inp["host"], inp["command"], t), key, t, _bg(inp, key))
         if name == "share":
             return await share_mod.call(inp["action"], inp)
         if name == "restart_self":
@@ -1745,6 +1862,16 @@ async def fetch_image(path: str) -> dict:
         return await asyncio.to_thread(attachments.save, data, os.path.basename(p))
     except attachments.AttachmentError as e:
         raise ValueError(str(e))
+
+
+def _bg(inp: dict, key: str):
+    """background for a self-jobbed tool: in the orchestrator's own conversations 'false' (wait) is never honoured
+    (the model filled it in on ~95% of calls, blocking the chat for minutes): it means auto, detaching after
+    tools.background_after_s. Workers' conversations keep it."""
+    b = (inp or {}).get("background")
+    if b is False and not str(key).startswith("worker"):
+        return None
+    return b
 
 
 async def run_shell(cmd: str, timeout: int) -> str:

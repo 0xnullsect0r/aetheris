@@ -101,7 +101,14 @@ def reset(key: str) -> None:
 
 
 def pending_question(key: str) -> str | None:
-    """A pending owner question that belongs to this project (raised by the rule, or by one of its agents)."""
+    """A pending owner question that belongs to this project (raised by the rule, or by one of its agents), or a
+    settled repeat: the same question was answered within limbo.repeat_window_hours, that answer already reached
+    its agent, and the agent's result hasn't changed since (so nothing new is asked; see settled())."""
+    qid = _really_pending(key)
+    return qid or settled(key)
+
+
+def _really_pending(key: str) -> str | None:
     qs = db.kv_get(KV_QUESTIONS, {}) or {}
     for qid, q in qs.items():
         if q.get("key") == key:
@@ -279,20 +286,187 @@ def resumes_of(key: str) -> list[float]:
     return list((_state().get(key) or {}).get("resumes") or [])
 
 
+# ---------------------------------------------------------------- repeats (live 12-24: 274 questions in 2 days,
+# 172 distinct texts; each repeat was answered by triage within seconds and every answer restarted the agent)
+KV_ASKED = "limbo_asked_log"        # qid -> {"key", "wid", "kind", "at"}: every question the rule raised (kept)
+KV_DELIVERED = "limbo_delivered"    # [{"key", "wid", "qid", "q", "at"}]: answers given to an agent
+KV_SETTLED = "limbo_settled"        # key -> {"qid", "wid", "sig", "at"}: a repeat suppressed, agent unchanged since
+_ID_RX = re.compile(r"\b(?:q[0-9a-f]{6}|w(?=[0-9a-f]*\d)[0-9a-f]{4,}|[0-9a-f]*\d[0-9a-f]*[a-f][0-9a-f]*"
+                    r"|[0-9a-f]*[a-f][0-9a-f]*\d[0-9a-f]*)\b")
+_NUM_RX = re.compile(r"\d+(?:[.,:]\d+)*")
+
+
+def repeat_window_s() -> float:
+    return float(cfg("repeat_window_hours", 12) or 0) * 3600
+
+
+def normalize(text: str) -> str:
+    """A question's text for comparison: case, whitespace, punctuation, ids (qids, worker ids, hashes) and numbers
+    (minutes idle, resume counts, times) don't make it a different question."""
+    t = (text or "").lower()
+    t = _ID_RX.sub(" ", t)
+    t = _NUM_RX.sub("#", t)
+    t = re.sub(r"[^a-z#'_-]+", " ", t)
+    return " ".join(t.split())
+
+
+def similarity(a: str, b: str) -> float:
+    """0..1: the same question after normalize() is 1; otherwise the larger of word overlap (Jaccard, from 4 words)
+    and the character sequence ratio."""
+    import difflib
+    x, y = normalize(a), normalize(b)
+    if not x or not y:
+        return 0.0
+    if x == y:
+        return 1.0
+    wx, wy = set(x.split()), set(y.split())
+    jac = len(wx & wy) / max(1, len(wx | wy)) if min(len(wx), len(wy)) >= 4 else 0.0
+    return max(jac, difflib.SequenceMatcher(None, x, y, autojunk=False).ratio())
+
+
+def same_question(a: str, b: str) -> bool:
+    return similarity(a, b) >= float(cfg("repeat_similarity", 0.85) or 0.85)
+
+
+def _project_questions(key: str, since: float, status: str | None = None) -> list:
+    """Questions of this project (its workers', or raised by the rule for it) created/answered since `since`."""
+    asked = db.kv_get(KV_ASKED, {}) or {}
+    col = "answered" if status == "answered" else "created"
+    sql = (f"SELECT q.id, q.question, q.answer, q.answered, q.answered_by, q.status, q.created, q.worker_id, "
+           f"w.project FROM questions q LEFT JOIN workers w ON w.id=q.worker_id WHERE q.{col}>=?")
+    args = [since]
+    if status:
+        sql += " AND q.status=?"
+        args.append(status)
+    out = []
+    for r in db.q(sql + f" ORDER BY q.{col} DESC", *args):
+        mine = asked.get(r["id"])     # raised by the rule: the project it was raised for, else its worker's
+        if (mine.get("key") == key) if mine else bool(r["project"] and threads.canonical(r["project"]) == key):
+            out.append(r)
+    return out
+
+
+def recent_answer(key: str, text: str, now: float | None = None):
+    """The newest question of this project answered within repeat_window_hours that asks the same thing."""
+    now = now or time.time()
+    win = repeat_window_s()
+    if win <= 0:
+        return None
+    for r in _project_questions(key, now - win, status="answered"):
+        if same_question(r["question"] or "", text):
+            return r
+    return None
+
+
+def raised_by_rule(qid: str) -> bool:
+    return qid in (db.kv_get(KV_ASKED, {}) or {})
+
+
+def delivered(wid: str, qid: str, question: str, now: float | None = None, answer: str | None = None,
+              by_owner: bool = False) -> bool:
+    """This agent was already given the answer to this question (or to the same question under another id) within
+    repeat_window_hours. A new answer from the owner himself to a repeated question still counts as new unless it
+    says the same as the one given."""
+    now = now or time.time()
+    win = repeat_window_s()
+    for d in db.kv_get(KV_DELIVERED, []) or []:
+        if d.get("wid") != wid or now - float(d.get("at") or 0) > max(win, 0):
+            continue
+        if d.get("qid") == qid:
+            return True
+        if question and same_question(d.get("q") or "", question):
+            if not by_owner or answer is None or normalize(answer) == normalize(d.get("a") or ""):
+                return True
+    return False
+
+
+def _note_delivered(key: str, wid: str, qid: str, question: str, now: float, answer: str = "") -> None:
+    win = max(repeat_window_s(), 3600)
+    log_ = [d for d in db.kv_get(KV_DELIVERED, []) or [] if now - float(d.get("at") or 0) < win]
+    log_.append({"key": key, "wid": wid, "qid": qid, "q": (question or "")[:1000], "a": (answer or "")[:1000],
+                 "at": now})
+    db.kv_set(KV_DELIVERED, log_[-300:])
+
+
+def _lead_sig(key: str) -> str:
+    try:
+        from . import proactive
+        return proactive._sig(key)
+    except Exception:
+        return ""
+
+
+def settle(key: str, qid: str, wid: str, now: float | None = None) -> None:
+    """The project waits on an answer it already got: nothing is asked again until its agent's result changes or
+    the repeat window ends."""
+    st = db.kv_get(KV_SETTLED, {}) or {}
+    st[key] = {"qid": qid, "wid": wid, "sig": _lead_sig(key), "at": now or time.time()}
+    db.kv_set(KV_SETTLED, st)
+
+
+def settled(key: str, now: float | None = None) -> str | None:
+    e = (db.kv_get(KV_SETTLED, {}) or {}).get(key)
+    if not e:
+        return None
+    now = now or time.time()
+    if now - float(e.get("at") or 0) > repeat_window_s() or _lead_sig(key) != e.get("sig"):
+        st = db.kv_get(KV_SETTLED, {}) or {}
+        st.pop(key, None)
+        db.kv_set(KV_SETTLED, st)
+        return None
+    return e.get("qid")
+
+
+def tick_guard_s() -> float:
+    """Questions for one project created this close together belong to one tick: never two."""
+    v = cfg("one_question_seconds")
+    if v is None:
+        v = 0.5 * 60 * float(config.get("proactive.tick_minutes") or 10)
+    return float(v)
+
+
 # ---------------------------------------------------------------- acting
 def create_question(worker_id: str, text: str, key: str, bot=None, kind: str = "") -> str:
     """A pending question to the owner on behalf of the agent (shown in the app and relayed once); the owner's
-    answer resumes the agent (answered_questions). One per project: a question still pending is reused."""
+    answer resumes the agent (answered_questions). One per project: a question still pending is reused, a
+    question already created for the project this tick is reused, and the same (or a near-identical) question
+    answered within limbo.repeat_window_hours is reused under its old id: its answer goes to the agent only if
+    that agent didn't get it yet (otherwise nothing is sent and nothing restarts)."""
     old = pending_question(key)
     if old:
         return old
+    now = time.time()
+    guard = tick_guard_s()
+    if guard > 0:
+        same_tick = _project_questions(key, now - guard)
+        if same_tick:
+            qid = same_tick[0]["id"]
+            log.info("limbo: %s already has question %s from this tick; not asking a second one", key, qid)
+            db.audit("aetheris", "question_same_tick", f"{key}: {qid} reused for: {text[:200]}")
+            return qid
+    prev = recent_answer(key, text, now)
+    if prev is not None:
+        qid = prev["id"]
+        if delivered(worker_id, qid, prev["question"] or "", now):
+            settle(key, qid, worker_id, now)
+            db.audit("aetheris", "question_repeat_suppressed",
+                     f"{key}: same as {qid} (answered, already given to {worker_id}): {text[:200]}")
+        else:
+            # answered, but this agent never got it (e.g. a newer agent): give it the earlier answer, once
+            qs = db.kv_get(KV_QUESTIONS, {}) or {}
+            qs[qid] = {"key": key, "wid": worker_id, "kind": kind, "repeat": True}
+            db.kv_set(KV_QUESTIONS, qs)
+            db.audit("aetheris", "question_repeat_reused",
+                     f"{key}: same as {qid} (answered); its answer goes to {worker_id}: {text[:200]}")
+        log.info("limbo: %s asked again what %s already answered; not asked anew", key, qid)
+        return qid
     import asyncio
     import json
     import secrets
     from . import api
     qid = "q" + secrets.token_hex(3)
     db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES(?,?,?,?,?,?,?)",
-          qid, worker_id, text, json.dumps([]), "normal", "pending", time.time())
+          qid, worker_id, text, json.dumps([]), "normal", "pending", now)
     try:
         api.hold_question_card(qid, {"qid": qid, "worker_id": worker_id, "project": key, "question": text,
                                             "options": [], "urgency": "normal"})
@@ -305,20 +479,33 @@ def create_question(worker_id: str, text: str, key: str, bot=None, kind: str = "
         except Exception:
             bot = None
     if bot is not None and hasattr(bot, "post_question"):
-        asyncio.create_task(bot.post_question(qid))
+        try:
+            asyncio.get_running_loop().create_task(bot.post_question(qid))
+        except RuntimeError:
+            log.info("limbo: no event loop; %s is relayed by the next question reminder", qid)
     qs = db.kv_get(KV_QUESTIONS, {}) or {}
     qs[qid] = {"key": key, "wid": worker_id, "kind": kind}
     db.kv_set(KV_QUESTIONS, qs)
+    asked = db.kv_get(KV_ASKED, {}) or {}
+    asked[qid] = {"key": key, "wid": worker_id, "kind": kind, "at": now}
+    db.kv_set(KV_ASKED, dict(list(asked.items())[-500:]))
     return qid
 
 
+def answered_by_owner(by) -> bool:
+    """answered_by: the owner (Discord, the app, older rows without it) vs Aetheris (triage, the brain)."""
+    return (by or "owner").strip().lower() == "owner"
+
+
 async def answered_questions(manager, a) -> None:
-    """The owner answered a question this rule raised: reopen the project and give the agent the answer."""
+    """A question this rule raised was answered (by the owner, or by triage from the owner's earlier answers):
+    reopen the project and give the agent the answer, once: an agent that already got the answer to the same
+    question within limbo.repeat_window_hours is neither sent it again nor restarted."""
     from . import proactive
     qs = db.kv_get(KV_QUESTIONS, {}) or {}
     changed = False
     for qid, q in list(qs.items()):
-        r = db.one("SELECT status, answer FROM questions WHERE id=?", qid)
+        r = db.one("SELECT status, answer, answered_by, question FROM questions WHERE id=?", qid)
         if r is None or r["status"] == "cancelled":
             qs.pop(qid)
             changed = True
@@ -328,29 +515,51 @@ async def answered_questions(manager, a) -> None:
         qs.pop(qid)
         changed = True
         ans = (r["answer"] or "").strip()
+        title = threads.title(q["key"])
         if ARCHIVE_ANSWER_RX.match(ans):
             # "archive it": do exactly that (it used to restart the agent just to be told to archive)
             proactive.mark_project(q["key"], "done", f"answered: {ans[:200]}", by="brain")
-            a.actions.append(f"{threads.title(q['key'])}: the answer was to archive it; archived")
+            a.actions.append(f"{title}: the answer was to archive it; archived")
             continue
         w = manager.get_or_load(q["wid"]) if hasattr(manager, "get_or_load") else manager.get(q["wid"])
         if w is None:
             continue
-        proactive.mark_project(q["key"], "active", "the owner answered its open items", by="owner")
+        now = time.time()
+        owner = answered_by_owner(r["answered_by"])
+        if delivered(w.id, qid, r["question"] or "", now, answer=ans, by_owner=owner):
+            # the same answer already reached this agent: sending it again restarted the agent for nothing
+            settle(q["key"], qid, w.id, now)
+            a.info.append(f"{title}: {qid} answered again what {w.id} already has the answer to; not resent")
+            db.audit("aetheris", "question_answer_not_resent", f"{q['key']}: {qid} -> {w.id}")
+            continue
+        who = config.OWNER if owner else config.NAME
+        proactive.mark_project(q["key"], "active", "the owner answered its open items" if owner else
+                               f"{config.NAME} answered its open items from the owner's earlier answer",
+                               by="owner" if owner else "brain")
         if q.get("kind") == "standby" and NOTHING_NEW_RX.search(ans):
             # "nothing new, keep it active, wait": acknowledged. Resuming the agent only made it answer DONE again,
             # which raised the same question again (a loop)
             st = _state()
-            st.setdefault(q["key"], {}).update(standby_ack=True, outcome="standby", at=time.time())
+            st.setdefault(q["key"], {}).update(standby_ack=True, outcome="standby", at=now)
             _save(st)
-            a.actions.append(f"{threads.title(q['key'])}: the owner said nothing new; it stays open quietly")
+            _note_delivered(q["key"], w.id, qid, r["question"] or "", now, ans)
+            a.actions.append(f"{title}: {'the owner' if owner else config.NAME} said nothing new; it stays open "
+                             "quietly")
             continue
+        if owner:
+            msg = f"({config.NAME}) {config.OWNER} answered your open items: {r['answer']}\n"
+        else:
+            # triage answered: never claim the owner did
+            msg = (f"({config.NAME}) {config.NAME} answered your open items from {config.OWNER}'s earlier answer "
+                   f"({config.OWNER} was not asked again): {r['answer']}\n")
         try:
-            await w.send(f"({config.NAME}) {config.OWNER} answered your open items: {r['answer']}\n"
-                         "Continue with that now; when the task is finished, reply with one line starting DONE:.")
-            a.actions.append(f"{threads.title(q['key'])}: {config.OWNER} answered its open items; resumed {w.id}")
+            await w.send(msg + "Continue with that now; when the task is finished, reply with one line starting "
+                               "DONE:.")
+            _note_delivered(q["key"], w.id, qid, r["question"] or "", now, ans)
+            a.actions.append(f"{title}: {who} answered its open items"
+                             + ("" if owner else f" (from {config.OWNER}'s earlier answer)") + f"; resumed {w.id}")
         except Exception as e:
-            a.alerts.append(f"{threads.title(q['key'])}: giving {w.id} the owner's answer failed: {e}"[:300])
+            a.alerts.append(f"{title}: giving {w.id} the answer failed: {e}"[:300])
     if changed:
         db.kv_set(KV_QUESTIONS, qs)
 

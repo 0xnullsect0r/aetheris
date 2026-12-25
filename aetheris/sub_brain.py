@@ -134,6 +134,23 @@ def _bare(name: str) -> str:
     return name.split("__", 2)[-1] if name.startswith("mcp__") else name
 
 
+_clients: dict = {}     # session key -> the ClaudeSDKClient of the turn running now (Stop kills its CLI)
+
+
+def kill_cli(sk: str) -> bool:
+    """Stop: SIGKILL the Claude Code CLI process of sk's running turn (the ssh wrapper execs ssh, so this is it).
+    -> True when a live process was killed."""
+    c = _clients.get(sk)
+    proc = getattr(getattr(c, "_transport", None), "_process", None)
+    if proc is None or getattr(proc, "returncode", 0) is not None:
+        return False
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _client_factory(options):
     from claude_agent_sdk import ClaudeSDKClient
     return ClaudeSDKClient(options=options)
@@ -308,31 +325,39 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         final = last
         return last
 
+    async def _guarded(client) -> None:
+        await run(client, first)
+        # the same guards as the API path, as follow-up messages in the same session
+        while sum(nudges.values()) < MAX_NUDGES:
+            if key == "main" and not owner_turn and final and nudges["echo"] < 1:
+                who = B.worker_echo(final)
+                if who:
+                    nudges["echo"] += 1
+                    db.audit("aetheris", "dm_echo_nudge", f"{key}: reply repeats {who} (subscription)")
+                    await run(client, B.ECHO_NUDGE.format(who=who))
+                    continue
+            if question and nudges["answer"] < 2 and not B.answered(said):
+                nudges["answer"] += 1
+                db.audit("aetheris", "answer_guard", f"{key}: unanswered {question!r}, sent back (subscription)")
+                await run(client, B.ANSWER_NUDGE.format(owner=config.OWNER, question=question))
+                continue
+            if config.get("behaviour.fact_check", True) and nudges["fact"] < 1:
+                claim = B.unsupported_claim(final, evidence)
+                if claim:
+                    nudges["fact"] += 1
+                    db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back (subscription)")
+                    await run(client, B.FACT_CHECK_NUDGE.format(claim=claim))
+                    continue
+            break
+
     try:
         async with _client_factory(opts) as client:
-            await run(client, first)
-            # the same guards as the API path, as follow-up messages in the same session
-            while sum(nudges.values()) < MAX_NUDGES:
-                if key == "main" and not owner_turn and final and nudges["echo"] < 1:
-                    who = B.worker_echo(final)
-                    if who:
-                        nudges["echo"] += 1
-                        db.audit("aetheris", "dm_echo_nudge", f"{key}: reply repeats {who} (subscription)")
-                        await run(client, B.ECHO_NUDGE.format(who=who))
-                        continue
-                if question and nudges["answer"] < 2 and not B.answered(said):
-                    nudges["answer"] += 1
-                    db.audit("aetheris", "answer_guard", f"{key}: unanswered {question!r}, sent back (subscription)")
-                    await run(client, B.ANSWER_NUDGE.format(owner=config.OWNER, question=question))
-                    continue
-                if config.get("behaviour.fact_check", True) and nudges["fact"] < 1:
-                    claim = B.unsupported_claim(final, evidence)
-                    if claim:
-                        nudges["fact"] += 1
-                        db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back (subscription)")
-                        await run(client, B.FACT_CHECK_NUDGE.format(claim=claim))
-                        continue
-                break
+            _clients[sk] = client
+            try:
+                await _guarded(client)
+            finally:
+                if _clients.get(sk) is client:
+                    _clients.pop(sk, None)
     except Unavailable:
         raise
     except Exception as e:   # CLI missing, connection errors: the API path takes over

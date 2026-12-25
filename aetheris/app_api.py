@@ -59,7 +59,7 @@ def project_worker(project: str):
     off from us by a restart but working, e.g. a builder while the project's canonical record is its suspended
     planner); else its canonical open worker. -> Worker | None."""
     from . import bgprobe
-    from .workers import canonical_row, manager
+    from .workers import manager, resumable_row
     key = threads.canonical(project)
     busy = [w for w in manager.workers.values() if w.busy and threads.canonical(w.project) == key]
     if busy:
@@ -70,7 +70,7 @@ def project_worker(project: str):
         w = manager.get_or_load(live[-1]["id"])
         if w is not None:
             return w
-    r = canonical_row(rows)
+    r = resumable_row(rows)   # the canonical open one, or the agent the owner hard-stopped (resumes on a message)
     return manager.get_or_load(r["id"]) if r else None
 
 
@@ -568,17 +568,30 @@ def add_routes(app: web.Application, bot) -> None:
             with app_hub.origin("silent"), hold.owner_override():
                 out = await bot.resume_project(p)
         else:
-            w = project_worker(p)
+            # the square Stop ("stop", or "interrupt" from older app builds): a HARD kill of this one agent, its
+            # process tree here and on the worker host (control.kill_agent). Status flips to stopped at once; the
+            # host half runs at most control.HOST_WAIT_S before the response, then in the background. Other agents
+            # are untouched. The owner's next message to it resumes the same session.
+            from . import control
+            from .workers import manager
+            wid = (d or {}).get("worker_id")
+            if wid:
+                w = manager.get_or_load(str(wid))
+                if w is None or threads.canonical(w.project) != threads.canonical(p):
+                    return err(404, "no such worker in this project")
+            else:
+                w = project_worker(p)
             if w is None:
                 return err(409, "no worker in this project")
-            if action == "interrupt":
-                if not (w.busy or w.proc_alive()):
-                    return err(409, "the worker is not running")
-                await w.interrupt()
-                out = f"interrupted {w.id}; the session resumes with the next message"
-            else:
-                from . import control
-                out = await control.stop_agent(w, "owner")   # ends the agent on its host too, not just our link
+            k = await control.kill_agent(w, "owner")
+            out = (f"{w.id} stopped (hard kill); your next message to it resumes its session"
+                   + ("" if k["host"] == "killed" else
+                      " (the kill on the worker host is still finishing)" if k["host"] == "pending" else
+                      f" (the kill on the worker host reported {k['host']})"))
+            hub.emit(t, "notice", {"text": out, "level": "warn"})
+            db.audit("app", f"control:{action}", f"{p}: {out[:300]}")
+            app_hub.threads_changed()
+            return web.json_response({"ok": True, "text": out, "action": action, **k})
         db.audit("app", f"control:{action}", f"{p}: {str(out)[:300]}")
         app_hub.threads_changed()
         return web.json_response({"ok": True, "text": out})
@@ -596,10 +609,13 @@ def add_routes(app: web.Application, bot) -> None:
         if action not in ("stop", "resume"):
             return err(422, "action must be stop or resume")
         reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
-        if action == "stop":
-            st = hold.set_hold("owner", reason or "Stop pressed in the app")
-            hub.emit("main", "notice", {"text": f"{config.NAME} is on hold: nothing starts, resumes or is sent until "
-                                                "you press Resume.", "level": "warn"})
+        if action == "stop":   # a HARD kill of the orchestrator's running turn (control.stop_aetheris)
+            from . import control
+            from .brain import brain
+            r = await control.stop_aetheris(brain, "owner", reason or "Stop pressed in the app")
+            hub.emit("main", "notice", {"text": r["text"], "level": "warn"})
+            return web.json_response({"ok": True, "hold": hold.state(),
+                                      "killed": r["killed"], "tools": r["tools"], "dropped": r["dropped"]})
         else:
             st = hold.clear("owner", "Resume pressed in the app")
             hub.emit("main", "notice", {"text": f"Hold cleared: {config.NAME} works normally again.", "level": "info"})
@@ -614,6 +630,42 @@ def add_routes(app: web.Application, bot) -> None:
             return web.json_response({"error": r["text"], "would_stop": r["would_stop"]}, status=409)
         hub.emit("main", "notice", {"text": r["text"], "level": "warn"})
         return web.json_response(r)
+
+    async def hosts_route(_req: web.Request):
+        """The worker hosts: id, label, live agents / cap, and which agents run where (aetheris.placement)."""
+        from . import placement
+        from .workers import manager
+        hs = []
+        for h in placement.hosts().values():
+            if h.enabled:
+                hs.append({"id": h.id, "label": h.label, "default": h.default, "max_agents": h.max_agents,
+                           "live": placement.live_on(manager, h.id), "auto": h.auto,
+                           "agents": [w.id for w in list(manager.workers.values()) if placement.host_id(w) == h.id
+                                      and w.status not in ("stopped", "gone")]})
+        return web.json_response({"mode": placement.mode(), "hosts": hs})
+
+    async def move_agent(req: web.Request):
+        """Move a project's agent to another worker host. body {host, worker_id?, sync_tree?: bool}. 200 with the
+        result when it moved; 409 when refused (nothing changed) or failed and undone."""
+        from . import placement
+        from .workers import manager
+        t = _thread(req)
+        if not t or t == "main":
+            return err(404, "unknown project thread")
+        d = await body(req) or {}
+        if not isinstance(d.get("host"), str) or not d["host"].strip():
+            return err(422, "host required")
+        p = t[8:]
+        wid = d.get("worker_id")
+        w = manager.get_or_load(str(wid)) if wid else project_worker(p)
+        if w is None or threads.canonical(w.project) != threads.canonical(p):
+            return err(404, "no such worker in this project")
+        r = await placement.move_agent(w, d["host"].strip(), sync_tree=d.get("sync_tree") is True, by="owner")
+        hub.emit(t, "notice", {"text": r.text, "level": "info" if r.ok else "warn"})
+        app_hub.threads_changed()
+        return web.json_response({"ok": r.ok, "text": r.text, "mode": r.mode, "src": r.src, "dst": r.dst,
+                                  "refused": r.refused, "rolled_back": r.rolled_back, "backups": r.backups},
+                                 status=200 if r.ok else 409)
 
     async def control_read_now(req: web.Request):
         from . import inbox
@@ -856,7 +908,8 @@ def add_routes(app: web.Application, bot) -> None:
         web.get(P + "/devices", devices_online), web.post(P + "/stt", stt),
         web.get(P + "/attachments/{aid}", download),
         web.get(P + "/control", control_state), web.post(P + "/control/hold", control_hold),
-        web.post(P + "/control/stop-agents", control_stop_agents), web.post(P + "/control/read-now", control_read_now)])
+        web.post(P + "/control/stop-agents", control_stop_agents), web.post(P + "/control/read-now", control_read_now),
+        web.get(P + "/hosts", hosts_route), web.post(P + "/threads/{tid}/move", move_agent)])
     from . import groups_api
     groups_api.add_routes(app, bot)
 

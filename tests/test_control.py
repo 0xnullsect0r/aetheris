@@ -38,17 +38,17 @@ class FakeProc:
 class FW(Worker):
     async def runner(self, op, timeout=40):
         CALLS.append(("runner", self.id, op))
-        return {}
+        return {"killed": [], "alive": False} if op == "kill" else {}
 
 
 class HangW(FW):
-    async def halt(self, why):
-        CALLS.append(("halt-hang", self.id))
+    async def kill_on_host(self):
+        CALLS.append(("host-hang", self.id))
         await asyncio.sleep(10)
 
 
 class BoomW(FW):
-    async def halt(self, why):
+    async def kill_on_host(self):
         raise RuntimeError("host down")
 
 
@@ -59,7 +59,8 @@ class FakeBot:
 
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
-    config.APP_TOKEN, config.API_TOKEN = APP, WRK
+    monkeypatch.setattr(config, "APP_TOKEN", APP)   # restored afterwards: an app token left set changes how
+    monkeypatch.setattr(config, "API_TOKEN", WRK)   # later test files route notices (app_hub.enabled)
     for t in ("app_events", "workers", "questions"):
         db.ex(f"DELETE FROM {t}")
     db.kv_set("project_state", {})
@@ -75,8 +76,14 @@ def fresh(monkeypatch):
         CALLS.append(("sh", cmd))
         return 0, ""
     monkeypatch.setattr(host, "sh", fake_sh)
+    db.kv_set("owner_stopped", {})
     yield
     manager.workers.clear()
+    db.kv_set(hold.KV, {})              # never leak a Stop/hold or an owner stop into the next test file
+    db.kv_set("owner_stopped", {})
+    db.ex("DELETE FROM workers")
+    db.ex("DELETE FROM questions")
+    db.kv_set("project_state", {})
 
 
 SESS = "0123abcd-4567-89ef-0123-456789abcdef"
@@ -120,29 +127,33 @@ def test_live_agents_counts_busy_proc_and_relaying_only():
     assert {w.id for w in control.live_agents(manager)} == {a.id, b.id, c.id}
 
 
-def test_stop_agent_halts_on_host_and_marks_stopped():
+def test_stop_agent_hard_kills_on_host_and_marks_stopped():
     w = add("wa", "Alpha", busy=True, proc=True)
     p = w.proc
     out = run(control.stop_agent(w, "owner"))
     assert out == "wa (Alpha) stopped"
-    assert ("runner", "wa", "stop") in CALLS                        # detached agent ended on its host
-    assert any(c[0] == "sh" and SESS in c[1] for c in CALLS)         # its session reaped there
-    assert p.terminated and not w.busy
-    assert w.status == "stopped"                                     # not halt's 'suspended'
+    assert ("runner", "wa", "kill") in CALLS                        # detached agent's tree SIGKILLed on its host
+    assert ("runner", "wa", "stop") not in CALLS                    # (no TERM-and-wait stop when kill works)
+    reap = [c[1] for c in CALLS if c[0] == "sh" and SESS in c[1]]
+    assert reap and "kill -9" in reap[0] and "pgrep -P" in reap[0]  # its session reaped there, whole tree, KILL
+    assert p.killed and not p.terminated and not w.busy             # SIGKILL here, not terminate()
+    assert w.status == "stopped"
     assert db.kv_get("last_deliberate_stop")
-    assert audits("agent_stop") and "wa (Alpha)" in audits("agent_stop")[-1]
+    assert "wa" in db.kv_get("owner_stopped")
+    assert audits("agent_stop") and "wa (Alpha): hard kill" in audits("agent_stop")[-1]
 
 
-def test_stop_agent_halt_timeout_or_error_still_stops():
+def test_stop_agent_host_hang_or_error_still_stops_at_once():
     w = add("wh", "Hang", cls=HangW, proc=True)
     t0 = time.time()
     out = run(control.stop_agent(w, "owner", timeout=0.2))
     assert time.time() - t0 < 3 and out.endswith("stopped")
     assert w.proc.killed and w.status == "stopped"
-    assert "TimeoutError" in audits("agent_stop_error")[-1]
+    assert "host pending" in audits("agent_stop")[-1]
     w2 = add("wx", "Boom", cls=BoomW, proc=True)
-    run(control.stop_agent(w2, "aetheris"))
+    r = run(control.kill_agent(w2, "aetheris"))
     assert w2.proc.killed and w2.status == "stopped" and "host down" in audits("agent_stop_error")[-1]
+    assert r["host"].startswith("error") and r["status"] == "stopped"
 
 
 def test_stop_all_warns_over_bulk_limit_then_stops_with_confirm():
@@ -250,22 +261,288 @@ def test_app_read_now(monkeypatch):
     with_client(go)
 
 
-def test_thread_control_stop_uses_stop_agent(monkeypatch):
+def test_thread_control_stop_uses_kill_agent(monkeypatch):
     w = add("wa", "TestProject", busy=True, proc=True)
     called = []
-    real = control.stop_agent
+    real = control.kill_agent
 
-    async def spy(w_, by="owner", timeout=60):
+    async def spy(w_, by="owner", wait=8):
         called.append((w_.id, by))
-        return await real(w_, by, timeout)
-    monkeypatch.setattr(control, "stop_agent", spy)
+        return await real(w_, by, wait)
+    monkeypatch.setattr(control, "kill_agent", spy)
 
     async def go(c):
         r = await c.post("/app/v1/threads/project%3Atestproject/control", json={"action": "stop"}, headers=H)
         d = await r.json()
-        assert r.status == 200 and d["text"] == "wa (TestProject) stopped"
+        assert r.status == 200 and d["status"] == "stopped" and d["worker"] == "wa" and d["host"] == "killed"
     with_client(go)
-    assert called == [("wa", "owner")] and w.status == "stopped" and ("runner", "wa", "stop") in CALLS
+    assert called == [("wa", "owner")] and w.status == "stopped" and ("runner", "wa", "kill") in CALLS
+
+
+# ---------- the app's square Stop: a HARD kill of one agent, resumed by the owner's next message ----------
+
+def _sess(w, sid):
+    db.ex("UPDATE workers SET session_id=? WHERE id=?", sid, w.id)
+    w.session_id = sid
+
+
+def _alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def test_kill_agent_sigkills_the_real_local_process_tree():
+    """Our own process and every process under it die by SIGKILL (a TERM-ignoring child included), not by
+    terminate() or an SDK interrupt that keeps the process."""
+    from aetheris import safe_kill
+    w = add("wt", "Tree", busy=True)
+
+    async def go():
+        w.proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", "trap '' TERM; (trap '' TERM; sleep 300; true) & sleep 300 & wait",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        for _ in range(100):
+            pids = safe_kill.tree(w.proc.pid)
+            if len(pids) >= 4:
+                break
+            await asyncio.sleep(0.05)
+        assert len(pids) >= 4, pids                    # bash, the subshell, its sleep, the other sleep
+        r = await control.kill_agent(w, "owner")
+        assert w.status == "stopped" and not w.busy and r["status"] == "stopped"
+        assert set(pids) <= set(r["local_killed"])
+        assert await asyncio.wait_for(w.proc.wait(), 5) == -9          # SIGKILL, not SIGTERM
+        for _ in range(100):
+            if not any(_alive(p) for p in pids):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError(f"still alive: {pids}")
+    run(go())
+
+
+def test_app_square_stop_and_interrupt_kill_only_that_agent():
+    a = add("wa", "TestProject", busy=True, proc=True)
+    b = add("wb", "Other", busy=True, proc=True)
+    _sess(b, "feedbeef-0000-1111-2222-333344445555")
+    c = add("wc", "TestProject", proc=True)
+    _sess(c, "c0ffee00-0000-1111-2222-333344445555")
+    P = "/app/v1/threads/project%3Atestproject/control"
+
+    async def go(cl):
+        t0 = time.time()
+        r = await cl.post(P, json={"action": "interrupt"}, headers=H)     # the square button (older builds)
+        d = await r.json()
+        assert time.time() - t0 < 10
+        assert r.status == 200 and d["ok"] and d["worker"] == "wa" and d["status"] == "stopped"
+        assert d["action"] == "interrupt" and d["host"] == "killed" and "resumes" in d["text"]
+        r = await cl.post(P, json={"action": "stop", "worker_id": "wb"}, headers=H)   # another project's agent
+        assert r.status == 404
+        r = await cl.post(P, json={"action": "stop", "worker_id": "wc"}, headers=H)
+        assert r.status == 200 and (await r.json())["worker"] == "wc"
+        # pressing it again on an already stopped agent is harmless (never a 409 "not running")
+        assert (await cl.post(P, json={"action": "interrupt", "worker_id": "wa"}, headers=H)).status == 200
+    with_client(go)
+    assert a.proc.killed and not a.proc.terminated and a.status == "stopped" and not a.busy
+    assert c.proc.killed and c.status == "stopped"
+    assert ("runner", "wa", "kill") in CALLS and ("runner", "wc", "kill") in CALLS
+    # the other agent is untouched: process, status, busy, no host command for it
+    assert not b.proc.killed and not b.proc.terminated and b.busy and b.status == "idle"
+    assert not any(x[:2] == ("runner", "wb") for x in CALLS)
+    assert not any(x[0] == "sh" and "feedbeef" in x[1] for x in CALLS)
+    assert "wb" not in (db.kv_get("owner_stopped") or {})
+    assert any("control:interrupt" == r["action"] for r in db.q("SELECT action FROM audit WHERE actor='app'"))
+
+
+class StartW(FW):
+    """ensure_running's start replaced: records the argv it would run (the real _cmd) and gives a pipe."""
+    def detached(self):
+        return False
+
+    async def _start(self):
+        CALLS.append(("start", self.id, self._cmd()))
+        self.proc = FakeProc()
+        self.proc.stdin = type("S", (), {"write": lambda s_, b_: CALLS.append(("stdin", b_)),
+                                          "drain": lambda s_: asyncio.sleep(0)})()
+        self.set_status("idle")
+
+
+def test_next_owner_message_resumes_the_same_session(monkeypatch):
+    from aetheris import app_api
+    w = add("wa", "TestProject", cls=StartW, busy=True, proc=True)
+    run(control.kill_agent(w, "owner"))
+    assert w.status == "stopped"
+    # found again for the owner's message (app thread, Discord thread), even after a restart dropped it from memory
+    assert app_api.project_worker("TestProject") is w
+    manager.workers.clear()
+    w2 = app_api.project_worker("TestProject")
+    assert w2 is not None and w2.id == "wa" and w2.session_id == SESS
+    w2.__class__ = StartW
+    db.ex("UPDATE workers SET thread_id=42 WHERE id='wa'")
+    assert manager.by_thread(42) is w2                          # a Discord thread message finds it too
+    assert run(app_api.to_project(FakeBot(), "TestProject", "carry on", "agent")) == "sent"
+    start = [x for x in CALLS if x[0] == "start"]
+    assert start and start[-1][1] == "wa"
+    argv = start[-1][2]
+    assert argv[argv.index("--resume") + 1] == SESS and "--session-id" not in argv   # the SAME session, resumed
+    assert w2.status == "running" and w2.busy
+    assert "wa" not in (db.kv_get("owner_stopped") or {})       # the hold of the stop ends with that message
+    assert any(x[0] == "stdin" and b"carry on" in x[1] for x in CALLS)
+
+
+def test_stopped_agent_is_not_restarted_or_asked_about_by_the_loop():
+    from aetheris import proactive
+    w = add("wa", "TestProject", busy=True, proc=True)
+    run(control.kill_agent(w, "owner"))
+    db.ex("UPDATE workers SET last_result='working on it, next step: tests' WHERE id='wa'")
+    proactive.mark_project("TestProject", "active", "", by="brain")
+    CALLS.clear()
+
+    async def pc():
+        return {"ok": True, "load": 1, "cpus": 8, "top": "", "sessions": set()}
+
+    async def ph(h):
+        return True
+
+    async def pv():
+        return []
+    a = run(proactive.audit(manager, act=True, probe_worker_host_fn=pc, probe_host_fn=ph, pass_health_fn=pv))
+    assert w.status == "stopped" and not w.busy and not w.proc_alive()
+    assert not any(x[0] in ("start", "runner") for x in CALLS)
+    assert not db.q("SELECT id FROM questions WHERE worker_id='wa'")
+    assert any("stopped by the owner" in x for x in a.info), a.info
+
+
+# ---------- reap_cmd: the session's whole process tree on a host ----------
+
+REAP_SID = "0123abcd-dead-beef-0000-1111" + "%08x" % (os.getpid() & 0xffffffff)
+
+
+def _fake_claude(tmp_path, script, sid, env=None):
+    """A process named exactly `claude` (comm) with the session id in its argv, running a bash script."""
+    import subprocess
+    fake = tmp_path / "claude"
+    if not fake.exists():
+        os.symlink("/usr/bin/bash", fake)
+    return subprocess.Popen([str(fake), "-c", script, sid], env=env)
+
+
+def _pids_under(pid, want, timeout=5):
+    from aetheris import safe_kill
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        pids = safe_kill.tree(pid)
+        if len(pids) >= want:
+            return pids
+        time.sleep(0.05)
+    raise AssertionError(f"tree of {pid} never reached {want}: {safe_kill.tree(pid)}")
+
+
+def _all_dead(pids, timeout=8):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if not any(_alive(p) for p in pids):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize("hard", [True, False])
+def test_reap_cmd_kills_the_whole_tree_and_escaped_processes(tmp_path, hard):
+    """The verifier's case: reaping a session left its tool shells and the browser it launched running
+    (re-parented to init). Now the whole tree goes (collected before the kill; TERM-ignoring children too), plus
+    a daemonized process that only carries the agent's AETHERIS_WORKER_ID; nothing of another session, and
+    never the caller."""
+    import subprocess
+    from aetheris.workers import reap_cmd
+    wid = "wreap" + "%x" % os.getpid()
+    tree_ = "trap '' TERM; (trap '' TERM; sleep 300; true) & sleep 300 & wait"
+    victim = _fake_claude(tmp_path, tree_, REAP_SID)
+    other = _fake_claude(tmp_path, "sleep 300; true", "ffffffff-0000-1111-2222-333344445555")
+    escaped = subprocess.Popen(["bash", "-c", "trap '' TERM; sleep 300; true"], start_new_session=True,
+                               env={**os.environ, "AETHERIS_WORKER_ID": wid})   # a daemonized "browser"
+    try:
+        pids = _pids_under(victim.pid, 4)
+        esc = _pids_under(escaped.pid, 2)
+        assert reap_cmd("x;") == "true" and "AETHERIS_WORKER_ID" not in reap_cmd(REAP_SID)
+        t0 = time.time()
+        r = subprocess.run(["bash", "-c", reap_cmd(REAP_SID, hard=hard, wid=wid)], timeout=30,
+                           capture_output=True, text=True)
+        assert r.returncode == 0
+        assert _all_dead(pids + esc), [p for p in pids + esc if _alive(p)]
+        assert victim.wait(5) == -9 if hard else victim.wait(5) is not None
+        if hard:
+            assert time.time() - t0 < 4 and "aetheris-reap -9" in r.stderr
+        assert other.poll() is None                     # another session: untouched
+    finally:
+        for p in (victim, other, escaped):
+            try:
+                p.kill()
+                p.wait(2)
+            except Exception:
+                pass
+
+
+# ---------- a Stop/hold pressed while an agent is being started ----------
+
+def test_hold_pressed_during_the_capacity_wait_blocks_the_start(monkeypatch):
+    w = add("wa", "TestProject", cls=StartW, status="suspended")
+    released = []
+
+    async def wait(w_):
+        w_._capacity_reserved = True
+        hold.set_hold("owner", "Stop pressed", until_owner=True)    # pressed while it waits for a wave slot
+    monkeypatch.setattr(manager, "capacity_wait", wait)
+    real_release = manager.release
+    monkeypatch.setattr(manager, "release", lambda w_: (released.append(w_.id), real_release(w_)))
+    with pytest.raises(hold.Held):
+        run(w.ensure_running())
+    assert not [x for x in CALLS if x[0] == "start"] and released == ["wa"]
+    with hold.owner_override():                                      # the owner's own message still passes
+        run(w.ensure_running())
+    assert [x for x in CALLS if x[0] == "start"]
+
+
+def test_hard_stop_while_a_send_is_starting_wins(monkeypatch):
+    w = add("wa", "TestProject", cls=StartW, status="suspended")
+
+    async def wait(w_):
+        pass
+    monkeypatch.setattr(manager, "capacity_wait", wait)
+    real_start = StartW._start
+
+    async def start_and_get_stopped(self):
+        await real_start(self)
+        self.kill_now("owner")          # the owner's Stop lands right as the process came up
+        self.proc = FakeProc()          # (a process the start brought up after the kill)
+        self.set_status("idle")
+    monkeypatch.setattr(StartW, "_start", start_and_get_stopped)
+    with pytest.raises(hold.Held):
+        run(w.send("go"))
+    assert w.proc.killed and w.status == "stopped" and not w.busy
+    assert not any(x[0] == "stdin" for x in CALLS)                  # nothing was sent to it
+
+
+def test_hold_set_mid_tick_skips_every_act_phase():
+    from aetheris import proactive
+    w = add("wa", "TestProject", cls=StartW, status="exited")       # the loop would resume an exited agent
+    db.ex("UPDATE workers SET last_result='half way' WHERE id='wa'")
+    proactive.mark_project("TestProject", "active", "", by="brain")
+
+    async def pc():
+        hold.set_hold("owner", "Stop pressed", until_owner=True)    # pressed just after the tick began
+        return {"ok": True, "load": 1, "cpus": 8, "top": "", "sessions": set()}
+
+    async def ph(h):
+        return True
+
+    async def pv():
+        return []
+    a = run(proactive.audit(manager, act=True, probe_worker_host_fn=pc, probe_host_fn=ph, pass_health_fn=pv))
+    assert not [x for x in CALLS if x[0] in ("start", "stdin")] and w.status == "exited"
+    assert not db.q("SELECT id FROM questions WHERE worker_id='wa'") and not a.actions
 
 
 # ---------- the brain's tool ----------

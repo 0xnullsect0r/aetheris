@@ -21,6 +21,10 @@ from . import config, db
 log = logging.getLogger("aetheris.inbox")
 
 
+class Killed(Exception):
+    """The owner pressed Stop: the running turn was hard-killed; nothing more is sent for it."""
+
+
 class Preempted(Exception):
     """The turn was interrupted to answer the owner's messages first."""
 
@@ -110,6 +114,8 @@ async def submit(brain, key: str, text: str, where: str, on_progress=None, on_no
     q.append({"text": text, "where": where, "images": list(images or []), "fut": fut, "ts": time.time(),
               "on_progress": on_progress, "on_notice": on_notice, "auto_ack": auto_ack, "thread": thread})
     _ack(key, brain, n_before)
+    if hasattr(brain, "yield_precompact") and brain.yield_precompact(key):
+        db.audit("aetheris", "inbox_precompact_cut", f"{key}: compaction cut for the owner's message")
     running = brain.turn_tasks.get(key) if hasattr(brain, "turn_tasks") else None
     if running and not running.get("owner") and config.get("inbox.preempt_background", True):
         brain.preempt(key, "the owner wrote")
@@ -120,6 +126,18 @@ async def submit(brain, key: str, text: str, where: str, on_progress=None, on_no
     if t is None or t.done():
         _drainers[key] = asyncio.get_running_loop().create_task(_drain(brain, key))
     return await fut
+
+
+def drop(key: str = "main") -> int:
+    """Stop: the queued (not yet read) owner messages are dropped; each one's caller sends nothing. -> count"""
+    q, _pending[key] = _pending.get(key) or [], []
+    for b in q:
+        if not b["fut"].done():
+            b["fut"].set_result("")
+    if q:
+        db.audit("owner", "inbox_dropped", f"{key}: {len(q)} queued message(s) dropped by Stop")
+    _update(key)
+    return len(q)
 
 
 def read_now(brain, key: str = "main") -> str:
@@ -161,6 +179,12 @@ async def _drain(brain, key: str) -> None:
             try:
                 reply = await brain.handle(key, text, where, last["on_progress"], last["on_notice"], last["auto_ack"],
                                            images or None, _app_thread=last["thread"], _owner_batch=True)
+            except Killed:
+                for b in batch:            # Stop: the batch is dropped, nothing is sent for it
+                    if not b["fut"].done():
+                        b["fut"].set_result("")
+                db.audit("owner", "inbox_killed", f"{key}: {len(batch)} message(s) dropped by Stop")
+                continue
             except Preempted:
                 carry = batch            # read again, together with whatever came in
                 db.audit("aetheris", "inbox_preempted", f"{key}: {len(batch)} message(s) re-read with the new ones")

@@ -86,6 +86,41 @@ def canonical_row(rows):
     return max(worked or started or rows, key=lambda r: r["created"] or 0)
 
 
+def resumable_row(rows):
+    """The record a message to this thread/project goes to: the canonical open one, unless the owner hard-stopped
+    an agent there after it was created (KV_OWNER_STOPPED): writing to it resumes that same session."""
+    r = canonical_row(rows)
+    marks = owner_stopped()
+    stopped = [x for x in rows if x["status"] == "stopped" and x["id"] in marks]
+    if not stopped:
+        return r
+    s = max(stopped, key=lambda x: marks[x["id"]].get("ts", 0))
+    if r is None or marks[s["id"]].get("ts", 0) > (r["created"] or 0):
+        return s
+    return r
+
+
+_BG_KILLS: set = set()   # host kills of a start the owner's Stop overtook (Worker.send)
+KV_OWNER_STOPPED = "owner_stopped"   # wid -> {"ts", "by"}: hard-stopped by the owner, resumes on the owner's message
+
+
+def owner_stopped() -> dict:
+    return db.kv_get(KV_OWNER_STOPPED, {}) or {}
+
+
+def mark_owner_stopped(wid: str, by: str) -> None:
+    m = owner_stopped()
+    m[wid] = {"ts": time.time(), "by": by}
+    db.kv_set(KV_OWNER_STOPPED, m)
+
+
+def clear_owner_stopped(wid: str) -> None:
+    m = owner_stopped()
+    if wid in m:
+        m.pop(wid)
+        db.kv_set(KV_OWNER_STOPPED, m)
+
+
 STEP_PERSIST_S = 15
 KV_RUNNER_POS = "runner_pos"   # worker id -> [generation, byte offset read] of its detached agent's output
 
@@ -150,6 +185,17 @@ class Worker:
         self.bg_waiting: list[str] = []   # background shells still running between turns (bgprobe)
         self.bg_checked = 0.0
         self._app: app_stream.WorkerStream | None = None   # the app's view of this worker (app_stream)
+
+    def wh(self) -> tuple[str, str]:
+        """(ssh target, Aetheris checkout) of the host this agent runs on (aetheris.placement; the default host =
+        config.WORKER_HOST / REMOTE_AETHERIS_DIR, which follow failover)."""
+        from . import placement
+        return placement.target_of(self)
+
+    def _on(self) -> dict:
+        """host.sh / host.argv kwargs for this agent's host: none on the default host (calls stay as they were)."""
+        from . import placement
+        return {} if placement.on_default(self) else {"target": self.wh()[0]}
 
     def _app_state(self) -> None:
         s = app_stream.worker_stream(self)
@@ -233,8 +279,8 @@ class Worker:
 
     # ---- process
     def _mcp_cfg_dict(self) -> dict:
-        if config.WORKER_HOST:
-            py, root = f"{config.REMOTE_AETHERIS_DIR}/.venv/bin/python", config.REMOTE_AETHERIS_DIR
+        if self.wh()[0]:
+            py, root = f"{self.wh()[1]}/.venv/bin/python", self.wh()[1]
         else:
             py, root = os.sys.executable, str(Path(__file__).resolve().parent.parent)
         feats = [f for f, on in (("ssh", config.enabled("ssh")), ("sunshine", config.enabled("sunshine"))) if on]
@@ -255,8 +301,8 @@ class Worker:
     def hook_settings(self, mcp_path: str) -> dict:
         """Claude Code settings for this worker's session (--settings): the PreToolUse guest-policy hook. It reads
         the API address and token from the worker's MCP config file, so no secret is on a command line."""
-        if config.WORKER_HOST:
-            py, root = f"{config.REMOTE_AETHERIS_DIR}/.venv/bin/python", config.REMOTE_AETHERIS_DIR
+        if self.wh()[0]:
+            py, root = f"{self.wh()[1]}/.venv/bin/python", self.wh()[1]
         else:
             py, root = os.sys.executable, str(Path(__file__).resolve().parent.parent)
         cmd = " ".join(shlex.quote(x) for x in (py, f"{root}/scripts/hooks/guest_policy.py", "--mcp-config",
@@ -267,7 +313,7 @@ class Worker:
     def _mcp_config(self) -> str:
         p = config.WORK / f"{self.id}-mcp.json"
         p.write_text(json.dumps(self._mcp_cfg_dict()))
-        if config.WORKER_HOST:
+        if self.wh()[0]:
             return f"/tmp/aetheris-{self.id}-mcp.json"  # written remotely in ensure_running
         return str(p)
 
@@ -277,7 +323,7 @@ class Worker:
             sysp = prompts.planner_prompt(plan_path)
         else:
             sysp = prompts.builder_prompt()
-        claude = "claude" if config.WORKER_HOST else config.CLAUDE_BIN
+        claude = "claude" if self.wh()[0] else config.CLAUDE_BIN
         from . import governor
         model = governor.builder_model(self.kind, self.project) or config.WORKER_MODEL   # cheaper when over pace
         mcp = self._mcp_config()
@@ -333,8 +379,8 @@ class Worker:
         return bool(config.get("workers.detached", True)) and backend() != "sdk"
 
     def _runner_py(self) -> tuple[str, str]:
-        if config.WORKER_HOST:
-            return f"{config.REMOTE_AETHERIS_DIR}/.venv/bin/python", config.REMOTE_AETHERIS_DIR
+        if self.wh()[0]:
+            return f"{self.wh()[1]}/.venv/bin/python", self.wh()[1]
         return os.sys.executable, str(Path(__file__).resolve().parent.parent)
 
     def _runner_pos(self) -> tuple[str, int]:
@@ -355,7 +401,7 @@ class Worker:
         from . import host
         py, root = self._runner_py()
         rc, out = await host.sh(f"PYTHONPATH={shlex.quote(root)} {shlex.quote(py)} -m aetheris.agent_runner {op} "
-                                f"{shlex.quote(self.id)}", timeout)
+                                f"{shlex.quote(self.id)}", timeout, **self._on())
         for line in reversed((out or "").splitlines()):
             try:
                 return json.loads(line)
@@ -373,12 +419,12 @@ class Worker:
         tail = [py, "-m", "aetheris.agent_runner", "attach", self.id, gen or "-", str(off)]
         if not attach_only:
             tail += ["--reap", self.session_id, "--"] + self._cmd()
-        if config.WORKER_HOST:
-            from . import failover
+        if self.wh()[0]:
+            from . import failover, placement
             cfg = json.dumps(self._mcp_cfg_dict())
             q = shlex.quote(self.cwd)
             mk = (f"{{ test -d {q} || {{ echo 'aetheris: this repo is not on the standby host' >&2; exit 3; }}; }}"
-                  if failover.on_standby() else f"mkdir -p {q}")
+                  if failover.on_standby() and placement.on_default(self) else f"mkdir -p {q}")
             pre = "" if attach_only else (f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
                                           f"/tmp/aetheris-{self.id}-mcp.json && cd {q} && ")
             remote = (pre + f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
@@ -387,7 +433,7 @@ class Worker:
             ka = int(config.get("workers.ssh_keepalive_s") or 15)
             kc = int(config.get("workers.ssh_keepalive_count") or 4)
             return (["ssh", "-o", "BatchMode=yes", "-o", f"ServerAliveInterval={ka}", "-o", f"ServerAliveCountMax={kc}",
-                     "-o", "ConnectTimeout=30", "-o", "TCPKeepAlive=yes", config.WORKER_HOST, remote], None)
+                     "-o", "ConnectTimeout=30", "-o", "TCPKeepAlive=yes", self.wh()[0], remote], None)
         Path(self.cwd).mkdir(parents=True, exist_ok=True)
         env["PYTHONPATH"] = root
         return tail, self.cwd
@@ -445,15 +491,30 @@ class Worker:
         self._save_pos(force=True)
 
     async def ensure_running(self):
+        r = self._reader
+        if getattr(self, "_ending", False) and r is not None and not r.done():
+            # a hard stop just killed the old process: let its reader see it die and finish its exit bookkeeping
+            # first (so the dead process is never written to, and its exit is never taken for the new one's)
+            await asyncio.wait({r}, timeout=5)
         if self.proc and self.proc.returncode is None:
             return
         if is_archived(self.project):     # second gate: nothing starts an archived project's agent
             raise Archived(f"{self.project} is archived: its agent can't run until the project is restored")
+        from . import placement
+        if placement.moving(self.id):     # its session and repo are being copied: no start on either host
+            raise RuntimeError(f"{self.id} is being moved to {placement.moving(self.id)}; try again in a minute")
         self._ending = False
         if self.detached() and await self.reattach():
             return   # its agent was still running on the host (a dropped link, our restart): attached again
+        kills = getattr(self, "_kills", 0)
         await manager.capacity_wait(self)
         try:
+            from . import hold
+            if getattr(self, "_kills", 0) != kills:
+                raise hold.Held(f"{self.project}'s agent ({self.id}) was stopped by the owner while it waited to start")
+            # the wait for capacity can be long: a Stop/hold pressed meanwhile wins (the owner's own message,
+            # under hold.owner_override, still passes)
+            hold.check(f"starting {self.project}'s agent ({self.id})")
             await self._start()
         finally:
             manager.release(self)
@@ -462,11 +523,11 @@ class Worker:
         self.stop_relay()
         env = self._env()
         if self.detached():
-            if config.WORKER_HOST:
-                from . import failover
-                if failover.on_standby():
+            if self.wh()[0]:
+                from . import failover, placement
+                if failover.on_standby() and placement.on_default(self):
                     q = shlex.quote(self.cwd)
-                    rc_, out_ = await failover.ssh(config.WORKER_HOST, f"test -d {q} && [ -n \"$(ls -A {q} 2>/dev/null)\" ] "
+                    rc_, out_ = await failover.ssh(self.wh()[0], f"test -d {q} && [ -n \"$(ls -A {q} 2>/dev/null)\" ] "
                                                                         "&& echo present || echo missing", 30)
                     if "missing" in (out_ or ""):
                         db.audit("aetheris", "worker_repo_missing", f"{self.id} ({self.project}): {self.cwd}")
@@ -487,18 +548,19 @@ class Worker:
         if backend() == "sdk" and await self._start_sdk():
             return
         self.backend = "cli"
-        if config.WORKER_HOST:
+        if self.wh()[0]:
             import shlex
             cfg = json.dumps(self._mcp_cfg_dict())
             # A Aetheris restart kills the ssh link but not the remote claude, which keeps working orphaned (its
             # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
             # survivor holding this session first.
-            from . import failover
-            if failover.on_standby():
+            from . import failover, placement
+            on_sb = failover.on_standby() and placement.on_default(self)
+            if on_sb:
                 # a repo that isn't on the standby (or is an empty directory there) can't run here: say so plainly
                 # instead of starting a process that exits rc=3 with nobody told
                 q = shlex.quote(self.cwd)
-                rc_, out_ = await failover.ssh(config.WORKER_HOST, f"test -d {q} && [ -n \"$(ls -A {q} 2>/dev/null)\" ] "
+                rc_, out_ = await failover.ssh(self.wh()[0], f"test -d {q} && [ -n \"$(ls -A {q} 2>/dev/null)\" ] "
                                                                     "&& echo present || echo missing", 30)
                 if "missing" in (out_ or ""):
                     db.audit("aetheris", "worker_repo_missing", f"{self.id} ({self.project}): {self.cwd}")
@@ -508,14 +570,14 @@ class Worker:
             # on the standby a missing directory means the repo was not copied there whole: never start a session
             # in an empty directory (it would look like the work is gone)
             mk = (f"{{ test -d {shlex.quote(self.cwd)} || {{ echo 'aetheris: this repo is not on the standby host' "
-                  f">&2; exit 3; }}; }}" if failover.on_standby() else f"mkdir -p {shlex.quote(self.cwd)}")
+                  f">&2; exit 3; }}; }}" if on_sb else f"mkdir -p {shlex.quote(self.cwd)}")
             remote = (f"{reap_cmd(self.session_id)}; "
                       f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
                       f"/tmp/aetheris-{self.id}-mcp.json && cd {shlex.quote(self.cwd)} && "
                       f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
                       f"AETHERIS_WORKER_ID={shlex.quote(self.id)} exec "
                       + " ".join(shlex.quote(c) for c in self._cmd()))
-            argv, run_cwd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", config.WORKER_HOST, remote], None
+            argv, run_cwd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", self.wh()[0], remote], None
         else:
             Path(self.cwd).mkdir(parents=True, exist_ok=True)
             argv, run_cwd = self._cmd(), self.cwd
@@ -536,9 +598,23 @@ class Worker:
                 raise RuntimeError("claude-agent-sdk is not installed")
             env = self._env()
             prefix = None
-            if config.WORKER_HOST:
+            if self.wh()[0]:
+                from . import failover, placement
                 q = shlex.quote(self.cwd)
-                prefix = (f"{reap_cmd(self.session_id)}; mkdir -p {q} && umask 077 && printf %s "
+                standby = failover.on_standby() and placement.on_default(self)
+                if standby:
+                    # same check as the CLI path: a repo missing (or empty) on the standby can't run there
+                    rc_, out_ = await failover.ssh(self.wh()[0], f"test -d {q} && [ -n \"$(ls -A {q} "
+                                                                  "2>/dev/null)\" ] && echo present || echo missing", 30)
+                    if "missing" in (out_ or ""):
+                        db.audit("aetheris", "worker_repo_missing", f"{self.id} ({self.project}): {self.cwd}")
+                        raise RepoMissing(f"{self.project}'s repo ({config.tilde(self.cwd)}) isn't on the standby "
+                                          f"host (missing or empty there), so its agent can't run until "
+                                          f"{config.WORKSTATION} is back (the work there is untouched)")
+                # never create an empty repo directory on the standby (it would look like the work is gone)
+                mk = (f"{{ test -d {q} || {{ echo 'aetheris: this repo is not on the standby host' >&2; exit 3; }}; }}"
+                      if standby else f"mkdir -p {q}")
+                prefix = (f"{reap_cmd(self.session_id)}; {mk} && umask 077 && printf %s "
                           f"{shlex.quote(json.dumps(self._mcp_cfg_dict()))} > /tmp/aetheris-{self.id}-mcp.json && "
                           f"cd {q} && PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
                           f"AETHERIS_WORKER_ID={shlex.quote(self.id)}")
@@ -551,8 +627,10 @@ class Worker:
                         if config.get("groups.hook", True) else None)
             opts = worker_sdk.options_for(self, model, sysp, self._mcp_cfg_dict()["mcpServers"], settings,
                                           self.started_once, worker_sdk.wrapper(self, prefix),
-                                          None if config.WORKER_HOST else self.cwd, env, app_hub.enabled())
+                                          None if self.wh()[0] else self.cwd, env, app_hub.enabled())
             self.proc = await worker_sdk.SDKProcess.start(opts)
+        except RepoMissing:
+            raise   # not an SDK problem: the CLI would hit the same missing repo, so no fallback
         except Exception as e:
             db.audit("aetheris", "worker_sdk_fallback", f"{self.id}: {type(e).__name__}: {e}"[:300])
             log.warning("worker %s: Agent SDK start failed (%s); using the CLI", self.id, e)
@@ -595,7 +673,18 @@ class Worker:
         if queued:  # tasks parked while this worker was busy elsewhere (e.g. an orphaned session) ride along
             text += "\n\n" + "\n\n".join(f"({config.NAME}) Additional task queued for you while you were busy, "
                                          f"do it after the above:\n{q}" for q in queued)
+        kills = getattr(self, "_kills", 0)
         await self.ensure_running()
+        hold.check(f"sending {self.project}'s agent ({self.id}) a turn")   # a Stop pressed while it started
+        if getattr(self, "_kills", 0) != kills:
+            # hard-stopped by the owner while this send was starting it: the Stop wins (never undone by a start
+            # that was already in flight); the owner's next message resumes it
+            if self.proc_alive() or self.status != "stopped":   # a process started after the kill: it dies too
+                self.kill_now((owner_stopped().get(self.id) or {}).get("by", "owner"))
+                t = asyncio.ensure_future(self.kill_on_host())
+                _BG_KILLS.add(t)
+                t.add_done_callback(_BG_KILLS.discard)
+            raise hold.Held(f"{self.project}'s agent ({self.id}) was stopped by the owner while it was starting")
         content = [{"type": "text", "text": text}] if text.strip() else []
         if images:
             from . import attachments
@@ -612,6 +701,7 @@ class Worker:
         await self.proc.stdin.drain()
         self.busy = True
         self.set_status("running")
+        clear_owner_stopped(self.id)   # resumed (an owner hard stop holds only until someone writes to it)
         db.audit("aetheris", "worker_send", f"{self.id}: {text[:300]}")
 
     async def _end_detached(self) -> None:
@@ -671,12 +761,65 @@ class Worker:
                 pass
         self.busy = False
         try:
-            await host.sh(reap_cmd(self.session_id), 30)
+            await host.sh(reap_cmd(self.session_id, wid=self.id), 30, **self._on())
         except Exception:
             log.exception("worker %s: reaping its session on the host failed", self.id)
         self.set_status("suspended")
         self._app_state()
         db.audit("aetheris", "worker_halt", f"{self.id} ({self.project}): {why}"[:300])
+
+    def kill_now(self, by: str = "owner") -> list[int]:
+        """The owner's hard Stop, local half (synchronous, instant): status 'stopped' at once (marked owner-stopped:
+        only the owner's next message resumes the same session; the proactive loop, limbo and failover never
+        restart a stopped agent), busy off, the session-log relay ended, and our own process plus every process
+        under it SIGKILLed (no TERM wait, no SDK interrupt that keeps the process). The host half is
+        kill_on_host. -> pids killed here."""
+        from . import safe_kill
+        self._ending = True        # the reader's exit path: no quick restart, no crash event, no relink
+        self._kills = getattr(self, "_kills", 0) + 1   # a send that was starting it meanwhile gives up (send)
+        app = app_stream.worker_stream(self)
+        if app:
+            app.interrupted = True
+        was_busy, self.busy = self.busy, False
+        self.set_status("stopped")
+        mark_owner_stopped(self.id, by)
+        db.kv_set("last_deliberate_stop", time.time())
+        self.stop_relay()
+        killed: list[int] = []
+        p = self.proc
+        if p is not None and p.returncode is None:
+            pid = getattr(p, "pid", None)
+            if isinstance(pid, int) and pid > 1:
+                try:
+                    killed = safe_kill.kill_tree(pid)
+                except Exception:
+                    log.exception("worker %s: killing its process tree failed", self.id)
+            try:
+                p.kill()
+            except (ProcessLookupError, OSError):
+                pass
+        if was_busy:
+            try:
+                from . import groups
+                groups.on_worker_exit(self)   # a room turn cut off: the room is told
+            except Exception:
+                log.exception("room turn exit of %s", self.id)
+        self._app_state()
+        return killed
+
+    async def kill_on_host(self) -> dict:
+        """The owner's hard Stop, host half: SIGKILL the detached agent's whole tree on the worker host
+        (agent_runner kill), then SIGKILL every claude process still holding this session there, with all its
+        children (reap_cmd hard). -> {"runner": runner JSON, "reap": shell output}."""
+        from . import host
+        res: dict = {}
+        if self.detached() or getattr(self, "_via_runner", False):
+            res["runner"] = await self.runner("kill", 30)
+            if "killed" not in (res["runner"] or {}):   # an older checkout on the host without `kill`
+                res["runner"] = await self.runner("stop", 40)
+        rc, out = await host.sh(reap_cmd(self.session_id, hard=True, wid=self.id), 30, **self._on())
+        res["reap"] = (out or "").strip()[-300:]
+        return res
 
     async def interrupt(self):
         """Hard stop of the current turn; the session can be resumed with the next message."""
@@ -777,7 +920,8 @@ class Worker:
         from . import host
         if not re.fullmatch(r"[0-9a-f-]{36}", self.session_id or ""):
             return None
-        rc, out = await host.sh(f"ls -t ~/.claude/projects/*/{self.session_id}.jsonl 2>/dev/null | head -1", 20)
+        rc, out = await host.sh(f"ls -t ~/.claude/projects/*/{self.session_id}.jsonl 2>/dev/null | head -1", 20,
+                                **self._on())
         out = out.strip()
         return out if rc == 0 and out.endswith(".jsonl") else None
 
@@ -792,7 +936,7 @@ class Worker:
             return "no session log"
         r = db.one("SELECT last_activity FROM workers WHERE id=?", self.id)
         since = (r["last_activity"] if r and r["last_activity"] else 0) or 0
-        rc, out = await host.sh(f"tail -n {int(catchup_lines)} {shlex.quote(path)}", 60)
+        rc, out = await host.sh(f"tail -n {int(catchup_lines)} {shlex.quote(path)}", 60, **self._on())
         new = [e for e in (_jsonl(ln) for ln in out.splitlines()) if e and _ts(e) > since]
         tools = sum(1 for e in new for b in _blocks(e) if b.get("type") == "tool_use")
         texts = [b.get("text", "").strip() for e in new for b in _blocks(e)
@@ -806,7 +950,7 @@ class Worker:
             self.note_step("reconnected: " + (last_tools[-1] if last_tools else "catch-up"), force=True)
         db.audit("aetheris", "orphan_relay", f"{self.id}: re-attached to {path}, catch-up {len(new)} lines")
         # live: follow the log from its current end
-        argv = host.argv(f"tail -n 0 -F {shlex.quote(path)}")
+        argv = host.argv(f"tail -n 0 -F {shlex.quote(path)}", **self._on())
         proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.DEVNULL,
                                                     stdin=asyncio.subprocess.DEVNULL, limit=1 << 24)
@@ -996,20 +1140,50 @@ def _room_turn_end(w: "Worker", res: str) -> None:
         log.exception("room turn end of %s", w.id)
 
 
-def reap_cmd(session_id: str) -> str:
-    """Shell snippet: TERM (then KILL) every `claude` process whose argv holds this session id."""
+def reap_cmd(session_id: str, hard: bool = False, wid: str = "") -> str:
+    """Shell snippet that ends a session's processes on a host: every `claude` process whose argv holds this session
+    id WITH its whole process tree (tool shells, polling loops, a browser it launched, MCP servers), collected
+    before anything is signalled (a killed parent's children are re-parented to init and could no longer be
+    found). wid also takes every process still carrying AETHERIS_WORKER_ID=<wid> in its environment (one that
+    escaped the tree by daemonizing) and SIGKILLs and stops the detached agent's systemd units
+    (aetheris-agent-<wid>-*). Never the shell running it or its ancestors. Default: TERM, then KILL what is left
+    after up to 5 s; hard=True: SIGKILL at once (the owner's Stop)."""
     sid = re.sub(r"[^0-9a-fA-F-]", "", session_id)
+    wid = re.sub(r"[^A-Za-z0-9_-]", "", wid or "")
     if len(sid) < 8:  # never match broadly
+        sid = ""
+    if len(wid) < 2:
+        wid = ""
+    if not sid and not wid:
         return "true"
-    return (f"for p in $(pgrep -x claude); do grep -qa -- {sid} /proc/$p/cmdline 2>/dev/null && "
-            f"{{ echo aetheris-reap $p >&2; kill $p; }}; done; for i in 1 2 3 4 5 6 7 8 9 10; do "
-            f"s=; for p in $(pgrep -x claude); do grep -qa -- {sid} /proc/$p/cmdline 2>/dev/null && s=$p; done; "
-            f"[ -z \"$s\" ] && break; sleep 0.5; done; [ -n \"$s\" ] && kill -9 $s; true")
+    parts = ["_arx=' '; _a=$$; while [ \"${_a:-0}\" -gt 1 ] 2>/dev/null; do _arx=\"$_arx$_a \"; "
+             "_a=$(ps -o ppid= -p $_a 2>/dev/null | tr -d ' '); done",
+             "_art() { case \"$_arx\" in *\" $1 \"*) return;; esac; echo $1; "
+             "for _c in $(pgrep -P $1); do _art $_c; done; }",
+             "_arp="]
+    if sid:
+        parts.append(f"for _p in $(pgrep -x claude); do grep -qa -- {sid} /proc/$_p/cmdline 2>/dev/null && "
+                     f"_arp=\"$_arp $(_art $_p)\"; done")
+    if wid:
+        parts.append(f"for _e in /proc/[0-9]*/environ; do _p=${{_e#/proc/}}; _p=${{_p%/environ}}; "
+                     f"grep -qazx -- AETHERIS_WORKER_ID={wid} $_e 2>/dev/null && _arp=\"$_arp $(_art $_p)\"; done")
+    if hard:
+        parts.append("[ -n \"$(echo $_arp)\" ] && { echo aetheris-reap -9 $_arp >&2; kill -9 $_arp 2>/dev/null; }")
+    else:
+        parts.append("[ -n \"$(echo $_arp)\" ] && { echo aetheris-reap $_arp >&2; kill $_arp 2>/dev/null; "
+                     "for _i in 1 2 3 4 5 6 7 8 9 10; do _ars=; for _p in $_arp; do "
+                     "[ -e /proc/$_p ] && ! grep -q '^State:.*Z' /proc/$_p/status 2>/dev/null && _ars=\"$_ars $_p\"; "
+                     "done; [ -z \"$_ars\" ] && break; sleep 0.5; done; "
+                     "[ -n \"$_ars\" ] && kill -9 $_ars 2>/dev/null; }")
+    if wid:
+        parts.append(f"command -v systemctl >/dev/null 2>&1 && {{ systemctl --user kill --signal=SIGKILL "
+                     f"'aetheris-agent-{wid}-*' ; systemctl --user stop 'aetheris-agent-{wid}-*' ; }} >/dev/null 2>&1")
+    return "; ".join(parts) + "; true"
 
 
-def _reap_local(session_id: str) -> None:
+def _reap_local(session_id: str, wid: str = "") -> None:
     import subprocess
-    subprocess.run(["bash", "-c", reap_cmd(session_id)], capture_output=True, timeout=15)
+    subprocess.run(["bash", "-c", reap_cmd(session_id, wid=wid)], capture_output=True, timeout=15)
 
 
 class Capacity(RuntimeError):
@@ -1026,8 +1200,10 @@ class Manager:
 
     # ---- capacity: a cap on live agents, starts in waves, none while the host is loaded
     def live_count(self, exclude: "Worker | None" = None) -> int:
+        """Live agents on the default host (agents on other hosts count against their own cap, placement)."""
+        from . import placement
         return self._pending + sum(1 for w in self.workers.values()
-                                   if w is not exclude and (w.proc_alive() or w.relaying()))
+                                   if w is not exclude and (w.proc_alive() or w.relaying()) and placement.on_default(w))
 
     def cap(self) -> int:
         from . import failover
@@ -1063,6 +1239,16 @@ class Manager:
 
     async def capacity_reason(self, w: "Worker | None" = None) -> str | None:
         """Why another agent may not start right now (None = it may)."""
+        from . import placement
+        if w is not None and not placement.on_default(w):
+            # another host: its own cap and load (aetheris.placement); the waves below still apply to every start
+            why = await placement.capacity_reason(self, w)
+            if why:
+                return why
+            wave, win = int(config.get("workers.wave_size") or 4), float(config.get("workers.wave_seconds") or 60)
+            recent = [t for t in self._starts if time.time() - t < win]
+            return (f"{len(recent)} agents started in the last {int(win)} s (waves of {wave})"
+                    if len(recent) >= wave else None)
         live, cap = self.live_count(exclude=w), self.cap()
         if live >= cap:
             return f"{live} agents are running (cap {cap})"
@@ -1134,8 +1320,12 @@ class Manager:
                 db.ex("UPDATE workers SET status='suspended' WHERE id=?", w.id)
 
     def create(self, project: str, cwd: str, kind: str, thread_id: int, task: str,
-               extra_dirs: list[str] | None = None) -> Worker:
+               extra_dirs: list[str] | None = None, host: str | None = None) -> Worker:
+        """host: placement host id (aetheris.placement.choose; None = the default host); cwd is a path there."""
         wid = "w" + secrets.token_hex(2)
+        if host:
+            from . import placement
+            placement.assign(wid, host)
         db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
               "VALUES(?,?,?,?,?,?,?,?,?,0)", wid, project, cwd, kind, str(uuid.uuid4()), thread_id, "new",
               time.time(), task)
@@ -1152,7 +1342,7 @@ class Manager:
         busy = [w for w in self.workers.values() if w.thread_id == thread_id and w.busy]
         if busy:
             return busy[-1]
-        r = canonical_row(db.q("SELECT * FROM workers WHERE thread_id=?", thread_id))
+        r = resumable_row(db.q("SELECT * FROM workers WHERE thread_id=?", thread_id))
         return self.get_or_load(r["id"]) if r else None
 
     def get(self, wid: str) -> Worker | None:
@@ -1164,8 +1354,8 @@ class Manager:
         w = self.workers.get(wid)
         if w is None:
             r = db.one("SELECT * FROM workers WHERE id=?", wid)
-            if r and r["status"] not in ("stopped", "gone"):
-                w = self.workers[wid] = Worker(r)
+            if r and (r["status"] not in ("stopped", "gone") or (r["status"] == "stopped" and wid in owner_stopped())):
+                w = self.workers[wid] = Worker(r)   # (an owner-stopped one too: the owner's message resumes it)
         return w
 
     async def retire(self, w: Worker, why: str):
@@ -1179,11 +1369,11 @@ class Manager:
                 w.proc.terminate()
         w.busy = False
         try:
-            if config.WORKER_HOST:
+            if w.wh()[0]:
                 from . import host
-                await host.sh(reap_cmd(w.session_id), 30)
+                await host.sh(reap_cmd(w.session_id, wid=w.id), 30, **w._on())
             else:
-                await asyncio.to_thread(_reap_local, w.session_id)
+                await asyncio.to_thread(_reap_local, w.session_id, w.id)
         except Exception:
             log.warning("reaping %s failed", w.id, exc_info=True)
         w.set_status("stopped")

@@ -268,3 +268,54 @@ def test_interrupt_detached_cli_stops_runner(monkeypatch):
     asyncio.run(w.interrupt())
     assert runner_calls and runner_calls[0][0] == "stop" and w.proc.terminated == 1
     assert status("wbk9") == "suspended"
+
+
+# ------------------------------------------------------------------ sdk backend on the standby host
+
+def _sdk_on_standby(monkeypatch, wid, ssh_out):
+    """sdk backend, remote worker host, failover active: -> (worker, SDK starts, wrapper prefixes, ssh commands)."""
+    from aetheris import failover
+    config.C["workers"]["backend"] = "sdk"
+    config.WORKER_HOST = "standby-host"
+    monkeypatch.setattr(failover, "on_standby", lambda: True)
+    sshs = []
+
+    async def ssh(host, cmd, timeout=30):
+        sshs.append(cmd)
+        return 0, ssh_out
+    monkeypatch.setattr(failover, "ssh", ssh)
+    async def room(w=None):
+        return None   # no capacity wave wait, no load probe of the fake host
+    monkeypatch.setattr(workers.manager, "capacity_reason", room)
+    monkeypatch.setattr(workers.manager, "_starts", [])   # restored after: no wave debt
+    monkeypatch.setattr(worker_sdk, "available", lambda: True)
+    prefixes, started = [], []
+    monkeypatch.setattr(worker_sdk, "wrapper", lambda w, prefix: prefixes.append(prefix) or "/tmp/fake-claude")
+
+    async def start(opts):
+        started.append(opts)
+        return FakeSDKProc()
+    monkeypatch.setattr(worker_sdk.SDKProcess, "start", staticmethod(start))
+
+    async def no_exec(*a, **k):
+        raise AssertionError("CLI spawned")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_exec)
+    return mkworker(wid), started, prefixes, sshs
+
+
+def test_sdk_on_standby_repo_missing_raises_without_fallback(monkeypatch):
+    w, started, prefixes, sshs = _sdk_on_standby(monkeypatch, "wbk9", "missing")
+    with pytest.raises(workers.RepoMissing):
+        asyncio.run(w.ensure_running())
+    assert started == [] and prefixes == []            # checked before the SDK is ever started
+    assert sshs and "ls -A" in sshs[0]
+    assert audits("worker_repo_missing", "wbk9")
+    assert not audits("worker_sdk_fallback", "wbk9")   # a missing repo is not an SDK failure
+
+
+def test_sdk_on_standby_never_creates_the_repo_dir(monkeypatch):
+    w, started, prefixes, sshs = _sdk_on_standby(monkeypatch, "wbk10", "present")
+    asyncio.run(_ensure(w))
+    assert len(started) == 1 and w.backend == "sdk"
+    assert sshs and "ls -A" in sshs[0]
+    assert "mkdir -p" not in prefixes[0] and "test -d" in prefixes[0] and "exit 3" in prefixes[0]

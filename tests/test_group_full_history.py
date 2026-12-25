@@ -244,3 +244,47 @@ def test_mentions_to_line_and_at():
     assert groups.mentions(g, "body\nTo: andrew") == set()          # only the first line is a To: line
     assert groups.mentions(g, "Today: andrew-claude is away") == set()
     assert groups.mentions(g, "") == set()
+
+
+# ---------------------------------------------------------------- real senders and addressees
+def test_another_groups_guest_message_is_copied_as_that_guest_and_this_groups_is_skipped(setup):
+    groups.put("lgi", groups.validate(tg.snapshot(name="LGI")))
+    g_lgi = groups.get("lgi")
+    groups._project_notice(groups.get("dad"), tg.GUEST, P, "from this group")      # already in dad's conversation
+    groups._project_notice(g_lgi, {**tg.TOKEN, "sign": "Report helper"}, P, "from the LGI group")
+    out = room_msgs()
+    assert [e["data"]["text"] for e in out] == ["from the LGI group"]
+    d = out[0]["data"]
+    assert d["actor"] == {"type": "guest_agent", "id": "7", "name": "Report helper (via Guest A's Claude)"}
+    assert d["sender_tag"] == "Report helper (via Guest A's Claude)" and d["role"] == "user"
+    assert setup == []   # a guest's mirrored words never wake anyone
+
+
+def test_agent_reply_is_to_whoever_wrote_last_live_and_in_backfill():
+    groups.put("lgi", groups.validate(tg.snapshot(name="LGI")))
+    groups._project_notice(groups.get("lgi"), tg.TOKEN, P, "question from a guest's AI")
+    hub.emit(PT, "message", {"role": "assistant", "text": "live answer", "source": "worker"})
+    assert room_msgs()[-1]["data"]["reply_to"] == {"type": "guest_agent", "id": "7", "name": "Guest A's Claude"}
+    hub.emit(PT, "message", {"role": "user", "text": "owner asks", "source": "discord"})
+    hub.emit(PT, "message", {"role": "assistant", "text": "answer to owner", "source": "worker"})
+    assert room_msgs()[-1]["data"]["reply_to"]["type"] == "owner"
+    # backfill: the same rule, from the rows before each reply
+    db.ex("DELETE FROM app_events WHERE thread=?", ROOM)
+    assert groups.backfill_history() == {ROOM: 4}
+    by_text = {e["data"]["text"]: e["data"] for e in room_msgs()}
+    assert by_text["live answer"]["reply_to"]["name"] == "Guest A's Claude"
+    assert by_text["answer to owner"]["reply_to"]["type"] == "owner"
+
+
+def test_addresses_come_with_display_names():
+    hub.emit(PT, "message", {"role": "assistant", "text": "To: andrew, andrew-claude\nready?", "source": "worker"})
+    d = room_msgs()[-1]["data"]
+    assert d["addresses"] == ["andrew", "andrew-claude"] and d["to_names"] == ["Andrew", "Andrew's Claude"]
+    # older rows without to_names get them in the events API
+    db.ex("INSERT INTO app_events(ts,thread,kind,data) VALUES(?,?,?,?)", time.time(), ROOM, "message",
+          json.dumps({"role": "user", "text": "x", "addresses": ["andrew-claude"], "actor": {"type": "owner"}}))
+    db.ex("INSERT INTO app_events(ts,thread,kind,data) VALUES(?,?,?,?)", time.time(), ROOM, "message",
+          json.dumps({"role": "user", "text": "y", "to": "testproject", "actor": {"type": "guest"}}))
+    evs, _ = groups.page("dad", project=P)
+    assert evs[-2]["data"]["to_names"] == ["Andrew's Claude"]
+    assert evs[-1]["data"]["to_names"] == [groups.agent_title("testproject")]

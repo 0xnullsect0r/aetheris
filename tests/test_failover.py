@@ -24,6 +24,7 @@ def teardown_module(module=None):
      workers, failover._resume_moved, failover._drain_queue_soon) = _ORIG
     config.C["workers"] = workers
     db.kv_set(failover.KV, {})
+    db.kv_set(failover.KV_RESUME, [])
 
 
 class FakeProc:
@@ -184,6 +185,147 @@ def test_standby_down_too_means_no_failover():
     for i in range(4):
         r = asyncio.run(failover.check(None, m, 3_000_000.0 + 60 * i))
     assert r == "primary down, standby down too" and config.WORKER_HOST == "pc"
+
+
+# ---- moved sessions beyond the standby's agent cap wait in a persistent queue (never dropped)
+
+class CapWorker:
+    def __init__(self, wid, mgr):
+        self.id, self.project, self.status, self.busy, self.proc, self.mgr = wid, wid, "idle", False, None, mgr
+        self.sent = []
+
+    async def send(self, text):
+        self.sent.append(text)
+        self.proc = FakeProc()          # a live agent now: counts against the cap
+        self.mgr.order.append(self.id)
+
+
+class CapManager:
+    def __init__(self, n, cap):
+        self.workers = {}
+        self.order, self._cap = [], cap
+        for i in range(n):
+            w = CapWorker(f"m{i}", self)
+            self.workers[w.id] = w
+
+    def get(self, wid):
+        return self.workers.get(wid)
+
+    def cap(self):
+        return self._cap
+
+    def live_count(self, exclude=None):
+        return sum(1 for w in self.workers.values() if w.proc is not None and w.proc.returncode is None)
+
+
+def _standby_rig():
+    rig([False])
+    db.kv_set(failover.KV, {"active": "standby", "since": 1.0})
+    db.kv_set(failover.KV_RESUME, [])
+    db.kv_set("project_state", {})
+
+
+def test_overflow_beyond_the_standby_cap_is_queued_not_dropped():
+    _standby_rig()
+    real = _ORIG[-2]
+    m = CapManager(11, cap=8)
+    ids = list(m.workers)
+    out = asyncio.run(real(None, m, ids, "continue on standby host", 0))
+    assert out == ids[:8] and m.order == ids[:8]
+    q = failover.resume_queue()
+    assert [x["id"] for x in q] == ids[8:] and all(x["prompt"] == "continue on standby host" for x in q)
+    # persisted (kv): a restart keeps it
+    assert [x["id"] for x in db.kv_get(failover.KV_RESUME)] == ids[8:]
+    # no slot yet: nothing more resumes
+    assert asyncio.run(failover.pump_resumes(None, m)) == [] and len(m.order) == 8
+    db.kv_set(failover.KV_RESUME, [])
+
+
+def test_queued_sessions_resume_as_slots_free_up():
+    _standby_rig()
+    real = _ORIG[-2]
+    m = CapManager(11, cap=8)
+    ids = list(m.workers)
+    asyncio.run(real(None, m, ids, "go", 0))
+    m.workers["m0"].proc.returncode = 0                # one agent finished: one slot
+    assert asyncio.run(failover.pump_resumes(None, m)) == ["m8"]
+    assert [x["id"] for x in failover.resume_queue()] == ["m9", "m10"]
+    for wid in ("m1", "m2", "m3"):                     # three more free: the rest go (only once each)
+        m.workers[wid].proc.returncode = 0
+    assert asyncio.run(failover.pump_resumes(None, m)) == ["m9", "m10"]
+    assert failover.resume_queue() == []
+    assert m.workers["m9"].sent == ["go"] and m.workers["m10"].sent == ["go"]
+    assert asyncio.run(failover.pump_resumes(None, m)) == []
+
+
+def test_a_queued_session_already_running_again_is_dropped_not_resumed_twice():
+    _standby_rig()
+    m = CapManager(2, cap=8)
+    db.kv_set(failover.KV_RESUME, [{"id": "m0", "prompt": "go", "at": 1}, {"id": "m1", "prompt": "go", "at": 1}])
+    m.workers["m0"].busy = True                        # the owner wrote to it meanwhile
+    assert asyncio.run(failover.pump_resumes(None, m)) == ["m1"]
+    assert m.workers["m0"].sent == [] and failover.resume_queue() == []
+
+
+def test_nothing_resumes_during_the_owners_hold_and_all_resume_after():
+    from aetheris import hold
+    _standby_rig()
+    real = _ORIG[-2]
+    m = CapManager(3, cap=8)
+    ids = list(m.workers)
+    hold.set_hold("owner", "test hold")
+    try:
+        assert asyncio.run(real(None, m, ids, "go", 0)) == []
+        assert m.order == [] and [x["id"] for x in failover.resume_queue()] == ids   # queued, not dropped
+        assert asyncio.run(failover.pump_resumes(None, m)) == [] and m.order == []
+    finally:
+        hold.clear("owner")
+    assert asyncio.run(failover.pump_resumes(None, m)) == ids
+    assert failover.resume_queue() == []
+
+
+def test_nothing_is_pumped_while_draining_for_failback():
+    _standby_rig()
+    m = CapManager(1, cap=8)
+    db.kv_set(failover.KV, {**failover.state(), "draining": True})
+    db.kv_set(failover.KV_RESUME, [{"id": "m0", "prompt": "go", "at": 1}])
+    assert asyncio.run(failover.pump_resumes(None, m)) == [] and m.order == []
+    db.kv_set(failover.KV_RESUME, [])
+
+
+def test_a_capacity_timeout_keeps_the_session_queued():
+    from aetheris.workers import Capacity
+    _standby_rig()
+    real = _ORIG[-2]
+    m = CapManager(2, cap=8)
+
+    async def full(text):
+        raise Capacity("no room")
+    m.workers["m0"].send = full
+    assert asyncio.run(real(None, m, ["m0", "m1"], "go", 0)) == []
+    assert [x["id"] for x in failover.resume_queue()] == ["m0", "m1"]
+    db.kv_set(failover.KV_RESUME, [])
+
+
+def test_failback_resumes_the_queued_sessions_on_the_primary_once():
+    up = [False]
+    rig(up)
+    db.kv_set(failover.KV_RESUME, [])
+    w1, w3 = FakeWorker("w1", "/srv/w/small", busy=True), FakeWorker("w3", "/srv/w/small")
+    m = FakeManager(w1, w3)
+    t0 = 8_000_000.0
+    for i in range(3):
+        asyncio.run(failover.check(None, m, t0 + 60 * i))
+    assert failover.on_standby()
+    # w3 didn't fit the standby; w1 (resumed there, still active) is also queued by a stale entry
+    db.kv_set(failover.KV_RESUME, [{"id": "w3", "prompt": "p", "at": 1}, {"id": "w1", "prompt": "p", "at": 1}])
+    up[0] = True
+    w1.busy, w1.proc = False, FakeProc()
+    asyncio.run(failover.check(None, m, t0 + 200))
+    assert asyncio.run(failover.check(None, m, t0 + 900)) == "failed back"
+    ids, kind = RESUMED[-1]
+    assert kind == "back" and sorted(ids) == ["w1", "w3"] and len(ids) == len(set(ids))   # no duplicates
+    assert failover.resume_queue() == []                                                  # the queue is taken over
 
 
 if __name__ == "__main__":

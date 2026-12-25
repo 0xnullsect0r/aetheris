@@ -808,11 +808,50 @@ def test_guests_talk_to_each_agent_directly():
         assert not [e for e in hub.page("group:two", None, 50)[0] if e["kind"] == "message"]   # nothing in a room
         assert (await c.get("/app/v1/groups/two/agents/nope/events", headers=H)).status == 404
         r = await c.post("/app/v1/groups/two/agents/nope/messages", json={"text": "hi"}, headers=actor_h(GUEST))
-        assert r.status == 422
+        assert r.status == 404
         lst = (await (await c.get("/app/v1/groups", headers=H)).json())["groups"][0]["agents"]
         other = next(x for x in lst if x["project"] == "other-app")
         assert other["thread"] == "group:two/other-app" and other["last"]["preview"].startswith("Going well")
     with_client(go)
+
+def test_a_past_agents_conversation_stays_readable_but_not_postable():
+    """An agent that left the group: the guests' conversation with it is listed in past_agents (never a current
+    agent twice) and readable through its events route; posting to it is refused (404). Another group never sees it."""
+    fresh()
+    add_worker("TestProject", "w1a2b")
+    add_worker("other-app", "w3c4d")
+    groups.put("two", groups.validate(snapshot(name="Two", agents=["TestProject", "other-app"], default_agent=None)))
+    groups.put("twofold", groups.validate(snapshot(name="Twofold", agents=["TestProject"], default_agent=None,
+                                                    members=[{"id": "9", "name": "Stranger"}], tokens=[],
+                                                    permissions={"default": {}})))
+    hub.emit("group:two/other-app", "message", {"role": "user", "text": "old question"})
+    last = hub.emit("group:two/other-app", "message", {"role": "assistant", "text": "old answer"})
+    hub.emit("group:two/testproject", "message", {"role": "user", "text": "current chat"})
+    hub.emit("group:two", "notice", {"text": "room notice"})
+    groups.put("two", groups.validate(snapshot(name="Two", agents=["TestProject"], default_agent=None)))
+
+    async def go(c, _b):
+        lst = {g["id"]: g for g in (await (await c.get("/app/v1/groups", headers=H)).json())["groups"]}
+        past = lst["two"]["past_agents"]
+        assert [a["project"] for a in past] == ["other-app"]                       # testproject is current: not here
+        assert past[0] == {"project": "other-app", "title": groups.agent_title("other-app"),
+                           "thread": "group:two/other-app", "last": last["ts"]}
+        assert [a["project"] for a in lst["two"]["agents"]] == ["testproject"]
+        assert lst["twofold"]["past_agents"] == []                                  # another group never sees it
+        r = await c.get("/app/v1/groups/two/agents/other-app/events", headers=H)
+        assert r.status == 200
+        assert [e["data"]["text"] for e in (await r.json())["events"]] == ["old question", "old answer"]
+        assert (await c.get("/app/v1/groups/twofold/agents/other-app/events", headers=H)).status == 404
+        assert (await c.get("/app/v1/groups/two/agents/nope/events", headers=H)).status == 404
+        r = await c.post("/app/v1/groups/two/agents/other-app/messages", json={"text": "still there?"},
+                         headers=actor_h(GUEST))
+        assert r.status == 404
+        r = await c.post("/app/v1/groups/two/agents/other-app/messages", json={"text": "x"}, headers=actor_h(
+            {"type": "guest", "id": "9", "name": "Stranger"}))
+        assert r.status == 422                                                       # not a member: refused first
+    with_client(go)
+    assert len([e for e in _group_rows("group:two") if e["data"].get("text") == "still there?"]) == 0
+
 
 def test_unaddressed_goes_to_the_live_agents_or_the_first_that_exists():
     fresh()
@@ -1009,3 +1048,116 @@ def test_the_envelope_tells_agents_to_ask_both_addresses():
     groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
     env = groups.envelope(groups.get("dad"), GUEST, "hi")
     assert "Open questions for a guest go to both their addresses in your reply (Guest A: write @guest-a @guest-a-claude)" in env
+
+
+# ---------------------------------------------------------------- who wrote it (signatures)
+def test_a_guest_agent_signs_its_posts_next_to_the_token_name():
+    fresh()
+    w = add_worker()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+
+    async def go(c, _b):
+        r = await c.post("/app/v1/groups/dad/messages", json={"text": "status?"},
+                         headers=actor_h({**TOKEN, "sign": "  Report   helper "}))
+        assert r.status == 202
+        assert await until(lambda: w.sent)
+    with_client(go)
+    ev = [e for e in room_events() if e["kind"] == "message"][0]["data"]
+    assert ev["sender_tag"] == "Report helper (via Guest A's Claude)"
+    assert ev["actor"] == {**TOKEN, "sign": "Report helper"}
+    assert w.sent[0].startswith("[Group \"Dad\" — message from Report helper (signed; via Guest A's Claude), an AI "
+                                "acting for guest Guest A (not Alex, and not Guest A's own approval).")
+    # the permissions are still the token's: the signature changes the label only
+    assert db.one("SELECT origin FROM group_turns")["origin"] == "guest_agent:7@dad"
+
+
+def test_a_guest_agent_cannot_sign_as_the_owner_an_agent_or_a_person():
+    fresh()
+    add_worker()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+
+    async def go(c, _b):
+        url = "/app/v1/groups/dad/messages"
+        for bad in ["Alex", "alex's helper", "Aetheris", "the Aetheris bot", "TestProject", "testproject helper",
+                    "Guest B", "Guest A", "guest-a-claude", "Owner", "System notice", "Admin",
+                    "x (agent)", "Report helper (via Alex)", "Ꭺlex", "a" * 49, "...", 7]:
+            r = await c.post(url, json={"text": "hi", "to": "room"}, headers=actor_h({**TOKEN, "sign": bad}))
+            assert r.status == 422, bad
+        # a guest (a person, not a token) can't sign at all: the field is ignored
+        r = await c.post(url, json={"text": "hi", "to": "room"}, headers=actor_h({**GUEST, "sign": "Alex"}))
+        assert r.status == 202
+        assert room_events()[-1]["data"]["sender_tag"] == "Guest A" and "sign" not in room_events()[-1]["data"]["actor"]
+        # no signature: the token's name, as before
+        r = await c.post(url, json={"text": "hi", "to": "room"}, headers=actor_h({**TOKEN, "sign": ""}))
+        assert r.status == 202 and room_events()[-1]["data"]["sender_tag"] == "Guest A's Claude"
+    with_client(go)
+
+
+def test_an_owner_agent_posts_as_itself_signed_by_its_worker_record():
+    fresh()
+    w = add_worker()
+    add_worker("Elsewhere", "w9z9z")
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+
+    async def go(c, _b):
+        r = await c.post("/room_post", json={"worker_id": w.id, "text": "Build is green.", "name": "Alex"},
+                         headers=WH)
+        assert r.status == 200
+        d = await r.json()
+        assert d["ok"] and d["sender"] == "TestProject (agent)"
+        ev = room_events()[-1]
+        assert ev["thread"] == "group:dad/testproject" and ev["id"] == d["event_id"]
+        assert ev["data"]["actor"] == {"type": "agent", "id": "testproject", "name": "TestProject", "worker": w.id}
+        assert ev["data"]["role"] == "assistant" and ev["data"]["source"] == "group"
+        # the shared room, by group name, with an address (notified/woken like any agent message)
+        r = await c.post("/room_post", json={"worker_id": w.id, "group": "Dad", "text": "Question for you",
+                                             "to": "room"}, headers=WH)
+        assert r.status == 200 and room_events()[-1]["thread"] == "group:dad"
+        assert room_events()[-1]["data"]["sender_tag"] == "TestProject (agent)" and room_events()[-1]["data"]["to"] == "room"
+        r = await c.post("/room_post", json={"worker_id": w.id, "text": "fyi", "to": "guest-a"}, headers=WH)
+        assert r.status == 200 and room_events()[-1]["data"]["addresses"] == ["guest-a"]
+        # refused: no token, an agent not in the group, an unknown worker, a bad group, a bad `to`
+        assert (await c.post("/room_post", json={"worker_id": w.id, "text": "x"})).status == 401
+        r = await c.post("/room_post", json={"worker_id": "w9z9z", "text": "x"}, headers=WH)
+        assert r.status == 409 and "any group" in (await r.json())["error"]
+        assert (await c.post("/room_post", json={"worker_id": "nope", "text": "x"}, headers=WH)).status == 409
+        assert (await c.post("/room_post", json={"worker_id": w.id, "group": "other", "text": "x"},
+                             headers=WH)).status == 409
+        assert (await c.post("/room_post", json={"worker_id": w.id, "text": "x", "to": "mallory"},
+                             headers=WH)).status == 409
+        assert (await c.post("/room_post", json={"worker_id": w.id, "text": "  "}, headers=WH)).status == 409
+        # while it answers a guest's message, its reply is the post
+        groups._LIVE[w.id] = 1
+        db.ex("INSERT INTO group_turns(id, group_id, project, status) VALUES(1, 'dad', 'testproject', 'running')")
+        r = await c.post("/room_post", json={"worker_id": w.id, "text": "x"}, headers=WH)
+        assert r.status == 409 and "answering" in (await r.json())["error"]
+    with_client(go)
+    assert guest_policy.classify("mcp__aetheris__post_to_room", {}) == [guest_policy.NEVER]
+    audit = [e for e in groups.audit_entries() if e["action"] == "agent_post"]
+    assert len(audit) == 3
+
+
+def test_worker_mcp_post_to_room_sends_its_worker_id_not_a_name(monkeypatch):
+    from aetheris import worker_mcp
+    calls = []
+    monkeypatch.setattr(worker_mcp, "_post", lambda path, payload, timeout=30: calls.append((path, payload)) or
+                        {"ok": True, "event_id": 5, "sender": "TestProject (agent)"})
+    out = worker_mcp.post_to_room("Build is green.", group="dad", to="room")
+    assert out == "Posted as TestProject (agent) (event 5)."
+    assert calls == [("/room_post", {"worker_id": worker_mcp.WORKER_ID, "group": "dad", "text": "Build is green.",
+                                     "to": "room"})]
+
+
+def test_an_owner_agent_post_to_the_ai_address_wakes_it_a_guest_agent_never_wakes_itself(monkeypatch):
+    fresh()
+    w = add_worker()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+    from aetheris import wake
+    woken = []
+    monkeypatch.setattr(wake, "note", lambda addr, gid, eid: woken.append((addr, gid, eid)))
+    ev, why = groups.worker_post(w.id, "dad", "Ready for review?", "guest-a,guest-a-claude")
+    assert why == "" and woken == [("guest-a-claude", "dad", ev["id"])]
+    assert ev["data"]["to_names"] == ["Guest A", "Guest A's Claude"]
+    g = groups.get("dad")
+    groups.post(None, g, {**TOKEN, "sign": "Report helper"}, "me again @guest-a-claude", "room", None, [])
+    assert len(woken) == 1

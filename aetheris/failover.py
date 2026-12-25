@@ -167,35 +167,143 @@ def _active(w, now: float) -> bool:
     return now - last < ACTIVE_S
 
 
-async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float) -> list[str]:
-    """Resume the sessions that were mid-task when the host changed (on the new host), unless their project is
-    archived or paused. Not subject to the usage governor: this is work already running, not a new start."""
+KV_RESUME = "failover_resume_queue"   # [{id, prompt, at}]: moved sessions waiting for an agent slot (or the hold)
+
+
+def resume_queue() -> list:
+    return db.kv_get(KV_RESUME, []) or []
+
+
+def _enqueue_resumes(ids: list[str], prompt: str) -> None:
+    """Add (or refresh) waiting resumes; one entry per worker, the newer prompt wins. No await inside: atomic."""
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        return
+    now = time.time()
+    q = [x for x in resume_queue() if x.get("id") not in ids]
+    db.kv_set(KV_RESUME, q + [{"id": i, "prompt": prompt, "at": now} for i in ids])
+
+
+def _dequeue_resume(wid: str) -> None:
+    q = resume_queue()
+    if any(x.get("id") == wid for x in q):
+        db.kv_set(KV_RESUME, [x for x in q if x.get("id") != wid])
+
+
+def _clear_resumes() -> list[str]:
+    """Empty the queue. -> the ids that were waiting."""
+    ids = [x.get("id") for x in resume_queue() if x.get("id")]
+    db.kv_set(KV_RESUME, [])
+    return ids
+
+
+def _held() -> str | None:
     from . import hold
+    return hold.blocks("resuming the sessions moved by the host change")
+
+
+def _no_room(manager, sent: int) -> bool:
+    """The current host has no agent slot for another resume (the standby is smaller: workers.max_agents_standby).
+    The capacity waves and the load limits are applied by the worker's own start (manager.capacity_wait)."""
+    if hasattr(manager, "cap") and hasattr(manager, "live_count"):
+        try:
+            return manager.live_count() >= manager.cap()
+        except Exception:
+            log.exception("failover: reading the agent capacity failed")
+            return False
+    if on_standby():
+        return sent >= int(config.get("workers.max_agents_standby") or 8)
+    return False
+
+
+def _resumable(manager, wid: str):
+    """The worker to resume, or None when it must not be (gone, stopped, archived or paused project)."""
     from .workers import is_archived
-    await asyncio.sleep(delay)
-    done = []
-    if hold.active():
-        db.audit("aetheris", "failover_resume_held", f"on hold: not resuming {', '.join(ids)}"[:400])
-        return done
-    if on_standby():   # the standby is smaller: resume at most workers.max_agents_standby of them
-        cap = int(config.get("workers.max_agents_standby") or 8)
-        if len(ids) > cap:
-            db.audit("aetheris", "failover_resume_capped", f"{len(ids)} mid-task, resuming {cap}; the rest wait")
-            ids = ids[:cap]
-    for wid in ids:
-        w = manager.get(wid) if hasattr(manager, "get") else None
-        if w is None or w.status in ("stopped", "gone") or is_archived(w.project):
+    w = manager.get(wid) if hasattr(manager, "get") else None
+    if w is None or w.status in ("stopped", "gone") or is_archived(w.project):
+        return None
+    st = ((db.kv_get("project_state", {}) or {}).get(w.scope() if hasattr(w, "scope") else w.project) or {})
+    if st.get("state") == "paused":
+        return None
+    return w
+
+
+def _running(w) -> bool:
+    proc = getattr(w, "proc", None)
+    relaying = getattr(w, "relaying", None)
+    return bool(getattr(w, "busy", False) or (proc is not None and proc.returncode is None)
+                or (callable(relaying) and relaying()))
+
+
+async def _send_resumes(manager, items: list[tuple[str, str]], queued: bool) -> tuple[list[str], list[str]]:
+    """Resume (id, prompt) in order while the host has room and the owner's hold is off. Queued entries leave the
+    queue as they are handled; what doesn't fit stays (or goes) in it. -> (resumed, left waiting)."""
+    done, waiting = [], []
+    for n, (wid, prompt) in enumerate(items):
+        if _held() or _no_room(manager, len(done)):
+            rest = items[n:]
+            if not queued:
+                for i, p in rest:
+                    _enqueue_resumes([i], p)
+            waiting = [i for i, _ in rest]
+            break
+        w = _resumable(manager, wid)
+        if w is None or (queued and _running(w)):
+            _dequeue_resume(wid)   # gone/stopped/paused, or already running again (resumed elsewhere): no twin
             continue
-        st = ((db.kv_get("project_state", {}) or {}).get(w.scope() if hasattr(w, "scope") else w.project) or {})
-        if st.get("state") == "paused":
-            continue
+        _dequeue_resume(wid)
         try:
             await w.send(prompt)
             done.append(wid)
-        except Exception:
+        except Exception as e:
+            if type(e).__name__ == "Capacity":   # no room after the worker's own wait (cap, wave, load): wait on
+                rest = items[n:]
+                for i, p in rest:
+                    _enqueue_resumes([i], p)
+                waiting = [i for i, _ in rest]
+                break
             log.exception("resuming %s after the host change failed", wid)
+    return done, waiting
+
+
+async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float) -> list[str]:
+    """Resume the sessions that were mid-task when the host changed (on the new host), unless their project is
+    archived or paused. Not subject to the usage governor: this is work already running, not a new start. Those
+    that don't fit the host's agent cap (the standby is smaller), or arrive while the owner's hold is on, wait in
+    a persistent queue (KV_RESUME) and are resumed by pump_resumes as slots free up / the hold clears."""
+    await asyncio.sleep(delay)
+    if _held():
+        _enqueue_resumes(ids, prompt)
+        db.audit("aetheris", "failover_resume_held", f"on hold: queued {', '.join(ids)}"[:400])
+        return []
+    done, waiting = await _send_resumes(manager, [(i, prompt) for i in ids], queued=False)
+    if waiting:
+        db.audit("aetheris", "failover_resume_capped",
+                 f"{len(ids)} mid-task, resumed {len(done)}; {len(waiting)} queued until a slot frees: "
+                 f"{', '.join(waiting)}"[:400])
     if done:
         db.audit("aetheris", "failover_resume", ", ".join(done))
+    return done
+
+
+_pumping = False
+
+
+async def pump_resumes(bot, manager) -> list[str]:
+    """Resume queued moved sessions while there is room (every probe round). Nothing while the owner's hold is on
+    or while the work is draining back to the primary (the failback takes the queue over). -> resumed ids."""
+    global _pumping
+    q = resume_queue()
+    if not q or _pumping or _held() or draining():
+        return []
+    _pumping = True
+    try:
+        done, waiting = await _send_resumes(manager, [(x["id"], x.get("prompt") or "") for x in q if x.get("id")],
+                                            queued=True)
+    finally:
+        _pumping = False
+    if done:
+        db.audit("aetheris", "failover_resume_queued", f"resumed {', '.join(done)}; {len(waiting)} still waiting"[:400])
     return done
 
 
@@ -204,7 +312,7 @@ def _report(bot, text: str, urgency: str = "normal") -> None:
     log.warning("%s", text)
     try:
         from . import events
-        events.host(text)   # a plain event in the app as it happens (batched)
+        events.host(text, urgency)   # a plain event in the app as it happens (batched, keeps its urgency)
     except Exception:
         log.exception("failover event")
     from . import events, hold
@@ -227,10 +335,11 @@ async def failover(bot, manager, down_s: float) -> bool:
         return False
     age = await mirror_age()
     now = time.time()
-    was_active = [w.id for w in manager.workers.values() if _active(w, now)]
+    from . import placement   # agents placed on other hosts are not on the failed host: left alone
+    workers = [w for w in manager.workers.values() if placement.on_default(w)]
+    was_active = [w.id for w in workers if _active(w, now)]
     _point(True)
     db.kv_set(KV, {"active": "standby", "since": time.time()})   # parked ids are added below
-    workers = list(manager.workers.values())
     for w in workers:      # links to the dead host: cut them so their workers exit and get resumed on the standby
         for p in (w.proc, getattr(w, "_relay_proc", None)):
             if p is not None and p.returncode is None:
@@ -279,7 +388,8 @@ async def standby_sessions() -> set[str] | None:
 async def _standby_busy(manager) -> bool:
     """A turn in flight, or a session running on the standby that isn't one of our own idle processes (those are
     suspended by the failback; sessions cut off from us by a restart are still working and must end first)."""
-    workers = list(manager.workers.values())
+    from . import placement
+    workers = [w for w in manager.workers.values() if placement.on_default(w)]
     if any(w.busy for w in workers):
         return True
     live = await standby_sessions()
@@ -296,8 +406,9 @@ DRAIN_MAX_S = 180   # draining longer than this: running standby turns are cut a
 async def _force_quiet(manager) -> None:
     """Suspend every worker process here and end sessions still running on the standby that we don't hold (cut off
     by a restart): their turns resume on the primary from the session."""
+    from . import placement
     from .workers import reap_cmd
-    for w in list(manager.workers.values()):
+    for w in [w for w in manager.workers.values() if placement.on_default(w)]:
         if (getattr(w, "proc", None) is not None and w.proc.returncode is None) or w.busy:
             try:
                 await w.suspend()
@@ -316,7 +427,8 @@ async def failback(bot, manager, now: float | None = None, force: bool = False) 
     session resumes on the primary, where the work is copied back) instead of waiting forever."""
     started = time.time()
     now = now or started
-    workers = list(manager.workers.values())
+    from . import placement
+    workers = [w for w in manager.workers.values() if placement.on_default(w)]
     if not force and await _standby_busy(manager):
         return False      # never cut a turn (or a session still running on the standby); try again next probe
     if force:
@@ -358,6 +470,9 @@ async def failback(bot, manager, now: float | None = None, force: bool = False) 
     _point(False)
     now = time.time()
     back = [w.id for w in workers if _active(w, now) and w.id not in parked]
+    # sessions still waiting for a standby slot resume on the primary now (once: the queue is emptied, and ids
+    # the failback resumes anyway are not added twice)
+    back += [i for i in _clear_resumes() if i not in back and i not in parked]
     since = state().get("since") or time.time()
     db.kv_set(KV, {"active": "primary", "since": time.time(), "last_failover": since})
     for w in workers:
@@ -488,6 +603,8 @@ async def loop(bot, manager) -> None:
     while True:
         try:
             what = await check(bot, manager)
+            if resume_queue():
+                await pump_resumes(bot, manager)
             # every outcome that changed, and a repeated one every 10 minutes (a stuck state used to be silent)
             if what != last or time.time() - last_t > 600:
                 log.info("failover: %s", what)

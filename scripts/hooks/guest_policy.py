@@ -42,7 +42,8 @@ BUILTIN = {"answer": "allow", "edit": "ask", "push": "ask", "deploy": "ask", "ou
 NEVER = "never"
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 NEVER_TOOLS = {"mcp__aetheris__ssh", "mcp__aetheris__send_image", "mcp__aetheris__sunshine",
-               "mcp__aetheris__memory_search", "mcp__aetheris__archive_search", "mcp__aetheris__aetheris_status"}
+               "mcp__aetheris__memory_search", "mcp__aetheris__archive_search", "mcp__aetheris__aetheris_status",
+               "mcp__aetheris__post_to_room"}   # a guest turn's reply already goes to its group, and only there
 SAFE_MCP = {"mcp__aetheris__ask_human", "mcp__aetheris__tell_owner", "mcp__aetheris__request_approval",
             "mcp__aetheris__job_status"}
 

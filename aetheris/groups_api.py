@@ -68,7 +68,8 @@ def add_routes(app: web.Application, bot) -> None:
         except ValueError:
             return err(422, "before, after and limit must be integers")
         project = req.match_info.get("project")
-        if project is not None and threads.canonical(project) not in groups.get(gid)["agents"]:
+        if project is not None and threads.canonical(project) not in groups.get(gid)["agents"] \
+                and not groups.has_conversation(gid, project):   # a past agent: its conversation stays readable
             return err(404, "that agent is not in this group")
         evs, more = groups.page(gid, before, after, max(1, min(limit, 500)), project=project)
         return web.json_response({"events": evs, "more": more})
@@ -82,6 +83,9 @@ def add_routes(app: web.Application, bot) -> None:
             actor = groups.check_actor(g, groups.parse_actor(req.headers.get("X-Aetheris-Actor")))
         except groups.BadActor as e:
             return err(422, str(e))
+        project = req.match_info.get("project")
+        if project is not None and threads.canonical(project) not in g["agents"]:
+            return err(404, "that agent is not in this group")   # past agents are read-only
         d = await body(req)
         if d is None:
             return err(422, "JSON object required")
@@ -103,7 +107,7 @@ def add_routes(app: web.Application, bot) -> None:
             return err(503, "not ready")
         try:
             ev = groups.post(bot, g, actor, txt.strip(), d.get("to"), cid, metas,
-                             project=req.match_info.get("project"))
+                             project=project)
         except ValueError as e:
             return err(422, str(e))
         return web.json_response({"ok": True, "event_id": ev.get("id")}, status=202)

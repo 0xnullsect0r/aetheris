@@ -8,6 +8,8 @@ import sys
 import time
 import types
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
@@ -15,6 +17,15 @@ from aetheris import brain as B, config, db, llm, sub_brain  # noqa: E402
 from test_sub_brain import AssistantMessage, FakeClient, ResultMessage, TextBlock, backend, teardown_function  # noqa: E402,F401
 
 VOICE_WHERE = "Aetheris app, surface voice-assistant (the Android voice assistant; spoken aloud by TTS; from device Pixel (id 13); phone unlocked)"
+
+
+@pytest.fixture(autouse=True)
+def _restore_globals():
+    """make_brain patches module globals (llm.create, sub_brain._client_factory, config.get via backend()):
+    put the originals back so later tests in the same process see the real ones."""
+    saved = (llm.create, sub_brain._client_factory, config.get)
+    yield
+    llm.create, sub_brain._client_factory, config.get = saved
 
 
 def result(text, sid, tokens=None, turns=1):

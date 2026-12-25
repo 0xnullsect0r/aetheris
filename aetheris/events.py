@@ -65,9 +65,14 @@ def worker_exited(w, rc, err: str, was_busy: bool) -> None:
                     + "; ".join(doing) + ".", key=w.id)
 
 
-def post(kind: str, w=None, text: str = "", key: str | None = None) -> None:
-    """Queue one event line. w: the worker it is about (its project is named if text doesn't)."""
+def post(kind: str, w=None, text: str = "", key: str | None = None, urgency: str = "normal") -> None:
+    """Queue one event line. w: the worker it is about (its project is named if text doesn't). urgency: the batch
+    goes out at the highest urgency it contains (normal | urgent)."""
     if not enabled() or not text:
+        return
+    from . import hold
+    if not hold.allow_events() and hold.active():
+        db.audit("aetheris", f"owner_event_held:{kind}", text[:400])
         return
     if w is not None and kind != "exit":
         from . import threads
@@ -77,14 +82,16 @@ def post(kind: str, w=None, text: str = "", key: str | None = None) -> None:
     for e in _buf:
         if e["key"] == k:
             e["text"], e["n"] = text, e["n"] + 1
+            if urgency == "urgent":
+                e["urgency"] = "urgent"
             break
     else:
-        _buf.append({"kind": kind, "text": text, "key": k, "n": 1, "ts": time.time()})
+        _buf.append({"kind": kind, "text": text, "key": k, "n": 1, "ts": time.time(), "urgency": urgency})
     _schedule()
 
 
-def host(text: str) -> None:
-    post("host", None, text, key="host:" + text[:60])
+def host(text: str, urgency: str = "normal") -> None:
+    post("host", None, text, key="host:" + text[:60], urgency=urgency)
 
 
 def _schedule() -> None:
@@ -129,7 +136,8 @@ def flush() -> str:
         lines = lines[:6] + [f"…and {len(lines) - 6} more (the full list is in the audit log)"]
     text = lines[0] if len(lines) == 1 else "What just happened:\n" + "\n".join(f"• {x}" for x in lines)
     from . import app_hub
-    app_hub.emit("main", "message", {"role": "assistant", "text": text, "source": "events", "urgency": "normal"})
+    urgency = "urgent" if any(e.get("urgency") == "urgent" for e in batch) else "normal"
+    app_hub.emit("main", "message", {"role": "assistant", "text": text, "source": "events", "urgency": urgency})
     _sent.append(now)
     return text
 

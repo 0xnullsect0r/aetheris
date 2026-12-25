@@ -103,6 +103,16 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   max_mem_percent: 85
   capacity_wait_minutes: 20        # a start waits this long for room, then fails with the reason
   backend: cli                     # cli (claude -p) | sdk (Claude Agent SDK; not detached; falls back to cli)
+  hosts: {}                        # more worker hosts (aetheris/placement.py), id -> {target: ssh target, remote_dir:
+                                   # Aetheris checkout there (with .venv), home (default: parent of an absolute
+                                   # remote_dir), label, max_agents, auto: eligible for auto placement, enabled}.
+                                   # Never the failover standby (the mirror overwrites its copies)
+  placement:                       # which host a new agent starts on, and moving agents (workers action=move)
+    mode: pinned                   # pinned: the default host unless a host is named | auto: most headroom
+    default_id: main               # the id of `host` above
+    transfer_timeout_s: 3600       # one session/repo copy during a move
+    verify_seconds: 20             # a moved agent must be running this long after its resume, else it is undone
+    tree_exclude: [node_modules, .venv, venv, __pycache__, "*.pyc", .gradle, .next]   # left out of a full tree copy
 
 hold:                              # the owner's Stop button (aetheris/hold.py): nothing starts, resumes or is sent
   from_directives: true            # an active directive saying "stop everything" / "no worker starts" also holds

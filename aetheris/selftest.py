@@ -320,7 +320,7 @@ class SelfTest:
 
     async def workers(self):
         w = lambda **k: self.tool("workers", **{"project": None, "cwd": None, "text": None,  # noqa: E731
-                                                 "worker_id": None, "thread_id": None, **k})
+                                                 "worker_id": None, "thread_id": None, "host": None, **k})
         await self.probe("workers", "list", w(action="list"),
                          lambda o: (_ for _ in ()).throw(Fail("partial", o)) if "could not be checked" in o else
                          f"{sum(1 for l in o.splitlines() if l[:1] == 'w')} open worker(s); live state verified",
@@ -330,6 +330,9 @@ class SelfTest:
         bogus = "wselftest0"
         await self.probe("workers", "send(no such)", w(action="send", worker_id=bogus, text="x"), expect_error=True)
         await self.probe("workers", "stop(no such)", w(action="stop", worker_id=bogus), expect_error=True)
+        await self.probe("workers", "move(no such)", w(action="move", worker_id=bogus, host="main"), expect_error=True)
+        await self.probe("workers", "hosts", w(action="hosts"),
+                         lambda o: f"{sum(1 for l in o.splitlines() if l.startswith('host '))} worker host(s)")
         await self.probe("workers", "answer(no such)", w(action="answer", worker_id="qselftest", text="x"),
                          expect_error=True)
         await self.probe("workers", "watch(no thread)", w(action="watch", project=f"selftest-{bogus}"),

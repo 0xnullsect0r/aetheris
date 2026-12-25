@@ -95,6 +95,15 @@ DEFAULTS: dict = {
         "max_agents": 20, "max_agents_standby": 8, "wave_size": 4, "wave_seconds": 60,
         "max_load_per_cpu": 0.85, "max_mem_percent": 85, "capacity_wait_minutes": 20,
         "backend": "cli",              # cli | sdk (Agent SDK, aetheris.worker_sdk; falls back to cli)
+        # more worker hosts (aetheris.placement): id -> {target: ssh target, remote_dir: Aetheris checkout there
+        # (with .venv), home: worker user's home (default: parent of an absolute remote_dir), label, max_agents,
+        # auto: eligible for automatic placement, enabled}. Never the failover standby (the mirror overwrites it).
+        "hosts": {},
+        # mode: pinned = new agents start on the default host unless a host is named | auto = the reachable host
+        # with the most headroom that holds the repo. default_id names workers.host. Moves (workers action=move)
+        # copy the session and the repo; tree_exclude = rebuildable folders a full tree copy leaves out
+        "placement": {"mode": "pinned", "default_id": "main", "transfer_timeout_s": 3600, "verify_seconds": 20,
+                      "tree_exclude": ["node_modules", ".venv", "venv", "__pycache__", "*.pyc", ".gradle", ".next"]},
     },
     "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
     # The app (Android + web, github.com/0xnullsect0r/aetheris-app): /app/v1/* on the API above, enabled by

@@ -97,6 +97,60 @@ def test_adapter_streams_like_a_process():
     asyncio.run(go())
 
 
+class FailingQuery:
+    def __init__(self, msgs):
+        self.msgs = msgs
+
+    async def receive_messages(self):
+        for m in self.msgs:
+            yield m
+        raise RuntimeError("transport closed")
+
+
+def _rc_unknown(query):
+    """Run the reader with no process handle (exit status unknown) -> (returncode, stderr tail)."""
+    async def go():
+        p = worker_sdk.SDKProcess(None)
+        p.client = type("C", (), {})()
+        p.client._transport = FakeTransport()
+        p.client._transport._process = None
+        p.client._query = query
+        p._reader = asyncio.create_task(p._read())
+        while await p.stdout.readline():
+            pass
+        return await p.wait(), list(p.stderr.lines)
+    return asyncio.run(go())
+
+
+def test_unknown_exit_after_a_result_is_clean():
+    rc, err = _rc_unknown(FakeQuery([{"type": "assistant", "message": {"content": []}}, {"type": "result"}]))
+    assert rc == 0 and any("unknown" in x for x in err)
+
+
+def test_unknown_exit_without_a_result_is_a_crash():
+    rc, _ = _rc_unknown(FakeQuery([{"type": "assistant", "message": {"content": []}}]))
+    assert rc == -1
+    rc, _ = _rc_unknown(FakeQuery([]))
+    assert rc == -1
+
+
+def test_unknown_exit_after_a_stream_error_is_a_crash():
+    rc, err = _rc_unknown(FailingQuery([{"type": "result"}]))   # even right after a result: the stream broke
+    assert rc == -1 and any("sdk stream ended" in x for x in err)
+
+
+def test_known_exit_status_is_kept():
+    async def go():
+        p = worker_sdk.SDKProcess(None)
+        p.client = type("C", (), {})()
+        p.client._transport = FakeTransport()
+        p.client._transport._process.returncode = 137
+        p.client._query = FakeQuery([{"type": "result"}])
+        p._reader = asyncio.create_task(p._read())
+        return await p.wait()
+    assert asyncio.run(go()) == 137
+
+
 def test_worker_uses_the_sdk_and_falls_back_to_the_cli(monkeypatch):
     w = mkworker("wsd2")
     config.C.setdefault("workers", {})["backend"] = "sdk"
@@ -113,6 +167,11 @@ def test_worker_uses_the_sdk_and_falls_back_to_the_cli(monkeypatch):
         return FakeProc()
     monkeypatch.setattr(worker_sdk.SDKProcess, "start", staticmethod(ok_start))
     monkeypatch.setattr(workers, "is_archived", lambda p: False)
+
+    async def room(w=None):
+        return None   # capacity is not under test: no wave wait (earlier tests' starts) and no load probe
+    monkeypatch.setattr(workers.manager, "capacity_reason", room)
+    monkeypatch.setattr(workers.manager, "_starts", [])
     try:
         asyncio.run(_ensure(w))
         assert w.backend == "sdk" and started and started[0].cli_path.endswith("wsd2-claude")

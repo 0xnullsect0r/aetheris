@@ -295,3 +295,39 @@ def test_turn_open_unit(tmp_path):
 def test_bad_worker_id_rejected(rt):
     r = rt.run("status", "../evil")
     assert r.returncode != 0 and "bad worker id" in r.stderr
+
+
+TREE_AGENT = r'''
+import json, os, signal, subprocess, sys, threading
+threading.Timer(60, lambda: os._exit(9)).start()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)            # a TERM-based stop would not end this one
+kid = subprocess.Popen([sys.executable, "-c",
+                        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+sys.stdout.write(json.dumps({"type": "assistant", "kid": kid.pid}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    pass
+'''
+
+
+def test_kill_sigkills_the_whole_tree_at_once(rt, tmp_path):
+    """agent_runner kill (the owner's hard Stop on the host): the service, the agent (which ignores TERM) and its
+    child tool process (which ignores TERM too) all die by SIGKILL at once; rc -9 is written so a streaming
+    attach ends."""
+    (tmp_path / "fake_agent.py").write_text(TREE_AGENT)
+    a = rt.attach("wk")
+    hdr = a.ev()
+    kid = a.ev()["kid"]
+    st = rt.status("wk")
+    agent, serve = st["pid"], int((rt.dir / "wk" / f"serve.{hdr['gen']}").read_text())
+    assert all(agent_runner._pid_alive(p) for p in (agent, serve, kid))
+    t0 = time.time()
+    r = rt.run("kill", "wk")
+    assert r.returncode == 0
+    out = json.loads(r.stdout)
+    assert time.time() - t0 < 6                                      # no 10 s TERM wait
+    assert {agent, serve, kid} <= set(out["killed"]) and out["alive"] is False
+    assert _wait(lambda: not any(agent_runner._pid_alive(p) for p in (agent, serve, kid)), 5)
+    assert (rt.dir / "wk" / f"rc.{hdr['gen']}").read_text() == "-9"
+    assert a.ev()["type"] == "aetheris_runner_exit"
+    assert rt.run("kill", "nothing-here").returncode == 0          # an unknown agent: a no-op

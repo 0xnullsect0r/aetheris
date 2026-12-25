@@ -698,6 +698,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     brain's own audit tool): restarts happen, but review/nag/snapshot state is left to the loop, so an ad-hoc
     audit never makes the loop skip a review it still owes."""
     bookkeeping = act if bookkeeping is None else (bookkeeping and act)
+    from . import hold as _hold
+
+    def acting() -> bool:
+        """act, unless a Stop/hold arrived since the tick began: every act phase checks it again, so nothing is
+        restarted, resumed or asked after the owner pressed Stop mid-tick."""
+        return act and not _hold.active()
     a = Audit()
     now = time.time()
     pc = await (probe_worker_host_fn or probe_worker_host)()
@@ -746,10 +752,10 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         cause = "; ".join(causes) or "unknown (they exited together; see journalctl --user -u aetheris)"
         msg = f"mass stop: {len(dropped)} workers stopped at once ({', '.join(dropped)}). Root cause: {cause}"
         log.warning(msg)
-        if act:
+        if acting():
             db.audit("aetheris", "mass_stop", msg)
         a.alerts.append(msg)
-        if act:  # only the workers that were stopped on purpose stay stopped (one /stop never gags the rest)
+        if acting():  # only the workers that were stopped on purpose stay stopped (one /stop never gags the rest)
             for wid in dropped:
                 w = manager.get(wid)
                 if w and w.status != "stopped" and not _alive(w, sessions):
@@ -758,13 +764,13 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         db.kv_set("proactive_snapshot", {"ts": now, "working": working_now})
 
     # ---- workers cut off by a restart but still running: re-attach their output relay (never a dead stream)
-    if act and sessions and hasattr(manager, "reattach_orphans"):
+    if acting() and sessions and hasattr(manager, "reattach_orphans"):
         for wid in manager.reattach_orphans(sessions):
             w_ = manager.get(wid)
             a.actions.append(f"re-attached the output of the agent in thread "
                              f"'{threads.title(w_.project) if w_ else wid}' after a restart")
     # ---- duplicates: one canonical worker per repo; superseded, inactive records are retired (needs live sessions)
-    if act and hasattr(manager, "retire_duplicates"):
+    if acting() and hasattr(manager, "retire_duplicates"):
         for old, keep in await manager.retire_duplicates(sessions, "proactive audit"):
             a.actions.append(f"retired duplicate {old}: superseded by {keep}, the repo's canonical worker")
 
@@ -789,6 +795,11 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if latest["status"] in ("stopped", "gone"):
             # deliberately stopped or superseded. Not archived and not paused = still an open project with no agent:
             # the closing invariant makes sure it gets an answer (it used to be skipped forever)
+            from .workers import owner_stopped
+            if latest["status"] == "stopped" and latest["id"] in owner_stopped():
+                # hard-stopped by the owner: nothing restarts or asks about it; the owner's message resumes it
+                a.info.append(f"{threads.title(key)}: stopped by the owner (resumes when the owner writes to it)")
+                continue
             if st.get("state") not in ("done", "paused"):
                 open_keys[key] = latest
             continue
@@ -799,7 +810,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if st.get("state") == "done":
             # archived: never resumed, nudged or reviewed, and nothing of it may run. Anything still running
             # (a turn in flight, a copy orphaned by a restart on the worker host) is halted.
-            if act:
+            if acting():
                 for r in rs:
                     if r["status"] in ("stopped", "gone"):
                         continue
@@ -815,7 +826,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         open_keys[key] = latest
         # other open workers of the same kind in the same repo are superseded: retire them (one agent per repo),
         # unless still busy here or an orphan still inside its allowed window (it may be mid-deploy)
-        if act and one_per_repo and hasattr(manager, "retire"):
+        if acting() and one_per_repo and hasattr(manager, "retire"):
             for r in rs:
                 if r["id"] == latest["id"]:
                     continue
@@ -837,7 +848,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if idle >= STALL_S:   # a turn in flight but nothing happening: stalled, not working
                 flag = f"{bw.id}:{int(getattr(bw, 'last_activity', 0))}"
                 told = db.kv_get("stall_told", []) or []
-                if flag not in told and act:
+                if flag not in told and acting():
                     a.alerts.append(f"thread '{threads.title(key)}' looks stalled: its agent has done nothing for "
                                     f"{int(idle / 60)} min (last: {(getattr(bw, 'last_step', '') or '?')[:80]})")
                     db.kv_set("stall_told", (told + [flag])[-50:])
@@ -861,7 +872,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 if w.id in interrupted:
                     interrupted.pop(w.id, None)
                     cur_int = db.kv_get("interrupted_workers", {}) or {}
-                    if cur_int.pop(w.id, None) is not None and act:
+                    if cur_int.pop(w.id, None) is not None and acting():
                         db.kv_set("interrupted_workers", cur_int)
         if state == "orphaned" and not orphan_idle:
             age = now - interrupted.get(w.id, now)
@@ -869,7 +880,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 a.info.append(f"{threads.title(key)}: cut off by a restart and its session log has not changed for "
                               f"{int(quiet / 60)} min (stalled)")
                 age = max(age, ORPHAN_GRACE_S)   # nothing is happening in it: resume now instead of waiting
-            if age < ORPHAN_GRACE_S or not act:
+            if age < ORPHAN_GRACE_S or not acting():
                 a.info.append(f"{threads.title(key)}: {w.id} orphaned by a restart, still running on {WS} "
                               f"({int(age / 60)} min; resumed when it ends or after {ORPHAN_GRACE_S // 60} min)")
                 explained[key] = "orphaned by a restart, its session is still writing"
@@ -884,7 +895,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             continue
         if st.get("state") == "waiting" and st.get("sig") == sig:
             from . import limbo
-            if act and not st.get("asked") and not limbo.pending_question(key):
+            if acting() and not st.get("asked") and not limbo.pending_question(key):
                 # marked waiting but nobody was asked anything (e.g. the brain's mark): ask once, so it can't hang
                 text = (st.get("note") or "").strip() or limbo.owner_items(latest["last_result"] or "")
                 qid = limbo.create_question(w.id, f"{threads.title(key)} is waiting on you: {text[:600]}", key)
@@ -898,7 +909,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if w.kind == "planner" and latest["status"] != "exited" and latest["id"] not in interrupted:
             from . import limbo
             idle_p = now - (latest["last_activity"] or getattr(w, "last_activity", 0) or now)
-            if act and idle_p >= NUDGE_IDLE_S and not limbo.pending_question(key):
+            if acting() and idle_p >= NUDGE_IDLE_S and not limbo.pending_question(key):
                 # an idle planner waits for the owner: make that a question they see, once, instead of silence
                 tail = " ".join((latest["last_result"] or "").split())[-600:] or "(no result yet)"
                 qid = limbo.create_question(w.id, f"{threads.title(key)}: the planner is waiting for you: {tail}", key)
@@ -918,9 +929,9 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             continue
         if latest["id"] in interrupted or latest["status"] == "exited":
             why = f"{config.NAME} restarted mid-turn" if latest["id"] in interrupted else "the worker process exited"
-            if act and await _resume(w, why, a, manager, sessions=sessions):
+            if acting() and await _resume(w, why, a, manager, sessions=sessions):
                 busy_keys.add(key)
-            elif not act:
+            elif not acting():
                 a.review.append(f"{threads.title(key)}: {w.id} interrupted ({why}); would be resumed")
             continue
         from . import limbo
@@ -929,7 +940,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             # the check failed) or makes it WAITING (owner-only items), instead of leaving it to judgement
             limbo.invariant({key}, now, a)
             try:
-                outcome = await limbo.handle(w, latest, key, a, manager, sessions, now, act=act)
+                outcome = await limbo.handle(w, latest, key, a, manager, sessions, now, act=acting())
             except Exception as e:
                 log.exception("limbo rule failed for %s", key)
                 limbo.note(key, "unhandled", now)
@@ -941,7 +952,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if not looks_done and not waits:
             idle_s = now - (getattr(w, "last_activity", 0) or now)
             if idle_s >= NUDGE_IDLE_S:
-                if act:
+                if acting():
                     if await _resume(w, f"idle {int(idle_s / 60)} min with the task unfinished", a, manager,
                                      prompt=NUDGE_PROMPT, sessions=sessions):
                         busy_keys.add(key)
@@ -984,14 +995,14 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if bookkeeping:
             rv[key] = {"sig": sig, "ts": now, "n": n + 1}
     a.open_projects = list(live_by_project)
-    if act:
+    if acting():
         closing_invariant(open_keys, busy_keys, explained, manager, a, now)
     if limbo_seen:
         log.info("limbo rule: %d project(s): %s", len(limbo_seen),
                  ", ".join(f"{threads.title(k)}={v}" for k, v in sorted(limbo_seen.items())))
     else:
         log.info("limbo rule: no project in limbo")
-    if act:
+    if acting():
         from . import limbo as _limbo
         try:
             await _limbo.answered_questions(manager, a)
@@ -999,7 +1010,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             log.exception("limbo: answered questions failed")
     if bookkeeping:
         db.kv_set("proactive_reviewed", rv)
-    if act:  # forget interrupted entries of workers that are gone/retired (fresh read: _resume pops its own)
+    if acting():  # forget interrupted entries of workers that are gone/retired (fresh read: _resume pops its own)
         cur = db.kv_get("interrupted_workers", {}) or {}
         keep = {k: v for k, v in cur.items() if manager.get(k) is not None and manager.get(k).status != "stopped"}
         if keep != cur:
@@ -1018,7 +1029,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
 
     # ---- promises: reviewed when due/stale (backoff), or at once when their project changed; escalated when
     # nagged repeatedly. Each line carries the linked project's LIVE state, so the brain checks instead of guessing.
-    if act:
+    if acting():
         try:
             for old, keep in collapse_duplicate_promises():
                 a.actions.append(f"merged duplicate promise P{old} into P{keep}")
@@ -1048,7 +1059,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if cur:
                 a.promise_sigs[str(p["id"])] = cur
             continue
-        if act and not changed and (p["nags"] or 0) > ESCALATE_NAGS:
+        if acting() and not changed and (p["nags"] or 0) > ESCALATE_NAGS:
             # nagged past the escalation and nothing moved: drop it with a record instead of nagging forever
             promise_resolve(p["id"], f"auto: nagged {p['nags']}x with no progress in its project; dropped", "dropped")
             a.actions.append(f"dropped promise P{p['id']} after {p['nags']} reminders with no progress: "
@@ -1056,7 +1067,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             a.alerts.append(f"I dropped a promise nobody acted on after {p['nags']} reminders: {p['text'][:160]} "
                             "(tell the owner once, plainly)")
             continue
-        if due and act:
+        if due and acting():
             told = db.kv_get("promise_due_told", []) or []
             if p["id"] not in told:
                 a.alerts.append(f"promise due now (tell the owner where it stands): {p['text'][:200]}")
@@ -1196,7 +1207,7 @@ async def tick(bot, use_llm: bool = True) -> Audit:
             thread_report(a, await bot.ensure_agent_threads(recent_sessions()))
         except Exception:
             log.exception("agent thread check failed")
-    if hasattr(bot, "resume_project"):  # timed pauses end by themselves (a paused project used to stay paused for good)
+    if hasattr(bot, "resume_project") and not hold.active():  # timed pauses end by themselves (a paused project used to stay paused for good)
         for key in pauses_ended():
             try:
                 out = await bot.resume_project(key, None)
@@ -1236,7 +1247,7 @@ async def tick(bot, use_llm: bool = True) -> Audit:
                                 + "; ".join(res["escalated"]))
         except Exception:
             log.exception("selfcheck failed")
-    if a.review and use_llm:
+    if a.review and use_llm and not hold.active():   # a Stop pressed during the tick: no judgement turn
         waited = 0.0
         while "main" in brain.inflight and waited < JUDGE_WAIT_S:
             await asyncio.sleep(5)

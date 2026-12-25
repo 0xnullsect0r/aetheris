@@ -118,6 +118,57 @@ def _protected_pids() -> set[int]:
     return out
 
 
+def _children() -> dict[int, list[int]]:
+    kids: dict[int, list[int]] = {}
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            ppid = int((p / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(p.name))
+    return kids
+
+
+def _ancestors() -> set[int]:
+    out, pid = set(), os.getpid()
+    while pid > 1:
+        out.add(pid)
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def tree(*roots: int) -> list[int]:
+    """roots and every live descendant of them (collected before anything is killed: a killed parent's children
+    are re-parented to init and could no longer be found). Never ourselves or one of our ancestors."""
+    kids, keep = _children(), _ancestors()
+    seen: list[int] = []
+    todo = [r for r in roots if r and r > 1]
+    while todo:
+        pid = todo.pop()
+        if pid in seen or pid in keep:
+            continue
+        seen.append(pid)
+        todo += kids.get(pid, [])
+    return seen
+
+
+def kill_tree(*roots: int, sig: int = signal.SIGKILL) -> list[int]:
+    """Send sig (default SIGKILL: no handler can delay it) to roots and all their descendants. -> pids signalled."""
+    done = []
+    for pid in tree(*roots):
+        try:
+            os.kill(pid, sig)
+            done.append(pid)
+        except OSError:
+            pass
+    return done
+
+
 def main(argv: list[str]) -> int:
     sig, dry, pats = signal.SIGTERM, False, []
     it = iter(argv)
