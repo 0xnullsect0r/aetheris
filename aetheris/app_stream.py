@@ -347,14 +347,26 @@ class WorkerStream:
         emit(self.thread, "turn_end", data, self.turn)
         self.turn = None
 
-    def on_send(self, text: str) -> None:
+    def on_send(self, text: str, begin: bool = True) -> None:
+        """The input goes to the app at once; begin=False: the turn_start waits for begin(), after the agent really
+        started (a failed start then never leaves a turn open: 'working' with nothing running)."""
         o = take_origin()
         if o not in ("app", "silent"):
             emit(self.thread, "message", {"role": "user", "text": text, "source": o or "aetheris"})
+        if begin:
+            self.begin()
+
+    def begin(self) -> None:
         if self.turn is None:
             self._start()
         else:
             self.pending += 1
+
+    def fail_start(self, why: str = "") -> None:
+        """The agent could not be started for this input (or was stopped while starting): close an open turn."""
+        if self.turn is not None:
+            self._end("error" if why != "stopped" else "interrupted")
+        self.pending = 0
 
     def on_line(self, ev: dict) -> None:
         t = ev.get("type")

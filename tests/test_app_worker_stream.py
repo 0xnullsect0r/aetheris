@@ -212,3 +212,26 @@ def test_partial_messages_flag_only_with_the_app():
 def test_flatten():
     assert app_stream.flatten(None) == "" and app_stream.flatten("plain") == "plain"
     assert app_stream.flatten([{"type": "text", "text": "a"}, {"type": "document"}]) == "a\n[document]"
+
+
+def test_turn_starts_only_once_the_agent_runs_and_a_failed_start_closes_it(monkeypatch):
+    """The input reaches the app at once, but turn_start waits for begin() (after ensure_running); a failed or
+    stopped start closes the turn: the app never shows 'working' with nothing running."""
+    from aetheris import app_stream as S
+    events = []
+    monkeypatch.setattr(S, "emit", lambda thread, kind, data=None, turn=None, *a, **k: events.append(kind))
+
+    class W:
+        id, kind, project = "wt1", "builder", "turnproj"
+    st = S.WorkerStream(W()) if hasattr(S, "WorkerStream") else None
+    if st is None:
+        import pytest
+        pytest.skip("no WorkerStream class")
+    st.on_send("hello", begin=False)
+    assert "turn_start" not in events and st.turn is None
+    st.begin()
+    assert events.count("turn_start") == 1 and st.turn is not None
+    st.fail_start("boom")
+    assert "turn_end" in events and st.turn is None
+    st.fail_start("again")                 # nothing open: no second turn_end
+    assert events.count("turn_end") == 1

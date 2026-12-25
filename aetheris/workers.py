@@ -501,8 +501,12 @@ class Worker:
         if h.get("turn_open"):
             self.busy = True
             self.set_status("running")
-        elif self.status != "running":
-            self.set_status("idle")
+        else:
+            if self.status != "running":
+                self.set_status("idle")
+            app = app_stream.worker_stream(self)
+            if app and app.turn is not None:
+                app.on_exit(0)   # the host's turn ended while we were away: the app's open turn ends too
         self._reader = asyncio.create_task(self._read_loop())
         db.audit("aetheris", "runner_reattach", f"{self.id} ({self.project}) gen {h.get('gen')} from byte "
                  f"{h.get('offset')}, turn {'open' if h.get('turn_open') else 'closed'}")
@@ -765,16 +769,23 @@ class Worker:
                 room = True   # a re-send or resume of the room turn itself (quick restart, the proactive loop)
         app = app_stream.worker_stream(self)
         if app:
-            app.on_send(text)   # the input (unless the app echoed it already) and a turn_start
+            app.on_send(text, begin=False)   # the input now (unless the app echoed it); turn_start once it runs
         self.turn_steps = 0
         queued = [] if room else manager.take_queued(self.id)   # owner tasks never ride along in a room turn
         if queued:  # tasks parked while this worker was busy elsewhere (e.g. an orphaned session) ride along
             text += "\n\n" + "\n\n".join(f"({config.NAME}) Additional task queued for you while you were busy, "
                                          f"do it after the above:\n{q}" for q in queued)
         kills = getattr(self, "_kills", 0)
-        await self.ensure_running()
-        hold.check(f"sending {self.project}'s agent ({self.id}) a turn")   # a Stop pressed while it started
+        try:
+            await self.ensure_running()
+            hold.check(f"sending {self.project}'s agent ({self.id}) a turn")   # a Stop pressed while it started
+        except BaseException as e:
+            if app:
+                app.fail_start("stopped" if isinstance(e, (hold.Held, asyncio.CancelledError)) else str(e))
+            raise
         if getattr(self, "_kills", 0) != kills:
+            if app:
+                app.fail_start("stopped")
             # hard-stopped by the owner while this send was starting it: the Stop wins (never undone by a start
             # that was already in flight); the owner's next message resumes it
             if self.proc_alive() or self.status != "stopped":   # a process started after the kill: it dies too
@@ -794,6 +805,8 @@ class Worker:
         if not content:
             content = [{"type": "text", "text": text or "(empty message)"}]
         msg = {"type": "user", "message": {"role": "user", "content": content}}
+        if app:
+            app.begin()   # the agent runs: now the turn starts (never for a start that failed)
         self.last_input, self.last_images = text, list(images or []) or None
         self.proc.stdin.write((json.dumps(msg) + "\n").encode())
         await self.proc.stdin.drain()
@@ -902,6 +915,9 @@ class Worker:
                 groups.on_worker_exit(self)   # a room turn cut off: the room is told
             except Exception:
                 log.exception("room turn exit of %s", self.id)
+        r = self._reader
+        if app and (r is None or r.done()):
+            app.on_exit(-9)   # no reader will see this process die: close the app's open turn here
         self._app_state()
         return killed
 
