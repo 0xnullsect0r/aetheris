@@ -5,10 +5,13 @@ X-Aetheris-Actor. Logic lives in groups.py; the contract is docs/groups.md."""
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from aiohttp import web
 
-from . import attachments, groups, threads
+from . import attachments, config, groups, threads
+
+log = logging.getLogger("aetheris.groups_api")
 
 P = "/app/v1"
 
@@ -18,6 +21,13 @@ def add_routes(app: web.Application, bot) -> None:
     groups.BOT = bot
     from . import wake
     wake.startup()   # an address stopped by a 401 is enabled again once its token was replaced
+    if config.get("groups.full_history"):
+        try:   # the earlier history of full-history agents, copied into the guests' conversations once
+            res = groups.backfill_history()
+            if any(res.values()):
+                log.info("group history backfill: %s", res)
+        except Exception:
+            log.exception("group history backfill failed")
 
     def _gid(req) -> str | None:
         g = req.match_info["gid"]

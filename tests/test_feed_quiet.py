@@ -63,10 +63,10 @@ def mkbot(reply, answer_qid=None):
     return b, sent, Brain()
 
 
-def ask(qid="q1", urgency="normal"):
+def ask(qid="q1", urgency="normal", question="Which design?"):
     db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES(?,?,?,?,?,?,?)",
-          qid, "w1", "Which design?", json.dumps(["A", "B"]), urgency, "pending", time.time())
-    api.hold_question_card(qid, {"qid": qid, "worker_id": "w1", "project": None, "question": "Which design?",
+          qid, "w1", question, json.dumps(["A", "B"]), urgency, "pending", time.time())
+    api.hold_question_card(qid, {"qid": qid, "worker_id": "w1", "project": None, "question": question,
                                  "options": ["A", "B"], "urgency": urgency})
 
 
@@ -107,7 +107,8 @@ def test_no_cards_while_away_then_shown_on_return(monkeypatch):
     monkeypatch.setattr(av, "route", lambda urgency, a=None: "queue")
     assert not api.show_question_card("q3") and CARDS == []
     assert api.show_question_card("q3", force=True)           # e.g. critical / explicit
-    ask("q4")
+    ask("q4", question="Which colour for the header?")
+    ask("q5")                                                 # the same question as q3 again: never a second card
     monkeypatch.setattr(av, "route", lambda urgency, a=None: "dm")
     assert api.show_pending_cards() == ["q4"]
 

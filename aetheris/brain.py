@@ -165,14 +165,17 @@ TOOLS = [
         "name: renames the project and its thread) | budget (the weekly Claude usage governor; text = status | "
         "refresh | 'set N%' (the owner's own usage figure) | override [hours] (with project: never throttled) | "
         "clear-override | queue | clear-queue) | restart_self (text = why: restart your own service to apply a fix; "
-        "it happens once no turn is running, never mid-turn; do it yourself when a fix needs it, don't ask first). "
+        "it happens once no turn is running, never mid-turn; do it yourself when a fix needs it, don't ask first) | "
+        "hold (text = status | stop [reason] | clear: the owner's Stop switch. While on, nothing starts or resumes "
+        "and nothing proactive is sent; clear it ONLY when the owner says go) | stop_all (stop every running agent: "
+        "text null = see which would stop; text 'confirm' after warning the owner (never bulk-stop unasked)). "
         "cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
-                                                             "budget", "restart_self"]},
+                                                             "budget", "restart_self", "hold", "stop_all"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT},
         "required": ["action", "project", "cwd", "text", "worker_id", "thread_id"]}},
     {'name': 'run_shell',
@@ -431,7 +434,13 @@ def _g_workers(i):
     if a == "send":
         return "send_to_worker", {"worker_id": i.get("worker_id") or "", "text": i.get("text") or ""}
     if a == "stop":
+        if (i.get("worker_id") or "").strip().lower() == "all":
+            return "stop_all", {"confirm": False}
         return "stop_worker", {"worker_id": i.get("worker_id") or ""}
+    if a == "stop_all":
+        return "stop_all", {"confirm": (i.get("text") or "").strip().lower() == "confirm"}
+    if a == "hold":
+        return "hold", {"text": i.get("text") or "status"}
     if a == "audit":
         return "proactive_audit", {}
     if a == "answer":
@@ -713,6 +722,9 @@ def compact_prompt(conversation: str) -> str:
             f"\n\n<conversation>\n{conversation[-150000:]}\n</conversation>")
 
 
+SELF_JOBBED = {"run_shell", "ssh", "pass_run", "job_status", "job", "hold", "stop_all", "stop_worker"}   # these detach through jobs.run themselves
+
+
 def _governor_line() -> str:
     try:
         from . import governor
@@ -734,6 +746,8 @@ class Brain:
         self._last_text: dict[str, str] = {}  # key -> all text the last turn said (promise capture)
         self.inflight: dict[str, float] = {}  # key -> start time of the turn being processed (deploy waits on it)
         self.app_turns: dict[str, object] = {}  # key -> app_stream.BrainTurn of the running turn (app on)
+        self.turn_tasks: dict[str, dict] = {}   # key -> {"task", "owner": bool, "since"} of the turn running now
+        self._preempted: dict[str, str] = {}    # key -> why its running turn was interrupted (inbox)
 
     # ---------- context ----------
     def context_block(self, where: str) -> str:
@@ -869,52 +883,102 @@ class Brain:
         t = self._compacting.get(key)
         return bool(t and not t.done())
 
+    def preempt(self, key: str, why: str) -> bool:
+        """Interrupt the turn running for key now (the owner's messages come first). A background turn runs again
+        after the owner's reply; an owner turn is re-read together with the new messages. -> interrupted."""
+        cur = self.turn_tasks.get(key)
+        t = cur and cur.get("task")
+        if not t or t.done():
+            return False
+        self._preempted[key] = why
+        t.cancel()
+        db.audit("aetheris", "turn_preempted", f"{key} ({'owner' if cur.get('owner') else 'background'} turn): {why}")
+        return True
+
     async def handle(self, key: str, text: str, where: str, on_progress=None, on_notice=None,
-                     auto_ack: bool = False, images: list[str] | None = None) -> str:
+                     auto_ack: bool = False, images: list[str] | None = None, _app_thread=None,
+                     _owner_batch: bool = False) -> str:
         """on_progress(text): awaited with the acknowledgement/what-I'm-doing text the model writes alongside
         tool calls, so the owner sees it before the tools run. If the final text was already sent that way, the
         return value is "" (nothing more to send). images: attachment ids the owner sent with text (image blocks
-        of this turn's user message; history keeps a text stand-in)."""
-        app_thread = app_stream.brain_input(key, text, where)   # the app's view of this turn (None: app off)
+        of this turn's user message; history keeps a text stand-in).
+        The owner's messages to main go through aetheris.inbox (instant ack, batched, preempting background turns);
+        _owner_batch/_app_thread are inbox's own call."""
+        from . import inbox
+        owner_msg = (key == "main" and not where.startswith("background") and not is_voice(where)
+                     and not (text or "").lstrip().startswith("("))
+        if owner_msg and not _owner_batch and inbox.enabled():
+            return await inbox.submit(self, key, text, where, on_progress, on_notice, auto_ack, images)
+        app_thread = _app_thread if _owner_batch else app_stream.brain_input(key, text, where)
         if not where.startswith("background") and not (text or "").lstrip().startswith("("):
             av.owner_back(text)   # "I'm back": ends an open-ended unavailability before this turn reads <context>
         if key == "main" and is_voice(where):
             return await self._handle_voice(key, text, where, app_thread, on_progress)
         lock = self.locks.setdefault(key, asyncio.Lock())
-        self.activity[key] = "waiting for the previous message to finish" if lock.locked() else "thinking"
-        # Compaction holds the lock only for its final splice (a DB read+write). If a reply would wait on it,
-        # say so (on_notice) and say when it's done; otherwise the reply runs on the existing history.
-        waited_on_compact = lock.locked() and key in self._splicing
-        if waited_on_compact and on_notice:
-            await _safe(on_notice, COMPACT_NOTICE)
-        async with lock:
+        reruns = 0
+        while True:
+            if not _owner_batch and inbox.has_pending(key):
+                await inbox.wait_idle(key, 900)      # the owner's messages first
+            self.activity[key] = "waiting for the previous message to finish" if lock.locked() else "thinking"
+            # Compaction holds the lock only for its final splice (a DB read+write). If a reply would wait on it,
+            # say so (on_notice) and say when it's done; otherwise the reply runs on the existing history.
+            waited_on_compact = lock.locked() and key in self._splicing
             if waited_on_compact and on_notice:
-                await _safe(on_notice, COMPACT_DONE)
-            self.inflight[key] = time.time()
-            em = app_stream.BrainTurn(key, app_thread, where.startswith("background")) if app_thread else None
-            self.__dict__.setdefault("app_turns", {})[key] = em
+                await _safe(on_notice, COMPACT_NOTICE)
+            async with lock:
+                if waited_on_compact and on_notice:
+                    await _safe(on_notice, COMPACT_DONE)
+                if not _owner_batch and inbox.has_pending(key) and reruns < 20:
+                    reruns += 1
+                    continue                          # an owner message came in while this waited: it goes first
+                child = asyncio.get_running_loop().create_task(
+                    self._locked_turn(key, text, where, on_progress, auto_ack, images, app_thread))
+                self.turn_tasks[key] = {"task": child, "owner": owner_msg or _owner_batch, "since": time.time()}
+                try:
+                    return await child
+                except asyncio.CancelledError:
+                    me = asyncio.current_task()
+                    if not child.cancelled() or (me is not None and me.cancelling()) or key not in self._preempted:
+                        raise
+                    why = self._preempted.pop(key, "")
+                    if _owner_batch:
+                        raise inbox.Preempted(why)
+                finally:
+                    if self.turn_tasks.get(key, {}).get("task") is child:
+                        self.turn_tasks.pop(key, None)
+            # a background turn interrupted for the owner: it runs again once the owner has the reply
+            reruns += 1
+            if reruns > 20:
+                return ""
+
+    async def _locked_turn(self, key, text, where, on_progress, auto_ack, images, app_thread) -> str:
+        from . import hold
+        hold._override.set(False)   # the brain acts as itself: an owner override of the caller never leaks into it
+        self.inflight[key] = time.time()
+        em = app_stream.BrainTurn(key, app_thread, where.startswith("background")) if app_thread else None
+        self.__dict__.setdefault("app_turns", {})[key] = em
+        try:
             try:
-                try:
-                    reply = await self._dispatch_turn(key, text, where, on_progress, auto_ack, images)
-                    if not self.failed.get(key) and db.kv_get("safe_mode_notified"):
-                        db.kv_set("safe_mode_notified", None)   # the brain thinks again: a new episode may notify
-                except BaseException:
-                    if em:
-                        em.end("interrupted")
-                    raise
-                try:
-                    proactive.capture_promises(self._last_text.get(key, ""), key,
-                                               self._turn_worker.pop(key, None))
-                except Exception:
-                    log.debug("promise capture failed", exc_info=True)
-                return reply
-            finally:
-                self.inflight.pop(key, None)
-                self.activity.pop(key, None)
-                self.__dict__.get("app_turns", {}).pop(key, None)
-                if self.needs_compact(self._load(key)):
-                    self.schedule_compact(key)  # background; never delays this or the next reply
-                self.schedule_precompact(key)
+                reply = await self._dispatch_turn(key, text, where, on_progress, auto_ack, images)
+                if not self.failed.get(key) and db.kv_get("safe_mode_notified"):
+                    db.kv_set("safe_mode_notified", None)   # the brain thinks again: a new episode may notify
+            except BaseException:
+                if em:
+                    em.end("interrupted")
+                raise
+            try:
+                proactive.capture_promises(self._last_text.get(key, ""), key,
+                                           self._turn_worker.pop(key, None))
+            except Exception:
+                log.debug("promise capture failed", exc_info=True)
+            return reply
+        finally:
+            self.inflight.pop(key, None)
+            self.activity.pop(key, None)
+            self.__dict__.get("app_turns", {}).pop(key, None)
+            if self.needs_compact(self._load(key)):
+                self.schedule_compact(key)  # background; never delays this or the next reply
+            self.schedule_precompact(key)
 
     async def _handle_voice(self, key: str, text: str, where: str, app_thread, on_progress) -> str:
         """A spoken turn from the phone's voice assistant (surface voice-assistant) comes first: it doesn't wait for
@@ -1207,11 +1271,23 @@ class Brain:
 
     # ---------- tools ----------
     async def _run_tool(self, name: str, inp: dict, key: str) -> str:
-        try:
-            return await self._tool(name, inp, key)
-        except Exception as e:
-            log.exception("tool %s failed", name)
-            return f"ERROR: {type(e).__name__}: {e}"
+        async def go() -> str:
+            try:
+                return await self._tool(name, inp, key)
+            except Exception as e:
+                log.exception("tool %s failed", name)
+                return f"ERROR: {type(e).__name__}: {e}"
+        after = float(config.get("tools.background_after_s") or 0)
+        never = set(config.get("tools.never_background") or []) | SELF_JOBBED
+        if after <= 0 or name in never or (name == "workers" and (inp or {}).get("action") in ("list", "hold", "stop", "stop_all", "answer")):
+            return await go()
+        # a call still running after `after` seconds goes on as a background job: the chat is never blocked for
+        # minutes (the owner can be answered meanwhile; the result is reported when it finishes)
+        task = asyncio.ensure_future(go())
+        done, _ = await asyncio.wait({task}, timeout=after)
+        if done:
+            return task.result()
+        return jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key)
 
     async def _tool(self, name: str, inp: dict, key: str) -> str:
         db.audit("brain", f"tool:{name}", json.dumps(inp)[:1000])
@@ -1283,8 +1359,16 @@ class Brain:
             w = manager.get(inp["worker_id"])
             if not w:
                 return "ERROR: no such worker"
-            await w.stop()
-            return f"{w.id} stopped"
+            from . import control
+            return await control.stop_agent(w, "aetheris")
+        if name == "stop_all":
+            from . import control
+            r = await control.stop_all(manager, bool(inp.get("confirm")), "aetheris")
+            return r["text"] if r["ok"] else ("NOT STOPPED (warn the owner first, then call stop_all text=confirm): "
+                                              + r["text"])
+        if name == "hold":
+            from . import control
+            return await control.command(inp.get("text") or "status", manager, "aetheris")
         if name == "send_to_worker":
             w = manager.get(inp["worker_id"])
             if not w:
@@ -1309,6 +1393,12 @@ class Brain:
             return await self.bot.open_worker("planner", inp["project"], inp["cwd"], inp["brief"], None)
         if name == "start_builder":
             return await self.bot.open_worker("builder", inp["project"], inp["cwd"], inp["task"], inp.get("thread_id"))
+        if name in ("run_shell", "ssh"):
+            from . import safe_kill
+            why = safe_kill.check(inp.get("command") or "")
+            if why:
+                db.audit("aetheris", "kill_refused", f"{name}: {why}: {(inp.get('command') or '')[:200]}")
+                return safe_kill.refusal(why)
         if name == "run_shell":
             t = max(5, min(int(inp.get("timeout_seconds") or 60), 900))
             return await jobs.run("run_shell", inp["command"], run_shell(inp["command"], t), key, t,

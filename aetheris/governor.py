@@ -630,11 +630,15 @@ async def loop(bot, manager) -> None:
     """Refresh the reading and start what the queue may start, every refresh_minutes."""
     while True:
         try:
+            from . import hold
             if enabled():
                 await refresh()
-                maybe_ask_priorities(bot)
-                await resume_at_green(bot, manager)
-                await drain(bot, manager)
+                if hold.active():   # the owner's Stop: nothing starts or resumes from here, nothing is asked
+                    db.audit("aetheris", "governor_held", f"queue {len(queue())}, paused {len(budget_paused())}")
+                else:
+                    maybe_ask_priorities(bot)
+                    await resume_at_green(bot, manager)
+                    await drain(bot, manager)
         except asyncio.CancelledError:
             raise
         except Exception:

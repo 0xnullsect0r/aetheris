@@ -140,6 +140,15 @@ class Hub:
                 ev = {"id": eid, **ev}
                 self._maybe_prune()
             self.publish(ev)
+            if kind == "message" and payload.get("role") not in ("user", "system") and not thread.startswith("group:"):
+                log_delivery(thread, payload, ev.get("id"))
+            if persist and thread.startswith("project:") and kind in ("message", "notice", "question") \
+                    and config.get("groups.full_history"):
+                try:
+                    from . import groups
+                    groups.mirror_event(thread, ev)   # guests with full history see the agent's whole conversation
+                except Exception:
+                    log.exception("group mirror of %s failed", thread)
             return ev
         except Exception:
             log.exception("app event %s/%s failed", thread, kind)
@@ -264,6 +273,16 @@ class Hub:
 
 
 hub = Hub()
+
+
+def log_delivery(thread: str, data: dict, event_id) -> None:
+    """Every message that reaches the owner in the app is logged (audit 'delivered'): where, from whom, its event id
+    and text, so 'did it reach Ari, when and where' is always answerable (archive action=audit / deliveries)."""
+    try:
+        db.audit(str(data.get("source") or "aetheris")[:40], "delivered",
+                 f"{thread} #{event_id} [{data.get('urgency') or '-'}] {' '.join(str(data.get('text') or '').split())[:400]}")
+    except Exception:
+        log.debug("delivery log failed", exc_info=True)
 
 
 def emit(thread, kind, data=None, turn=None, persist=None):

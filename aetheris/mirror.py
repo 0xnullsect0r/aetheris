@@ -494,9 +494,30 @@ def standby_repos() -> list[str]:
     return sorted(p[len(prefix):] for p in out.splitlines() if p.startswith(prefix + "/"))
 
 
-def pull() -> dict:
+def _classify(targets: list[str], since: float | None) -> dict[str, str]:
+    """One round trip for every target: 'd' (directory), 'f' (file) or absent; with since, a directory with no file
+    changed after it (minus 120 s of clock slack) is 'same' (nothing to bring back)."""
+    if not targets:
+        return {}
+    t_ = f"@{int(since) - 120}" if since else ""
+    script = []
+    for t in targets:
+        q = shlex.quote(dest_path(t))
+        chk = (f"if [ -n \"$(find {q} -newermt {t_} -type f -not -path '*/node_modules/*' -print -quit 2>/dev/null)\" ]; "
+               f"then echo d; else echo same; fi" if since else "echo d")
+        script.append(f"if test -d {q}; then {chk}; elif test -e {q}; then echo f; else echo -; fi")
+    rc, out = _ssh("; ".join(script), 300)
+    kinds = out.split() if rc == 0 else []
+    if len(kinds) != len(targets):   # unexpected output: check them all (the slow, sure way)
+        return {t: "d?" for t in targets}
+    return dict(zip(targets, kinds))
+
+
+def pull(since: float | None = None, parallel: int | None = None) -> dict:
     """Failback: bring the work done on the destination (while it held the work) back here. Newer files win
-    (-u), nothing here is deleted, and every file replaced here is kept under a timestamped backup dir."""
+    (-u), nothing here is deleted, and every file replaced here is kept under a timestamped backup dir.
+    since: the failover time; directories with nothing changed there since are skipped (the copy-back used to
+    rsync every repo one after the other and crawled). Up to `parallel` (mirror.pull_parallel, 4) at once."""
     if not cfg("dest"):
         return {"ok": False, "error": "mirror.dest is not set"}
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -512,17 +533,21 @@ def pull() -> dict:
     # a large local repo exists there only as wip, never as a tree: never pull a partial tree over it
     targets = [t for t in targets if t in {str(p) for p in paths} or t in remote_repos and
                (Path(t) in local_full or not Path(t).exists())]
-    failed, partial, replaced, done = [], [], 0, []
-    for t in targets:
-        is_state = t in {str(p) for p in paths}
-        rc0, out0 = _ssh(f"test -d {shlex.quote(dest_path(t))} && echo d || {{ test -e {shlex.quote(dest_path(t))} "
-                         f"&& echo f; }}; true", 30)
-        kind = out0.strip()
+    kinds = _classify(targets, since)
+    state_set = {str(p) for p in paths}
+    skipped = [t for t in targets if kinds.get(t) == "same"]
+
+    def one(t: str) -> dict:
+        kind = kinds.get(t, "-")
+        if kind == "d?":
+            rc0, out0 = _ssh(f"test -d {shlex.quote(dest_path(t))} && echo d || {{ test -e {shlex.quote(dest_path(t))} "
+                             f"&& echo f; }}; true", 30)
+            kind = out0.strip()
         if kind not in ("d", "f"):
-            continue
+            return {}
         slash = "/" if kind == "d" else ""
         ex = excludes() if kind == "d" else []
-        if is_state and kind == "d":
+        if t in state_set and kind == "d":
             ex += [x for e in cfg("state_exclude") or [] for x in ("--exclude", e)]
         if kind == "d":
             Path(t).mkdir(parents=True, exist_ok=True)
@@ -533,20 +558,32 @@ def pull() -> dict:
             rc = 0 if p.returncode == 24 else p.returncode
         except subprocess.TimeoutExpired:
             rc, p = 124, None
+        r: dict = {"t": t}
         if rc == 23 and p is not None:
             # some files couldn't be written (e.g. root-owned build output): everything else came back. One such
             # file used to fail the whole failback, so the workers stayed on the standby for good
             err = " | ".join(ln for ln in p.stderr.splitlines() if ln.strip())[-300:]
-            partial.append(f"{t}: {err or 'some files or attributes were not transferred (rsync 23)'}")
+            r["partial"] = f"{t}: {err or 'some files or attributes were not transferred (rsync 23)'}"
         elif rc != 0:
             err = ((p.stderr.strip() or p.stdout.strip()) if p else "timeout")[-300:]
-            failed.append(f"{t}: rsync exit {rc}: {err or '(no output)'}")
-            continue
+            r["failed"] = f"{t}: rsync exit {rc}: {err or '(no output)'}"
+            return r
         # '>f.st' = an existing file updated (it went to the backup dir); '>f+++' = new here
-        replaced += sum(1 for ln in p.stdout.splitlines() if ln.startswith(">f") and "+++++" not in ln[:12])
-        done.append(t)
-    res = {"ok": not failed, "pulled": len(done), "replaced": replaced, "failed": failed, "partial": partial,
-           "backup_dir": str(backup) if replaced else ""}
+        r["replaced"] = sum(1 for ln in p.stdout.splitlines() if ln.startswith(">f") and "+++++" not in ln[:12])
+        r["done"] = True
+        return r
+
+    from concurrent.futures import ThreadPoolExecutor
+    n = max(1, int(parallel or cfg("pull_parallel") or 4))
+    todo = [t for t in targets if t not in skipped]
+    with ThreadPoolExecutor(max_workers=n) as ex_:
+        results = list(ex_.map(one, todo))
+    failed = [r["failed"] for r in results if r.get("failed")]
+    partial = [r["partial"] for r in results if r.get("partial")]
+    replaced = sum(r.get("replaced", 0) for r in results)
+    done = [r["t"] for r in results if r.get("done")]
+    res = {"ok": not failed, "pulled": len(done), "skipped_unchanged": len(skipped), "replaced": replaced,
+           "failed": failed, "partial": partial, "backup_dir": str(backup) if replaced else ""}
     _save("last_pull.json", {**res, "at": time.time()})
     return res
 
@@ -654,7 +691,13 @@ def main(argv: list[str]) -> int:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         with open(STATE_DIR / "lock", "w") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)     # wait out a running pass
-            res = pull()
+            since = None
+            if "--since" in argv:
+                try:
+                    since = float(argv[argv.index("--since") + 1])
+                except (IndexError, ValueError):
+                    since = None
+            res = pull(since)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
     if cmd == "status":

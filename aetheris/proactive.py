@@ -1173,6 +1173,21 @@ def thread_report(a: "Audit", th: dict) -> None:
 async def tick(bot, use_llm: bool = True) -> Audit:
     from .brain import brain
     from .workers import manager
+    from . import hold
+    if hold.active():
+        # the owner pressed Stop (or a directive says stop everything): report only. No restarts, nudges, question
+        # cards, judgement turns or messages; detached agents are still re-attached (that starts nothing)
+        a = await audit(manager, act=False)
+        try:
+            if hasattr(manager, "reattach_detached"):
+                for wid in await manager.reattach_detached():
+                    a.info.append(f"re-attached {wid} (its agent kept running)")
+        except Exception:
+            log.exception("re-attach during hold failed")
+        st = hold.state()
+        db.audit("aetheris", "proactive_tick", f"on hold ({st['source']}: {st['reason'][:120]}): report only — "
+                 + a.summary()[:1200])
+        return a
     a = await audit(manager)
     digest, judged, note = "", False, ""
     from .bot import reply_only as _reply_only

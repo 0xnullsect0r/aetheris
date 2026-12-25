@@ -78,10 +78,39 @@ def show_question_card(qid: str, force: bool = False) -> bool:
     data = (db.kv_get(CARDS, {}) or {}).get(qid)
     if not data:
         return False
+    if not force and r["urgency"] != "critical":
+        from . import hold, inbox
+        if hold.active() or inbox.owner_waiting():
+            return False   # on hold, or the owner is waiting for a reply: held (shown after the reply / Resume)
+    dup = duplicate_card(qid, data, shown)
+    if dup:
+        db.kv_set(CARDS_SHOWN, (shown + [qid])[-300:])   # never shown twice under two ids
+        db.audit("aetheris", "question_card_duplicate", f"{qid} = {dup}")
+        return False
     _app_question(qid, "question", data)
     db.kv_set(CARDS_SHOWN, (shown + [qid])[-300:])
     db.audit("aetheris", "question_card", qid)
     return True
+
+
+def duplicate_card(qid: str, data: dict, shown: list[str]) -> str | None:
+    """The id of a still-pending card already shown that asks the same thing (same project, same text or nearly):
+    the audit, limbo and the worker itself could each raise the same question under a new id."""
+    from .proactive import similar
+    text = " ".join(str(data.get("question") or "").split()).lower()
+    if not text:
+        return None
+    me = db.one("SELECT worker_id, question FROM questions WHERE id=?", qid)
+    for r in db.q("SELECT q.id, q.question, q.worker_id, w.project FROM questions q LEFT JOIN workers w "
+                  "ON w.id=q.worker_id WHERE q.status='pending' AND q.id<>?", qid):
+        if r["id"] not in shown:
+            continue
+        same_place = (me and r["worker_id"] == me["worker_id"]) or (r["project"] and r["project"] == data.get("project"))
+        other = " ".join((r["question"] or "").split()).lower()
+        if same_place and (other == text or (min(len(other.split()), len(text.split())) >= 4
+                                              and similar(other, text) >= 0.8)):
+            return r["id"]
+    return None
 
 
 def show_pending_cards() -> list[str]:

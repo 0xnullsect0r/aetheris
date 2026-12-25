@@ -87,6 +87,14 @@ def canonical_row(rows):
 
 
 STEP_PERSIST_S = 15
+KV_RUNNER_POS = "runner_pos"   # worker id -> [generation, byte offset read] of its detached agent's output
+
+
+def backend() -> str:
+    """workers.backend: cli (claude -p, the default) | sdk (the Agent SDK, aetheris.worker_sdk)."""
+    b = (config.get("workers.backend") or "cli").lower()
+    return b if b in ("cli", "sdk") else "cli"
+
 
 
 def _jsonl(raw) -> dict | None:
@@ -320,16 +328,160 @@ class Worker:
                 seen.pop(k, None)
         return False
 
+    def detached(self) -> bool:
+        """This worker runs under the detached runtime (aetheris.agent_runner): its process outlives our link."""
+        return bool(config.get("workers.detached", True)) and backend() != "sdk"
+
+    def _runner_py(self) -> tuple[str, str]:
+        if config.WORKER_HOST:
+            return f"{config.REMOTE_AETHERIS_DIR}/.venv/bin/python", config.REMOTE_AETHERIS_DIR
+        return os.sys.executable, str(Path(__file__).resolve().parent.parent)
+
+    def _runner_pos(self) -> tuple[str, int]:
+        pos = (db.kv_get(KV_RUNNER_POS, {}) or {}).get(self.id) or ["", 0]
+        return str(pos[0] or ""), int(pos[1] or 0)
+
+    def _save_pos(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - getattr(self, "_pos_saved", 0) < 3:
+            return
+        self._pos_saved = now
+        allp = db.kv_get(KV_RUNNER_POS, {}) or {}
+        allp[self.id] = [getattr(self, "_rt_gen", ""), getattr(self, "_rt_offset", 0)]
+        db.kv_set(KV_RUNNER_POS, allp)
+
+    async def runner(self, op: str, timeout: int = 40) -> dict:
+        """agent_runner stop|status on the worker host -> its JSON ({} when it couldn't be reached)."""
+        from . import host
+        py, root = self._runner_py()
+        rc, out = await host.sh(f"PYTHONPATH={shlex.quote(root)} {shlex.quote(py)} -m aetheris.agent_runner {op} "
+                                f"{shlex.quote(self.id)}", timeout)
+        for line in reversed((out or "").splitlines()):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+        return {}
+
+    def _attach_argv(self, env: dict, attach_only: bool = False) -> tuple[list[str], str | None]:
+        """argv of the attach process (ssh to the worker host, or local): starts the agent detached unless it runs
+        already (attach_only: never start it), then streams its output from where we stopped reading."""
+        gen, off = getattr(self, "_rt_gen", "") or "", int(getattr(self, "_rt_offset", 0) or 0)
+        if not gen:
+            gen, off = self._runner_pos()
+        py, root = self._runner_py()
+        tail = [py, "-m", "aetheris.agent_runner", "attach", self.id, gen or "-", str(off)]
+        if not attach_only:
+            tail += ["--reap", self.session_id, "--"] + self._cmd()
+        if config.WORKER_HOST:
+            from . import failover
+            cfg = json.dumps(self._mcp_cfg_dict())
+            q = shlex.quote(self.cwd)
+            mk = (f"{{ test -d {q} || {{ echo 'aetheris: this repo is not on the standby host' >&2; exit 3; }}; }}"
+                  if failover.on_standby() else f"mkdir -p {q}")
+            pre = "" if attach_only else (f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
+                                          f"/tmp/aetheris-{self.id}-mcp.json && cd {q} && ")
+            remote = (pre + f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
+                      f"AETHERIS_WORKER_ID={shlex.quote(self.id)} PYTHONPATH={shlex.quote(root)} exec "
+                      + " ".join(shlex.quote(c) for c in tail))
+            ka = int(config.get("workers.ssh_keepalive_s") or 15)
+            kc = int(config.get("workers.ssh_keepalive_count") or 4)
+            return (["ssh", "-o", "BatchMode=yes", "-o", f"ServerAliveInterval={ka}", "-o", f"ServerAliveCountMax={kc}",
+                     "-o", "ConnectTimeout=30", "-o", "TCPKeepAlive=yes", config.WORKER_HOST, remote], None)
+        Path(self.cwd).mkdir(parents=True, exist_ok=True)
+        env["PYTHONPATH"] = root
+        return tail, self.cwd
+
+    async def _spawn(self, argv: list[str], cwd: str | None, env: dict) -> None:
+        self.proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=cwd, env=env, limit=64 * 1024 * 1024,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+
+    def _env(self) -> dict:
+        env = dict(os.environ)
+        env.pop("ANTHROPIC_API_KEY", None)  # workers use the subscription login, never the capped API key
+        env["MCP_TOOL_TIMEOUT"] = str(7 * 24 * 3600 * 1000)
+        env["AETHERIS_WORKER_ID"] = self.id
+        return env
+
+    async def reattach(self) -> bool:
+        """Attach to this worker's detached agent if it still runs on the host (after a dropped link or our own
+        restart). Never starts one. -> attached."""
+        if not self.detached() or self.proc_alive():
+            return self.proc_alive()
+        env = self._env()
+        argv, cwd = self._attach_argv(env, attach_only=True)
+        try:
+            await self._spawn(argv, cwd, env)
+            head = await asyncio.wait_for(self.proc.stdout.readline(), 60)
+            h = json.loads(head) if head else {}
+        except Exception:
+            h = {}
+        if h.get("type") != "aetheris_runner" or not h.get("alive"):
+            if self.proc is not None and self.proc.returncode is None:
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
+            self.proc = None
+            return False
+        self.stop_relay()
+        self._on_header(h)
+        self._via_runner = True
+        self._expect_header = False
+        self.started_once = True
+        if h.get("turn_open"):
+            self.busy = True
+            self.set_status("running")
+        elif self.status != "running":
+            self.set_status("idle")
+        self._reader = asyncio.create_task(self._read_loop())
+        db.audit("aetheris", "runner_reattach", f"{self.id} ({self.project}) gen {h.get('gen')} from byte "
+                 f"{h.get('offset')}, turn {'open' if h.get('turn_open') else 'closed'}")
+        return True
+
+    def _on_header(self, h: dict) -> None:
+        self._rt_gen, self._rt_offset = str(h.get("gen") or ""), int(h.get("offset") or 0)
+        self._save_pos(force=True)
+
     async def ensure_running(self):
         if self.proc and self.proc.returncode is None:
             return
         if is_archived(self.project):     # second gate: nothing starts an archived project's agent
             raise Archived(f"{self.project} is archived: its agent can't run until the project is restored")
+        self._ending = False
+        if self.detached() and await self.reattach():
+            return   # its agent was still running on the host (a dropped link, our restart): attached again
+        await manager.capacity_wait(self)
         self.stop_relay()
-        env = dict(os.environ)
-        env.pop("ANTHROPIC_API_KEY", None)  # workers use the subscription login, never the capped API key
-        env["MCP_TOOL_TIMEOUT"] = str(7 * 24 * 3600 * 1000)
-        env["AETHERIS_WORKER_ID"] = self.id
+        env = self._env()
+        if self.detached():
+            if config.WORKER_HOST:
+                from . import failover
+                if failover.on_standby():
+                    q = shlex.quote(self.cwd)
+                    rc_, out_ = await failover.ssh(config.WORKER_HOST, f"test -d {q} && [ -n \"$(ls -A {q} 2>/dev/null)\" ] "
+                                                                        "&& echo present || echo missing", 30)
+                    if "missing" in (out_ or ""):
+                        db.audit("aetheris", "worker_repo_missing", f"{self.id} ({self.project}): {self.cwd}")
+                        raise RepoMissing(f"{self.project}'s repo ({config.tilde(self.cwd)}) isn't on the standby host "
+                                          f"(missing or empty there), so its agent can't run until "
+                                          f"{config.WORKSTATION} is back (the work there is untouched)")
+            argv, cwd = self._attach_argv(env)
+            await self._spawn(argv, cwd, env)
+            self._via_runner = True
+            self._expect_header = True
+            self.backend = "cli"
+            self.started_once = True
+            self.started_at = time.time()
+            manager.note_start()
+            self._reader = asyncio.create_task(self._read_loop())
+            self.set_status("idle")
+            log.info("worker %s started detached pid=%s", self.id, self.proc.pid)
+            return
+        if backend() == "sdk" and await self._start_sdk():
+            return
+        self.backend = "cli"
         if config.WORKER_HOST:
             import shlex
             cfg = json.dumps(self._mcp_cfg_dict())
@@ -362,20 +514,63 @@ class Worker:
         else:
             Path(self.cwd).mkdir(parents=True, exist_ok=True)
             argv, run_cwd = self._cmd(), self.cwd
-        self.proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=run_cwd, env=env, limit=64 * 1024 * 1024,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        await self._spawn(argv, run_cwd, env)
+        self._via_runner = False
+        self._expect_header = False
         self.started_once = True
         self.started_at = time.time()
+        manager.note_start()
         self._reader = asyncio.create_task(self._read_loop())
         self.set_status("idle")
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
+
+    async def _start_sdk(self) -> bool:
+        """workers.backend: sdk — the session through the Agent SDK (aetheris.worker_sdk); False = use the CLI."""
+        from . import governor, worker_sdk
+        try:
+            if not worker_sdk.available():
+                raise RuntimeError("claude-agent-sdk is not installed")
+            env = self._env()
+            prefix = None
+            if config.WORKER_HOST:
+                q = shlex.quote(self.cwd)
+                prefix = (f"{reap_cmd(self.session_id)}; mkdir -p {q} && umask 077 && printf %s "
+                          f"{shlex.quote(json.dumps(self._mcp_cfg_dict()))} > /tmp/aetheris-{self.id}-mcp.json && "
+                          f"cd {q} && PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
+                          f"AETHERIS_WORKER_ID={shlex.quote(self.id)}")
+            else:
+                Path(self.cwd).mkdir(parents=True, exist_ok=True)
+            sysp = (prompts.planner_prompt(str(Path(self.cwd) / "PLAN.md")) if self.kind == "planner"
+                    else prompts.builder_prompt())
+            model = governor.builder_model(self.kind, self.project) or config.WORKER_MODEL
+            settings = (json.dumps(self.hook_settings(self._mcp_config()), separators=(",", ":"))
+                        if config.get("groups.hook", True) else None)
+            opts = worker_sdk.options_for(self, model, sysp, self._mcp_cfg_dict()["mcpServers"], settings,
+                                          self.started_once, worker_sdk.wrapper(self, prefix),
+                                          None if config.WORKER_HOST else self.cwd, env, app_hub.enabled())
+            self.proc = await worker_sdk.SDKProcess.start(opts)
+        except Exception as e:
+            db.audit("aetheris", "worker_sdk_fallback", f"{self.id}: {type(e).__name__}: {e}"[:300])
+            log.warning("worker %s: Agent SDK start failed (%s); using the CLI", self.id, e)
+            return False
+        self.backend = "sdk"
+        self._via_runner = False
+        self._expect_header = False
+        self.started_once = True
+        self.started_at = time.time()
+        manager.note_start()
+        self._reader = asyncio.create_task(self._read_loop())
+        self.set_status("idle")
+        log.info("worker %s started on the Agent SDK pid=%s", self.id, self.proc.pid)
+        return True
 
     async def send(self, text: str, images: list[str] | None = None):
         """images: attachment ids, sent as image blocks of this stream-json user message (after the text).
         Raises Archived when the project is archived (restore it first)."""
         if is_archived(self.project):
             raise Archived(f"{self.project} is archived: its agent can't run until the project is restored")
+        from . import hold
+        hold.check(f"sending {self.project}'s agent ({self.id}) a turn")
         from . import groups
         room = groups.ROOM_SEND.get()
         if not room:
@@ -416,8 +611,20 @@ class Worker:
         self.set_status("running")
         db.audit("aetheris", "worker_send", f"{self.id}: {text[:300]}")
 
+    async def _end_detached(self) -> None:
+        """End the detached agent on its host (closing our link never does)."""
+        if not self.detached() and not getattr(self, "_via_runner", False):
+            return
+        self._ending = True
+        try:
+            await self.runner("stop", 40)
+        except Exception:
+            log.exception("worker %s: stopping its detached agent failed", self.id)
+
     async def stop(self):
         self.stop_relay()
+        self._ending = True
+        await self._end_detached()
         if self.proc and self.proc.returncode is None:
             try:
                 self.proc.stdin.close()
@@ -438,6 +645,7 @@ class Worker:
     async def suspend(self):
         """Free the process while idle; the session resumes on the next message (status 'suspended')."""
         if self.proc and self.proc.returncode is None and not self.busy:
+            await self._end_detached()
             try:
                 self.proc.stdin.close()
                 await asyncio.wait_for(self.proc.wait(), 10)
@@ -452,6 +660,7 @@ class Worker:
         restoring the project resumes the same session."""
         from . import host
         self.stop_relay()
+        await self._end_detached()
         if self.proc is not None and self.proc.returncode is None:
             try:
                 self.proc.terminate()
@@ -471,6 +680,15 @@ class Worker:
         app = app_stream.worker_stream(self)
         if app:
             app.interrupted = True
+        if self.proc is not None and hasattr(self.proc, "interrupt") and self.proc.returncode is None:
+            try:   # the Agent SDK ends the turn and keeps the process
+                await self.proc.interrupt()
+                self.busy = False
+                db.audit("aetheris", "worker_interrupt", f"{self.id} (sdk)")
+                return
+            except Exception:
+                log.exception("worker %s: SDK interrupt failed; ending the process", self.id)
+        await self._end_detached()
         if self.proc and self.proc.returncode is None:
             self.proc.terminate()
         self.busy = False
@@ -606,9 +824,10 @@ class Worker:
         t = getattr(self, "_relay_task", None)
         return bool(t and not t.done())
 
-    async def _read_loop(self):
-        proc = self.proc
-        assert proc and proc.stdout
+    async def _read_stream(self, proc) -> tuple[int | None, str, int | None]:
+        """Read one process's stream to its end. -> (process rc, stderr tail, the agent's rc from the detached
+        runtime's exit line, or None when the stream ended without one: the link dropped)."""
+        agent_rc = None
         while True:
             try:
                 raw = await proc.stdout.readline()
@@ -620,7 +839,19 @@ class Worker:
             try:
                 ev = json.loads(raw)
             except json.JSONDecodeError:
+                if getattr(self, "_via_runner", False):
+                    self._rt_offset = getattr(self, "_rt_offset", 0) + len(raw)
                 continue
+            if isinstance(ev, dict) and ev.get("type") == "aetheris_runner":
+                self._on_header(ev)
+                self._expect_header = False
+                continue
+            if isinstance(ev, dict) and ev.get("type") == "aetheris_runner_exit":
+                agent_rc = ev.get("rc")
+                continue
+            if getattr(self, "_via_runner", False):
+                self._rt_offset = getattr(self, "_rt_offset", 0) + len(raw)
+                self._save_pos(force=ev.get("type") == "result")
             await self._handle_event(ev)
         rc = await proc.wait()
         err = ""
@@ -629,6 +860,54 @@ class Worker:
                 err = (await asyncio.wait_for(proc.stderr.read(), 2)).decode(errors="replace")[-1500:]
             except Exception:
                 pass
+        return rc, err, agent_rc
+
+    async def _relink(self) -> bool:
+        """The link to a detached agent dropped (ssh died, the host blinked): re-attach while it still runs on the
+        host, retrying for workers.reattach_minutes. -> re-attached (self.proc is the new link)."""
+        deadline = time.time() + float(config.get("workers.reattach_minutes") or 30) * 60
+        delay, tries = 2.0, 0
+        while time.time() < deadline and not getattr(self, "_ending", False) and self.status != "stopped":
+            tries += 1
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30.0)
+            st = await self.runner("status", 30)
+            if not st:
+                continue           # host unreachable: try again
+            if not st.get("alive"):
+                return False       # the agent itself ended
+            env = self._env()
+            argv, cwd = self._attach_argv(env, attach_only=True)
+            try:
+                await self._spawn(argv, cwd, env)
+            except Exception:
+                continue
+            db.audit("aetheris", "runner_relink", f"{self.id} ({self.project}): re-attached after {tries} tries")
+            try:
+                from . import events
+                events.post("relinked", self, "its connection dropped; it kept working on the host and is "
+                                               "re-attached")
+            except Exception:
+                pass
+            return True
+        return False
+
+    async def _read_loop(self):
+        while True:
+            proc = self.proc
+            assert proc and proc.stdout
+            rc, err, agent_rc = await self._read_stream(proc)
+            if not getattr(self, "_via_runner", False) or agent_rc is not None or getattr(self, "_ending", False):
+                break
+            # the stream ended without the agent's exit line: our link dropped, the agent may still run
+            log.warning("worker %s: link to its detached agent dropped (rc=%s); re-attaching", self.id, rc)
+            if not await self._relink():
+                break
+        if getattr(self, "_via_runner", False):
+            if agent_rc is not None:
+                rc = agent_rc
+            elif not getattr(self, "_ending", False):
+                rc = 255 if rc in (0, None) else rc
         was_busy, self.busy = self.busy, False
         app = app_stream.worker_stream(self)
         if app:
@@ -651,7 +930,10 @@ class Worker:
             return
         log.error("worker %s exited rc=%s after %.0fs; stderr:\n%s", self.id, rc, time.time() - self.started_at,
                   err.strip() or "(empty)")
-        if self.should_quick_restart(rc):
+        from . import hold
+        if self.should_quick_restart(rc) and hold.blocks("restarting a crashed agent"):
+            db.audit("aetheris", "quick_restart_held", f"{self.id}: rc={rc}")
+        elif self.should_quick_restart(rc):
             self._quick_retries += 1
             # flip --session-id/--resume if the session state disagreed with what we assumed
             if re.search(r"already in use|No conversation found|session.*not found", err, re.I):
@@ -668,6 +950,11 @@ class Worker:
                 log.exception("worker %s auto-restart failed", self.id)
         app_hub.emit(app_hub.project_thread(self.project), "notice",
                      {"text": f"worker {self.id} exited ({rc}). Send a message to resume it.", "level": "warn"})
+        try:
+            from . import events
+            events.worker_exited(self, rc, err, was_busy)
+        except Exception:
+            log.exception("exit event of %s", self.id)
         await manager.sink.worker_exit(self, rc, err)
 
     def should_quick_restart(self, rc) -> bool:
@@ -717,10 +1004,103 @@ def _reap_local(session_id: str) -> None:
     subprocess.run(["bash", "-c", reap_cmd(session_id)], capture_output=True, timeout=15)
 
 
+class Capacity(RuntimeError):
+    """No room for another agent process (cap, load or memory) within workers.capacity_wait_minutes."""
+
+
 class Manager:
     def __init__(self):
         self.workers: dict[str, Worker] = {}
         self.sink: Sink = Sink()
+        self._starts: list[float] = []
+        self._load: tuple[float, dict] = (0.0, {})
+
+    # ---- capacity: a cap on live agents, starts in waves, none while the host is loaded
+    def live_count(self, exclude: "Worker | None" = None) -> int:
+        return sum(1 for w in self.workers.values() if w is not exclude and (w.proc_alive() or w.relaying()))
+
+    def cap(self) -> int:
+        from . import failover
+        key = "workers.max_agents_standby" if failover.on_standby() else "workers.max_agents"
+        return int(config.get(key) or (8 if "standby" in key else 20))
+
+    def note_start(self) -> None:
+        self._starts = [t for t in self._starts if time.time() - t < 3600] + [time.time()]
+
+    async def host_load(self, max_age: float = 20) -> dict:
+        """{load1, cpus, mem_percent} of the worker host ({} when it can't be read), cached max_age seconds."""
+        ts, val = self._load
+        if time.time() - ts < max_age:
+            return val
+        from . import host
+        val = {}
+        try:
+            rc, out = await host.sh("cat /proc/loadavg; nproc; awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}"
+                                    "END{print 100*(t-a)/t}' /proc/meminfo", 20)
+            parts = out.split()
+            if rc == 0 and len(parts) >= 7:
+                val = {"load1": float(parts[0]), "cpus": int(parts[5]), "mem_percent": float(parts[6])}
+        except Exception:
+            val = {}
+        self._load = (time.time(), val)
+        return val
+
+    async def capacity_reason(self, w: "Worker | None" = None) -> str | None:
+        """Why another agent may not start right now (None = it may)."""
+        live, cap = self.live_count(exclude=w), self.cap()
+        if live >= cap:
+            return f"{live} agents are running (cap {cap})"
+        wave, win = int(config.get("workers.wave_size") or 4), float(config.get("workers.wave_seconds") or 60)
+        recent = [t for t in self._starts if time.time() - t < win]
+        if len(recent) >= wave:
+            return f"{len(recent)} agents started in the last {int(win)} s (waves of {wave})"
+        ld = await self.host_load()
+        if ld:
+            per = ld["load1"] / max(1, ld["cpus"])
+            if per > float(config.get("workers.max_load_per_cpu") or 0.85):
+                return f"the worker host is loaded ({ld['load1']:.1f} on {ld['cpus']} CPUs)"
+            if ld["mem_percent"] > float(config.get("workers.max_mem_percent") or 85):
+                return f"the worker host's memory is {ld['mem_percent']:.0f}% used"
+        return None
+
+    async def capacity_wait(self, w: "Worker") -> None:
+        """Wait for room to start w's process (cap, wave, load, memory); Capacity after capacity_wait_minutes."""
+        deadline = time.time() + float(config.get("workers.capacity_wait_minutes") or 20) * 60
+        told = False
+        while True:
+            why = await self.capacity_reason(w)
+            if why is None:
+                return
+            if not told:
+                told = True
+                db.audit("aetheris", "capacity_wait", f"{w.id} ({w.project}): {why}")
+                app_hub.emit(app_hub.project_thread(w.project), "notice",
+                             {"text": f"Waiting to start: {why}.", "level": "info"})
+            if time.time() > deadline:
+                raise Capacity(f"{w.project}'s agent can't start now: {why}; try again later")
+            await asyncio.sleep(10)
+
+    async def reattach_detached(self) -> list[str]:
+        """After our restart: attach again to every detached agent still running on the worker host (none is
+        started). -> ids attached."""
+        if not config.get("workers.detached", True):
+            return []
+        out = []
+        for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone')"):
+            w = self.get_or_load(r["id"])
+            if w is None or w.proc_alive() or not w.detached():
+                continue
+            pos = (db.kv_get(KV_RUNNER_POS, {}) or {}).get(w.id)
+            if not pos:
+                continue   # never ran detached
+            try:
+                if await w.reattach():
+                    out.append(w.id)
+            except Exception:
+                log.exception("re-attaching %s failed", w.id)
+        if out:
+            db.audit("aetheris", "runner_reattach_all", ", ".join(out))
+        return out
 
     def load(self):
         # workers mid-turn when Aetheris went down: the proactive loop resumes them once their session is free
@@ -928,6 +1308,13 @@ class Manager:
         for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone')"):
             w = self.get_or_load(r["id"])
             if w is None or w.relaying() or w.live_state(sessions) != "orphaned" or is_archived(w.project):
+                continue
+            if w.detached() and (db.kv_get(KV_RUNNER_POS, {}) or {}).get(w.id):
+                if not getattr(w, "_reattaching", False):   # a detached agent: attach again (input and output)
+                    w._reattaching = True
+                    t = asyncio.create_task(w.reattach())
+                    t.add_done_callback(lambda _t, w=w: setattr(w, "_reattaching", False))
+                    out.append(w.id)
                 continue
             w._relay_task = asyncio.create_task(w.relay_orphan())
             out.append(w.id)

@@ -15,8 +15,9 @@ from . import config, db
 
 log = logging.getLogger("aetheris.jobs")
 
-LONG_TIMEOUT = 30   # calls with a timeout above this are eligible for the background
-INLINE_S = int(config.get("behaviour.background_inline_seconds") or 20)  # inline seconds before detaching
+LONG_TIMEOUT = 5    # calls with a timeout above this are eligible for the background
+# inline seconds before detaching: tools.background_after_s (the chat never waits on a long call)
+INLINE_S = float(config.get("tools.background_after_s") or config.get("behaviour.background_inline_seconds") or 5)
 
 _tasks: dict[str, asyncio.Task] = {}
 _notifier: Callable[[dict], Awaitable[None]] | None = None
@@ -99,6 +100,20 @@ async def run(kind: str, label: str, coro: Awaitable[str], conv_key: str, timeou
     task.add_done_callback(lambda t: asyncio.ensure_future(_finish(jid, t)))
     return (f"BACKGROUND JOB {jid} started ({kind}: {label[:120]}); still running after "
             f"{0 if background else INLINE_S}s, timeout {timeout}s. Reply now; check it with job_status. "
+            + ("The owner will be told automatically when it finishes." if notify else ""))
+
+
+def adopt(kind: str, label: str, task: asyncio.Task, conv_key: str, notify: bool = True) -> str:
+    """A tool call that is already running goes on as a background job. -> the tool result to return now."""
+    _ensure_table()
+    jid = "j" + secrets.token_hex(3)
+    db.ex("INSERT INTO jobs(id,kind,label,conv_key,status,output,created,notify) VALUES(?,?,?,?,?,?,?,?)",
+          jid, kind, label[:500], conv_key, "running", "", time.time(), 1 if notify else 0)
+    db.audit("aetheris", "job:start", f"{jid} {kind}: {label[:300]} (moved to the background after {INLINE_S:g}s)")
+    _tasks[jid] = task
+    task.add_done_callback(lambda t: asyncio.ensure_future(_finish(jid, t)))
+    return (f"BACKGROUND JOB {jid}: {kind} is still running after {INLINE_S:g}s, so it continues in the background. "
+            "Reply now (don't wait for it); check it with job_status. "
             + ("The owner will be told automatically when it finishes." if notify else ""))
 
 

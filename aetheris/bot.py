@@ -372,6 +372,7 @@ class AetherisBot(discord.Client, Sink):
         manager.sink = self
         failover.apply_saved()
         manager.load()
+        asyncio.create_task(manager.reattach_detached())   # detached agents that kept running
         jobs.recover()
         jobs.set_notifier(self.job_finished)
         self._api = await api.start(self)
@@ -935,7 +936,8 @@ class AetherisBot(discord.Client, Sink):
             pk = self.project_of_thread(ch.id)
             if pk and ((db.kv_get("project_state", {}) or {}).get(pk) or {}).get("state") == "paused":
                 # a paused thread is not an empty shell: the owner's message brings the worker back
-                with app_hub.origin(src):
+                from . import hold
+                with app_hub.origin(src), hold.owner_override():
                     await self.resume_project(pk, text, thread=ch)
                 await self._ack(msg, "📨")
                 rw = manager.by_thread(ch.id)
@@ -956,7 +958,8 @@ class AetherisBot(discord.Client, Sink):
                 if is_archived(w.project):   # the owner wrote to the archived project's agent: restoring it
                     from . import proactive
                     proactive.mark_project(w.project, "active", "restored: the owner wrote in its thread", by="owner")
-                with app_hub.origin(src):
+                from . import hold
+                with app_hub.origin(src), hold.owner_override():
                     await w.send(text)
                 await self._ack(msg, "📨")  # delivered to the worker; 👀 -> ✅ when it answers
                 self._worker_pending(w, msg)
@@ -2232,6 +2235,7 @@ class AetherisBot(discord.Client, Sink):
             await asyncio.sleep(60)
 
     async def _tick(self):
+        from . import hold, inbox
         if getattr(self, "_proactive", None) is not None:
             from . import proactive
             try:
@@ -2243,12 +2247,14 @@ class AetherisBot(discord.Client, Sink):
             self._last_mon = time.time()
             from . import monitors
             try:
-                await monitors.check(self.report_to_main)
+                if not hold.active():
+                    await monitors.check(self.report_to_main)
             except Exception:
                 log.exception("monitors failed")
         for d in av.expire_directives():
             await self.audit_post(f"Directive ended: {d['text']} (#{d['id']}). Now: {av.current().line()}")
-        if av.route("normal") != "queue":
+        held = hold.active()
+        if av.route("normal") != "queue" and not held and not inbox.owner_waiting():
             queued = db.q("SELECT * FROM outbox WHERE delivered=0 ORDER BY id")
             if queued:
                 db.ex("UPDATE outbox SET delivered=1 WHERE delivered=0")
@@ -2271,7 +2277,8 @@ class AetherisBot(discord.Client, Sink):
                 else:  # only the main context speaks: keep them held and retry next tick
                     db.ex("UPDATE outbox SET delivered=0 WHERE id IN (%s)" % ",".join("?" * len(queued)),
                           *[r["id"] for r in queued])
-        await self.remind_questions()
+        if not held and not inbox.owner_waiting():   # no reminders while on hold or while the owner waits on a reply
+            await self.remind_questions()
         await manager.suspend_idle(int(60 * float(config.get("workers.idle_suspend_minutes") or 30)))
         if time.time() - getattr(self, "_last_archive", 0) > 1800:
             self._last_archive = time.time()
@@ -2392,12 +2399,13 @@ class AetherisBot(discord.Client, Sink):
             if not owner_only(inter):
                 return await inter.response.send_message("No.", ephemeral=True)
             await inter.response.defer()
-            if worker_id == "all":
-                await manager.stop_all()
-                return await inter.followup.send("All workers stopped.")
+            from . import control
+            if worker_id in ("all", "all!"):   # the owner's own explicit /stop all ('all!' skips the count warning)
+                r = await control.stop_all(manager, True, "owner")
+                return await inter.followup.send(r["text"])
             w = manager.get(worker_id)
             if w:
-                await w.stop()
+                await control.stop_agent(w, "owner")
             await inter.followup.send(f"{worker_id} stopped." if w else "No such worker.")
 
         @tree.command(description="Join or leave the voice channel")

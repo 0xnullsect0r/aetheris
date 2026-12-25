@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import binascii
 import contextvars
 import json
@@ -440,8 +441,12 @@ def addresses(g: dict) -> list[dict]:
 def mentions(g: dict, text: str) -> set[str]:
     """Addresses written as @<address> in a message."""
     out = set()
+    first = (text or "").lstrip().split("\n", 1)[0]
+    m = re.match(r"(?i)\s*\**to\**\s*:\s*(.+)$", first)
+    listed = {t.strip().strip("*@").lower() for t in re.split(r"[,;&]|\band\b", m.group(1))} if m else set()
     for x in addresses(g):
-        if re.search(r"(?<![\w@])@" + re.escape(x["id"]) + r"(?![\w-])", text or "", re.I):
+        if re.search(r"(?<![\w@])@" + re.escape(x["id"]) + r"(?![\w-])", text or "", re.I) or \
+                x["id"].lower() in listed or (x.get("name") or "").lower() in listed:
             out.add(x["id"])
     return out
 
@@ -583,14 +588,17 @@ def notice(gid: str, text: str, level: str = "info", project: str | None = None,
     return hub.emit(room(gid, project), "notice", {"text": clean, "level": level, "source": "group", **extra})
 
 
-def say(g: dict, actor: dict, text: str, project: str | None = None) -> dict | None:
-    """An agent's or Aetheris's message in the room, through the outbound guard."""
+def say(g: dict, actor: dict, text: str, project: str | None = None, reply_to: dict | None = None) -> dict | None:
+    """An agent's or Aetheris's message in the room, through the outbound guard. reply_to: who it answers (the
+    actor of the turn), shown as 'to <name>'."""
     clean, hits = redact(text)
     if hits:
         gaudit("redaction", g["id"], actor, f"{', '.join(hits)} redacted from {sender_tag(actor)}'s reply")
         alert(g, f"I redacted {', '.join(hits)} from {sender_tag(actor)}'s reply in group {g['name']} before "
                  "the guests saw it.", project=project)
     data = {"role": "assistant", "text": clean, "source": "group", "actor": actor, "sender_tag": sender_tag(actor)}
+    if reply_to:
+        data["reply_to"] = _who(reply_to)
     addressed = sorted(mentions(g, clean))
     if addressed:
         data["addresses"] = addressed
@@ -892,9 +900,122 @@ async def dispatch(bot, rid: int) -> str:
 
 
 def _project_notice(g: dict, actor: dict, p: str, text: str) -> None:
-    hub.emit(app_hub.project_thread(p), "notice", {
-        "text": f"From group {g['name']} ({sender_tag(actor)}): {' '.join(text.split())[:PREVIEW]}",
-        "level": "info", "source": "group", "group_id": g["id"]})
+    """A guest's (or their AI's) message, shown in the owner's project thread as a normal chat message labelled with
+    the sender (it used to be a notice cut to 200 characters)."""
+    hub.emit(app_hub.project_thread(p), "message", {
+        "role": "user", "text": text, "source": "group", "actor": _who(actor), "sender_tag": sender_tag(actor),
+        "group_id": g["id"], "group": g["name"]})
+
+
+def _who(actor: dict) -> dict:
+    a = actor or {}
+    return {"type": a.get("type") or "", "id": str(a.get("id") or a.get("guest_id") or ""),
+            "name": sender_tag(a) if a else ""}
+
+
+def _actor_of(r) -> dict | None:
+    try:
+        return json.loads(r["actor"]) if r and r["actor"] else None
+    except (ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def full_history(g: dict, project: str | None) -> bool:
+    """The group's guests see everything in this agent's conversation, not only their own exchanges
+    (groups.full_history: list of group ids, or true for every group): the project thread is mirrored."""
+    fh = config.get("groups.full_history") or []
+    on = fh is True or (isinstance(fh, list) and g.get("id") in fh)
+    return bool(on and project and threads.canonical(project) in [threads.canonical(x) for x in g.get("agents") or []])
+
+
+MIRROR_KINDS = ("message", "notice", "question")
+
+
+def mirror_event(thread: str, ev: dict) -> None:
+    """From app_hub.emit: an event in a project thread, copied into the conversation of every group that shares the
+    agent with full history (outbound guard applied; group-origin events are already there)."""
+    if not thread.startswith("project:") or ev.get("kind") not in MIRROR_KINDS:
+        return
+    data = ev.get("data") or {}
+    if data.get("source") in ("group",) or data.get("mirror_of"):
+        return
+    p = thread[len("project:"):]
+    for g in groups_of(p):
+        if full_history(g, p):
+            _mirror_one(g, p, ev)
+
+
+def _mirror_one(g: dict, p: str, ev: dict, ts: float | None = None) -> dict | None:
+    data = ev.get("data") or {}
+    kind = ev.get("kind")
+    text = data.get("text") or data.get("question") or ""
+    if not text:
+        return None
+    clean, hits = redact(text)
+    if hits:
+        gaudit("redaction", g["id"], "system", f"{', '.join(hits)} redacted from a mirrored message")
+    title = agent_title(p)
+    out: dict = {"source": "group", "mirror_of": ev.get("id"), "text": clean}
+    if kind == "question":
+        kind, out = "notice", {**out, "text": f"{title} is waiting for {owner_name()}: {clean}", "level": "info"}
+    elif kind == "notice":
+        out["level"] = data.get("level") or "info"
+    else:
+        role = data.get("role") or "assistant"
+        src = data.get("source") or ""
+        if role == "user":
+            actor = {"type": "owner", "id": "owner", "name": owner_name()}
+        elif src in ("aetheris", "events") or role == "aetheris":
+            actor = {"type": "aetheris", "id": "aetheris", "name": config.NAME}
+        else:
+            actor = {"type": "agent", "id": p, "name": title}
+        out.update(role="user" if role == "user" else "assistant", actor=actor, sender_tag=actor["name"])
+        if actor["type"] == "agent":
+            turn = db.one("SELECT actor FROM group_turns WHERE project=? AND status='running' ORDER BY id DESC "
+                          "LIMIT 1", threads.canonical(p))
+            ra = _actor_of(turn) if turn else None
+            out["reply_to"] = _who(ra) if ra else {"type": "owner", "id": "owner", "name": owner_name()}
+        addressed = sorted(mentions(g, clean))
+        if addressed:
+            out["addresses"] = addressed
+    t = room(g["id"], p)
+    if ts is not None:   # backfill: keep the original time
+        eid = db.ex("INSERT INTO app_events(ts,thread,kind,turn,data) VALUES(?,?,?,?,?)", ts, t, kind, None,
+                    json.dumps(out, separators=(",", ":")))
+        return {"id": eid}
+    e2 = hub.emit(t, kind, out)
+    if kind == "message" and out.get("addresses") and out.get("actor", {}).get("type") != "owner":
+        wake_for(g, out["actor"], out["addresses"], e2["id"] if e2 else None)
+    return e2
+
+
+def backfill_history(gid: str | None = None) -> dict:
+    """Copy each full-history agent's project-thread history into its group conversation once (original times,
+    mirror_of set; rows already copied are skipped). Idempotent. -> {thread: copied}"""
+    res = {}
+    for g in all_groups():
+        if gid and g["id"] != gid:
+            continue
+        for p in g.get("agents") or []:
+            if not full_history(g, p):
+                continue
+            t = room(g["id"], p)
+            have = {json.loads(r["data"]).get("mirror_of") for r in db.q(
+                "SELECT data FROM app_events WHERE thread=? AND data LIKE '%mirror_of%'", t)}
+            n = 0
+            for r in db.q("SELECT * FROM app_events WHERE thread=? AND kind IN ('message','notice','question') "
+                          "ORDER BY id", app_hub.project_thread(p)):
+                if r["id"] in have:
+                    continue
+                ev = hub.row(r)
+                if (ev.get("data") or {}).get("source") == "group":
+                    continue
+                if _mirror_one(g, p, ev, ts=ev["ts"]):
+                    n += 1
+            res[t] = n
+            if n:
+                gaudit("backfill", g["id"], "system", f"{n} earlier message(s) of {p} copied into the conversation")
+    return res
 
 
 async def _send(g: dict, actor: dict, rid: int, w, text: str, images: list[str]) -> str:
@@ -906,9 +1027,15 @@ async def _send(g: dict, actor: dict, rid: int, w, text: str, images: list[str])
     from .app_api import send_to
     tok = ROOM_SEND.set(True)
     w._room_sending = True
+    from . import hold
     try:
-        with app_hub.origin("app"):   # the project thread shows the notice above, not the envelope
-            await send_to(w, text, images)
+        with app_hub.origin("app"), (hold.owner_override() if not is_guest(actor) else contextlib.nullcontext()):
+            await send_to(w, text, images)   # the project thread shows the message above, not the envelope
+    except hold.Held:
+        _set(rid, status="failed")
+        notice(g["id"], f"{config.NAME} is paused by {owner_name()} right now, so {agent_title(w.project)} can't "
+                        "take messages; try again later.", "warn", project=w.project)
+        return "held"
     except Archived:
         _set(rid, status="failed")
         notice(g["id"], f"{agent_title(w.project)} is archived, so it can't take messages.", "warn", project=w.project)
@@ -985,9 +1112,10 @@ def on_turn_end(w, result: str) -> None:
                 g = get(r["group_id"])
                 _set(r["id"], status="done", worker_id=w.id)
                 text = (result or "").strip() or (getattr(w, "_last_text", "") or "").strip()
-                if g and text and r is rows[-1]:
+                if g and text and r is rows[-1] and not full_history(g, w.project):
                     p = threads.canonical(w.project)
-                    say(g, {"type": "agent", "id": p, "name": agent_title(p)}, text, project=p)
+                    say(g, {"type": "agent", "id": p, "name": agent_title(p)}, text, project=p,
+                        reply_to=_actor_of(r))
         w._last_text = ""
     except Exception:
         log.exception("mirroring the room turn of %s failed", getattr(w, "id", "?"))
@@ -1007,9 +1135,9 @@ def _end_replayed(w, result: str) -> None:
             g = get(r["group_id"])
             _set(rid, status="done", worker_id=w.id)
             text = (result or "").strip() or (getattr(w, "_last_text", "") or "").strip()
-            if g and text:
+            if g and text and not full_history(g, w.project):
                 p = threads.canonical(w.project)
-                say(g, {"type": "agent", "id": p, "name": agent_title(p)}, text, project=p)
+                say(g, {"type": "agent", "id": p, "name": agent_title(p)}, text, project=p, reply_to=_actor_of(r))
     waiting = {x[0] for x in _WAIT.get(threads.canonical(w.project)) or []}
     now = time.time()
     for r in _running_for(w):

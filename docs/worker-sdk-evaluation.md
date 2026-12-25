@@ -1,5 +1,16 @@
 # Workers on the Claude Agent SDK instead of the headless CLI: verdict
 
+> **Update 2026-12-24: done, and the default.** The owner chose the SDK for a cleaner backend with the same behaviour,
+> overriding the verdict below. `workers.backend: sdk` (default; `cli` stays as a fallback and is used automatically
+> when the SDK can't start). `aetheris/worker_sdk.py` wraps the SDK in the process shape the worker code already
+> uses, so events, the app's live view, group rooms and the proactive loop are unchanged. What it adds: interrupt
+> ends a turn without killing the process; the same session resumes by id across restarts and across backends (a
+> CLI session resumed by the SDK and the reverse were tested live). Remote hosts: the SDK runs the CLI through a
+> per-worker ssh wrapper with the same reap, repo check and MCP config as the CLI path, using that host's own
+> `claude` login; the wrapper removes ANTHROPIC_API_KEY, so workers stay on the subscription. Orphans of an
+> orchestrator restart are still resumed by session id (the SDK can't re-attach to a running process either).
+> Running workers keep their backend; the setting applies at each worker's next start.
+
 **Verdict: not clearly better. Keep `claude -p --input-format stream-json` for workers; no `worker.backend` flag is added.**
 Re-open this if one of the "what would change it" items below becomes true.
 

@@ -261,7 +261,8 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
         where = (f"{main_where(surf, inferred)}, project thread {title(p)}" + (f" (worker {w.id})" if w else "")
                  + "; your reply is shown in that thread")
         return await brain_turn(key, text, where, images)
-    with app_hub.origin("app"):
+    from . import hold
+    with app_hub.origin("app"), hold.owner_override():   # the owner writing to an agent themself: the hold allows it
         if is_paused(p):
             if images:
                 return await bot.resume_project(p, text, images=images)
@@ -563,7 +564,8 @@ def add_routes(app: web.Application, bot) -> None:
         elif action == "resume":
             if not is_paused(p):
                 return err(409, "not paused")
-            with app_hub.origin("silent"):
+            from . import hold
+            with app_hub.origin("silent"), hold.owner_override():
                 out = await bot.resume_project(p)
         else:
             w = project_worker(p)
@@ -575,11 +577,48 @@ def add_routes(app: web.Application, bot) -> None:
                 await w.interrupt()
                 out = f"interrupted {w.id}; the session resumes with the next message"
             else:
-                await w.stop()
-                out = f"{w.id} stopped"
+                from . import control
+                out = await control.stop_agent(w, "owner")   # ends the agent on its host too, not just our link
         db.audit("app", f"control:{action}", f"{p}: {str(out)[:300]}")
         app_hub.threads_changed()
         return web.json_response({"ok": True, "text": out})
+
+    async def control_state(req: web.Request):
+        from . import control
+        from .brain import brain
+        from .workers import manager
+        return web.json_response(control.state(manager, brain))
+
+    async def control_hold(req: web.Request):
+        from . import hold
+        d = await body(req) or {}
+        action = d.get("action")
+        if action not in ("stop", "resume"):
+            return err(422, "action must be stop or resume")
+        reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
+        if action == "stop":
+            st = hold.set_hold("owner", reason or "Stop pressed in the app")
+            hub.emit("main", "notice", {"text": f"{config.NAME} is on hold: nothing starts, resumes or is sent until "
+                                                "you press Resume.", "level": "warn"})
+        else:
+            st = hold.clear("owner", "Resume pressed in the app")
+            hub.emit("main", "notice", {"text": f"Hold cleared: {config.NAME} works normally again.", "level": "info"})
+        return web.json_response({"ok": True, "hold": st})
+
+    async def control_stop_agents(req: web.Request):
+        from . import control
+        from .workers import manager
+        d = await body(req) or {}
+        r = await control.stop_all(manager, d.get("confirm") is True, "owner")
+        if not r["ok"]:
+            return web.json_response({"error": r["text"], "would_stop": r["would_stop"]}, status=409)
+        hub.emit("main", "notice", {"text": r["text"], "level": "warn"})
+        return web.json_response(r)
+
+    async def control_read_now(req: web.Request):
+        from . import inbox
+        from .brain import brain
+        return web.json_response({"ok": True, "text": inbox.read_now(brain, "main")})
 
     async def answer(req: web.Request):
         from . import api
@@ -815,7 +854,9 @@ def add_routes(app: web.Application, bot) -> None:
         web.post(P + "/tts", tts), web.get(P + "/stream", stream), web.post(P + "/attachments", upload),
         web.get(P + "/device/channel", device_channel), web.post(P + "/device/results", device_results),
         web.get(P + "/devices", devices_online), web.post(P + "/stt", stt),
-        web.get(P + "/attachments/{aid}", download)])
+        web.get(P + "/attachments/{aid}", download),
+        web.get(P + "/control", control_state), web.post(P + "/control/hold", control_hold),
+        web.post(P + "/control/stop-agents", control_stop_agents), web.post(P + "/control/read-now", control_read_now)])
     from . import groups_api
     groups_api.add_routes(app, bot)
 

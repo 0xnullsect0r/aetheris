@@ -84,6 +84,17 @@ DEFAULTS: dict = {
                     "probe_timeout_s": 45, "fail_after": 3, "failback_after_s": 0, "failback_probes": 2, "drain_max_s": 180,
                     "pull_timeout_s": 3600},
         "desktop_mcp": {"enabled": False, "name": "desktop", "command": "", "args": [], "notes": ""},
+        # detached = each agent runs on its host under a transient systemd --user unit (else setsid), its input a
+        # FIFO and its output a file; the ssh link only attaches to it, so a dropped link (or a restart of the
+        # orchestrator) no longer ends the agent: it re-attaches where it left off (aetheris.agent_runner)
+        "detached": True,
+        "ssh_keepalive_s": 15, "ssh_keepalive_count": 4,   # ssh ServerAliveInterval / ServerAliveCountMax
+        "reattach_minutes": 30,        # keep re-attaching a detached agent whose link dropped this long
+        # capacity: at most max_agents live agent processes; new ones start in waves of wave_size per
+        # wave_seconds, and none while the host's load per CPU or memory use is over these limits
+        "max_agents": 20, "max_agents_standby": 8, "wave_size": 4, "wave_seconds": 60,
+        "max_load_per_cpu": 0.85, "max_mem_percent": 85, "capacity_wait_minutes": 20,
+        "backend": "cli",              # cli | sdk (Agent SDK, aetheris.worker_sdk; falls back to cli)
     },
     "api": {"host": "127.0.0.1", "port": 8787, "worker_url": ""},
     # The app (Android + web, github.com/0xnullsect0r/aetheris-app): /app/v1/* on the API above, enabled by
@@ -92,7 +103,9 @@ DEFAULTS: dict = {
     "app": {"retention_days": 90, "stream_thinking": True},
     # guest groups (groups.py, docs/groups.md): hook = every worker session gets the guest-turn PreToolUse hook;
     # aetheris_model = the model of the restricted Aetheris in group rooms (empty = models.brain)
-    "groups": {"hook": True, "aetheris_model": "", "wake_secrets": {}},
+    # full_history: group ids (or true = all) whose guests see the agents' whole conversation, not only their own
+    # exchanges (the owner's project thread is mirrored into it, earlier history backfilled once)
+    "groups": {"hook": True, "aetheris_model": "", "wake_secrets": {}, "full_history": []},
     "behaviour": {
         "act_first": True,             # hard rule: fix/do it and report after; ask only for money or the irreversible
         "fact_check": True,            # hard rule in the prompt + code: unchecked status claims are sent back to verify
@@ -109,6 +122,17 @@ DEFAULTS: dict = {
         "question_redeliver_minutes": 30,
         "question_redeliver_max": 3,
     },
+    # the owner's Stop button (aetheris.hold): from_directives = an active directive that says "stop everything" /
+    # "no worker starts" also holds; allow_events = crash/failover events still reach the owner while on hold
+    "hold": {"from_directives": True, "allow_events": True},
+    # the owner's messages (aetheris.inbox): every message gets an instant ack from code; messages that arrive
+    # while a reply is being written are queued and answered together in one reply (or at once with Read now);
+    # preempt_background = an owner message interrupts a background turn (worker events, the proactive loop)
+    "inbox": {"enabled": True, "ack": True, "preempt_background": True, "preempt_owner_turns": False},
+    # brain tool calls that take longer than background_after_s go on as a background job (the reply goes on)
+    "tools": {"background_after_s": 5, "never_background": ["memory", "notify", "job_status"]},
+    # plain-language events to the owner when agents exit unexpectedly or a host fails over, batched
+    "events": {"enabled": True, "batch_seconds": 45, "max_per_hour": 12},
     "proactive": {
         "enabled": True,
         "tick_minutes": 10,

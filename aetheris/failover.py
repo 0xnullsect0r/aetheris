@@ -170,9 +170,18 @@ def _active(w, now: float) -> bool:
 async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float) -> list[str]:
     """Resume the sessions that were mid-task when the host changed (on the new host), unless their project is
     archived or paused. Not subject to the usage governor: this is work already running, not a new start."""
+    from . import hold
     from .workers import is_archived
     await asyncio.sleep(delay)
     done = []
+    if hold.active():
+        db.audit("aetheris", "failover_resume_held", f"on hold: not resuming {', '.join(ids)}"[:400])
+        return done
+    if on_standby():   # the standby is smaller: resume at most workers.max_agents_standby of them
+        cap = int(config.get("workers.max_agents_standby") or 8)
+        if len(ids) > cap:
+            db.audit("aetheris", "failover_resume_capped", f"{len(ids)} mid-task, resuming {cap}; the rest wait")
+            ids = ids[:cap]
     for wid in ids:
         w = manager.get(wid) if hasattr(manager, "get") else None
         if w is None or w.status in ("stopped", "gone") or is_archived(w.project):
@@ -193,6 +202,14 @@ async def _resume_moved(bot, manager, ids: list[str], prompt: str, delay: float)
 def _report(bot, text: str, urgency: str = "normal") -> None:
     db.audit("aetheris", "failover", text)
     log.warning("%s", text)
+    try:
+        from . import events
+        events.host(text)   # a plain event in the app as it happens (batched)
+    except Exception:
+        log.exception("failover event")
+    from . import events, hold
+    if hold.active() or events.enabled():
+        return   # the plain event above is the message (no second, brain-written one about the same thing)
     if bot is not None and hasattr(bot, "report_to_main"):
         asyncio.create_task(bot.report_to_main(text, urgency))
 
@@ -313,7 +330,9 @@ async def failback(bot, manager, now: float | None = None, force: bool = False) 
     reap = "; ".join(reap_cmd(s) for s in sids) or "true"
     await ssh(PRIMARY_HOST, reap, 120)
     py = f"{PRIMARY_DIR}/.venv/bin/python"
-    rc, out = await ssh(PRIMARY_HOST, f"cd {shlex.quote(PRIMARY_DIR)} && {shlex.quote(py)} -m aetheris.mirror pull",
+    fo_since = float(state().get("since") or 0) or None    # only what changed on the standby since the failover
+    rc, out = await ssh(PRIMARY_HOST, f"cd {shlex.quote(PRIMARY_DIR)} && {shlex.quote(py)} -m aetheris.mirror pull"
+                        + (f" --since {int(fo_since)}" if fo_since else ""),
                         float(scfg("pull_timeout_s") or 3600))
     try:
         res = json.loads(out.strip().splitlines()[-1])

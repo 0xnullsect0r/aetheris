@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 CONFIG = """
 assistant: {name: Aetheris}
 owner: {name: Alex, timezone: America/Los_Angeles}
-workers: {host_label: the workstation}
+workers: {host_label: the workstation, backend: cli}   # tests drive the CLI path unless they opt in
 discord: {bridged_channels: [4242]}
 ssh:
   enabled: true

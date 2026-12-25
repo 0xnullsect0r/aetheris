@@ -136,6 +136,7 @@ class HeadlessBot(AetherisBot):
         from . import failover
         failover.apply_saved()
         manager.load()
+        asyncio.create_task(manager.reattach_detached())   # detached agents that kept running
         jobs.recover()
         jobs.set_notifier(self.job_finished)
         if serve:
