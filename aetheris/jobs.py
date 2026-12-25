@@ -103,16 +103,18 @@ async def run(kind: str, label: str, coro: Awaitable[str], conv_key: str, timeou
             + ("The owner will be told automatically when it finishes." if notify else ""))
 
 
-def adopt(kind: str, label: str, task: asyncio.Task, conv_key: str, notify: bool = True) -> str:
+def adopt(kind: str, label: str, task: asyncio.Task, conv_key: str, notify: bool = True,
+          after: float | None = None) -> str:
     """A tool call that is already running goes on as a background job. -> the tool result to return now."""
+    after = INLINE_S if after is None else after
     _ensure_table()
     jid = "j" + secrets.token_hex(3)
     db.ex("INSERT INTO jobs(id,kind,label,conv_key,status,output,created,notify) VALUES(?,?,?,?,?,?,?,?)",
           jid, kind, label[:500], conv_key, "running", "", time.time(), 1 if notify else 0)
-    db.audit("aetheris", "job:start", f"{jid} {kind}: {label[:300]} (moved to the background after {INLINE_S:g}s)")
+    db.audit("aetheris", "job:start", f"{jid} {kind}: {label[:300]} (moved to the background after {after:g}s)")
     _tasks[jid] = task
     task.add_done_callback(lambda t: asyncio.ensure_future(_finish(jid, t)))
-    return (f"BACKGROUND JOB {jid}: {kind} is still running after {INLINE_S:g}s, so it continues in the background. "
+    return (f"BACKGROUND JOB {jid}: {kind} is still running after {after:g}s, so it continues in the background. "
             "Reply now (don't wait for it); check it with job_status. "
             + ("The owner will be told automatically when it finishes." if notify else ""))
 

@@ -96,19 +96,24 @@ def show_question_card(qid: str, force: bool = False) -> bool:
 def duplicate_card(qid: str, data: dict, shown: list[str]) -> str | None:
     """The id of a still-pending card already shown that asks the same thing (same project, same text or nearly):
     the audit, limbo and the worker itself could each raise the same question under a new id."""
-    from .proactive import similar
+    from .proactive import _pwords
     text = " ".join(str(data.get("question") or "").split()).lower()
     if not text:
         return None
     me = db.one("SELECT worker_id, question FROM questions WHERE id=?", qid)
+    mine = _pwords(text)
     for r in db.q("SELECT q.id, q.question, q.worker_id, w.project FROM questions q LEFT JOIN workers w "
                   "ON w.id=q.worker_id WHERE q.status='pending' AND q.id<>?", qid):
         if r["id"] not in shown:
             continue
-        same_place = (me and r["worker_id"] == me["worker_id"]) or (r["project"] and r["project"] == data.get("project"))
+        same_worker = bool(me and me["worker_id"] and r["worker_id"] == me["worker_id"])
+        same_project = bool(r["project"] and r["project"] == data.get("project"))
+        if not (same_worker or same_project):
+            continue
         other = " ".join((r["question"] or "").split()).lower()
-        if same_place and (other == text or (min(len(other.split()), len(text.split())) >= 4
-                                              and similar(other, text) >= 0.8)):
+        theirs = _pwords(other)
+        if other == text or (min(len(mine), len(theirs)) >= 4
+                             and len(mine & theirs) / max(1, len(mine | theirs)) >= 0.8):
             return r["id"]
     return None
 

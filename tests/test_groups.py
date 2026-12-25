@@ -251,8 +251,10 @@ def test_a_guest_message_reaches_the_worker_in_the_untrusted_envelope():
     ev = [e for e in room_events() if e["kind"] == "message"][0]["data"]
     assert ev["actor"] == GUEST and ev["sender_tag"] == "Guest A" and ev["to"] == "testproject"
     # the owner's project thread shows where it came from (not the envelope)
-    assert "From group Dad (Guest A): Can you add a dark mode?" in notices("project:testproject")
-    assert not [e for e in hub.page("project:testproject")[0] if e["kind"] == "message"]
+    # ... as a normal chat message labelled with the sender (no longer a notice cut to 200 characters)
+    pm = [e["data"] for e in hub.page("project:testproject")[0] if e["kind"] == "message"]
+    assert len(pm) == 1 and pm[0]["text"] == "Can you add a dark mode?" and pm[0]["sender_tag"] == "Guest A"
+    assert pm[0]["role"] == "user" and pm[0]["source"] == "group" and pm[0]["group"] == "Dad"
     row = db.one("SELECT * FROM group_turns")
     assert row["status"] == "running" and row["worker_id"] == w.id and row["origin"] == "guest:3@dad"
     pol = groups.turn_policy(w.id)
@@ -357,7 +359,8 @@ def test_the_reply_is_mirrored_without_tool_calls_or_thinking():
     replies = [e["data"] for e in evs if e["kind"] == "message" and e["data"]["role"] == "assistant"]
     assert replies == [{"role": "assistant", "text": "It prints hello.", "source": "group",
                         "actor": {"type": "agent", "id": "testproject", "name": "TestProject"},
-                        "sender_tag": "TestProject (agent)"}]
+                        "sender_tag": "TestProject (agent)",
+                        "reply_to": {"type": "guest", "id": "3", "name": "Guest A"}}]
     blob = json.dumps(evs)
     assert "secret musings" not in blob and "main.py\"" not in blob and "print('hello')" not in blob
     kinds = {e["kind"] for e in hub.page("project:testproject", None, 500)[0]}

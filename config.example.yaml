@@ -401,11 +401,13 @@ governor:                          # paces the weekly Claude subscription usage 
     orange: 1.3
     red: 1.6
     red_total: 85                  # red at this much of the week used, whatever the pace
+  max_running: {green: 60, yellow: 40, orange: 20, red: 10}   # agents working at once per level (a worker's own
+                                   # sub-agents never count); raising it starts nothing by itself
   policies: {}                     # per level overrides of the defaults below, e.g. {orange: {max_running: 3}}
-    # green:  max_running 6, new_projects allow, auto_resume all,      builder_model "",     tick_factor 1
-    # yellow: max_running 4, new_projects owner, auto_resume all,      builder_model "",     tick_factor 1.5
-    # orange: max_running 2, new_projects queue, auto_resume priority, builder_model sonnet, tick_factor 2
-    # red:    max_running 1, new_projects queue, auto_resume priority, builder_model sonnet, tick_factor 3
+    # green:  max_running 60, new_projects allow, auto_resume all,      builder_model "",     tick_factor 1
+    # yellow: max_running 40, new_projects owner, auto_resume all,      builder_model "",     tick_factor 1.5
+    # orange: max_running 20, new_projects queue, auto_resume priority, builder_model sonnet, tick_factor 2
+    # red:    max_running 10, new_projects queue, auto_resume priority, builder_model sonnet, tick_factor 3
     # max_running: agents working at once (the owner's own requests always run); new_projects: allow | owner
     # (only when the owner asks) | queue (waits for the level to drop or the next day); auto_resume: all |
     # priority | none (the proactive loop restarting idle/cut-off agents); builder_model: cheaper model for

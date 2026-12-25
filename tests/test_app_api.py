@@ -59,6 +59,10 @@ class FW(Worker):
         self.stopped = True
         self.set_status("stopped")
 
+    async def halt(self, why):     # the app's Stop ends the agent on its host (control.stop_agent -> halt)
+        self.stopped = True
+        self.set_status("suspended")
+
     async def interrupt(self):
         self.interrupted = True
 

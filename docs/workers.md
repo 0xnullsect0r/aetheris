@@ -75,3 +75,21 @@ of work at most:
 
 The standby needs its own Claude login (`CLAUDE_CODE_OAUTH_TOKEN`), the same absolute paths (or `mirror.dest_root`), and
 a checkout of Aetheris at `workers.standby.remote_dir`.
+
+## Detached runtime and capacity
+
+With `workers.detached: true` (default) every agent runs on its host under a transient `systemd-run --user`
+service (or `setsid` without user systemd), started by `aetheris/agent_runner.py`: its stdin is a FIFO the service
+holds open, its output a file. The orchestrator's ssh only attaches, reading from the byte offset it reached
+(kept in kv `runner_pos`). A dropped ssh link, a host blip or an orchestrator restart no longer ends agents: the
+link is re-attached (for `workers.reattach_minutes`) and, after a restart, every agent still running is attached
+again at startup. Stopping, suspending or interrupting an agent ends it on the host (`agent_runner stop`).
+`workers.backend: sdk` (the Agent SDK) is not detached.
+
+New agent processes start only while there is room: at most `workers.max_agents` live (`max_agents_standby`
+on the failover standby), in waves of `wave_size` per `wave_seconds`, and never while the host's load per CPU or
+memory use is above `max_load_per_cpu` / `max_mem_percent`; a start waits up to `capacity_wait_minutes`.
+
+Never `pkill -f claude` on a worker host: it ends every agent and the brain's own session. The brain refuses such
+commands (`aetheris/safe_kill.py`); `python -m aetheris.safe_kill PATTERN` kills matches but never itself, the
+orchestrator or an agent/brain session.

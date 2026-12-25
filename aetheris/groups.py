@@ -963,14 +963,16 @@ def _mirror_one(g: dict, p: str, ev: dict, ts: float | None = None) -> dict | No
     else:
         role = data.get("role") or "assistant"
         src = data.get("source") or ""
-        if role == "user":
-            actor = {"type": "owner", "id": "owner", "name": owner_name()}
-        elif src in ("aetheris", "events") or role == "aetheris":
+        if src in ("aetheris", "events") or role == "aetheris":
             actor = {"type": "aetheris", "id": "aetheris", "name": config.NAME}
+        elif role == "user":
+            actor = {"type": "owner", "id": "owner", "name": owner_name()}
         else:
             actor = {"type": "agent", "id": p, "name": title}
-        out.update(role="user" if role == "user" else "assistant", actor=actor, sender_tag=actor["name"])
-        if actor["type"] == "agent":
+        out.update(role="user" if actor["type"] == "owner" else "assistant", actor=actor, sender_tag=actor["name"])
+        if actor["type"] == "agent" and ts is not None:
+            out["reply_to"] = {"type": "owner", "id": "owner", "name": owner_name()}   # backfill: not a guest turn's
+        elif actor["type"] == "agent":
             turn = db.one("SELECT actor FROM group_turns WHERE project=? AND status='running' ORDER BY id DESC "
                           "LIMIT 1", threads.canonical(p))
             ra = _actor_of(turn) if turn else None
@@ -1000,15 +1002,17 @@ def backfill_history(gid: str | None = None) -> dict:
             if not full_history(g, p):
                 continue
             t = room(g["id"], p)
-            have = {json.loads(r["data"]).get("mirror_of") for r in db.q(
-                "SELECT data FROM app_events WHERE thread=? AND data LIKE '%mirror_of%'", t)}
+            rows = [json.loads(r["data"]) for r in db.q("SELECT data FROM app_events WHERE thread=?", t)]
+            have = {d.get("mirror_of") for d in rows if d.get("mirror_of")}
+            said = {" ".join((d.get("text") or "").split()) for d in rows}   # replies the room already has
             n = 0
             for r in db.q("SELECT * FROM app_events WHERE thread=? AND kind IN ('message','notice','question') "
                           "ORDER BY id", app_hub.project_thread(p)):
                 if r["id"] in have:
                     continue
                 ev = hub.row(r)
-                if (ev.get("data") or {}).get("source") == "group":
+                if (ev.get("data") or {}).get("source") == "group" or \
+                        " ".join(((ev.get("data") or {}).get("text") or "").split()) in said:
                     continue
                 if _mirror_one(g, p, ev, ts=ev["ts"]):
                     n += 1

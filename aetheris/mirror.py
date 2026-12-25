@@ -503,8 +503,8 @@ def _classify(targets: list[str], since: float | None) -> dict[str, str]:
     script = []
     for t in targets:
         q = shlex.quote(dest_path(t))
-        chk = (f"if [ -n \"$(find {q} -newermt {t_} -type f -not -path '*/node_modules/*' -print -quit 2>/dev/null)\" ]; "
-               f"then echo d; else echo same; fi" if since else "echo d")
+        chk = (f"if n=$(find {q} -newermt {t_} \\( -type f -o -type d -o -type l \\) -not -path '*/node_modules/*' "
+               f"-print -quit 2>/dev/null) && [ -z \"$n\" ]; then echo same; else echo d; fi" if since else "echo d")
         script.append(f"if test -d {q}; then {chk}; elif test -e {q}; then echo f; else echo -; fi")
     rc, out = _ssh("; ".join(script), 300)
     kinds = out.split() if rc == 0 else []

@@ -31,7 +31,13 @@ PROTECTED = [
     "sshd: user@notty", "/usr/bin/sshd -D", "tmux new-session -d -s agents", "systemd --user",
 ]
 PROTECTED_NAMES = {"claude", "node", "python", "python3", "ssh", "sshd", "bash", "sh", "systemd", "tmux", "aetheris"}
-KILL_RX = re.compile(r"(?:^|[;&|(]\s*|\bsudo\s+|\bxargs\s+)(pkill|killall|kill)\b([^;&|]*)")
+KILL_RX = re.compile(r"(?:^|[\s;&|(`'\"])(pkill|killall|kill)\b([^;&|\n`)]*)")
+# options that take a value (the value is not a pattern)
+VALUE_OPTS = {"pkill": {"-u", "-U", "-g", "-G", "-P", "-s", "-t", "-F", "--euid", "--uid", "--group", "--pgroup",
+                        "--parent", "--session", "--terminal", "--pidfile", "--signal", "--ns", "--nslist"},
+              "killall": {"-u", "--user", "-s", "--signal", "-o", "--older-than", "-y", "--younger-than",
+                          "-n", "--ns"}}
+USER_OPTS = {"-u", "-U", "--euid", "--uid", "--user"}
 
 
 def check(cmd: str) -> str | None:
@@ -41,16 +47,31 @@ def check(cmd: str) -> str | None:
         tool, rest = m.group(1), m.group(2)
         try:
             args = shlex.split(rest)
-        except ValueError:
-            args = rest.split()
+        except ValueError:   # an unbalanced quote (the kill sat inside bash -c "..."): split plainly
+            args = [a.strip("'\"") for a in rest.split()]
         if tool == "kill":
             if any(a in ("-1", "0") or a == "-9" and "-1" in args for a in args) and "-1" in args:
                 return "`kill ... -1` would kill every process of the user, including this session"
             continue
-        full = "-f" in args or any(a.startswith("-") and "f" in a[1:] and not a.startswith("--") for a in args)
-        pats = [a for a in args if not a.startswith("-") and not re.fullmatch(r"\d+|[A-Z]+", a)]
-        if tool == "pkill" and any(a in ("-u", "-U") for a in args) and not pats:
-            return "pkill by user only would kill every process of that user, including this session"
+        full = "-f" in args or "--full" in args or any(a.startswith("-") and not a.startswith("--") and "f" in a[1:]
+                                                        and a not in VALUE_OPTS.get(tool, ()) for a in args)
+        pats, by_user, skip = [], False, False
+        for a in args:
+            if skip:
+                skip = False
+                continue
+            if a in VALUE_OPTS.get(tool, ()):
+                skip = True
+                by_user = by_user or a in USER_OPTS
+                continue
+            if a.startswith("--") and "=" in a:
+                by_user = by_user or a.split("=")[0] in USER_OPTS
+                continue
+            if a.startswith("-") or re.fullmatch(r"\d+|[A-Z]+", a):
+                continue
+            pats.append(a)
+        if by_user and not pats:
+            return f"{tool} by user only would kill every process of that user, including this session"
         for p in pats:
             if tool == "killall" or not full:
                 if p.lower() in PROTECTED_NAMES or any(p.lower() in n for n in PROTECTED_NAMES if len(p) >= 3):

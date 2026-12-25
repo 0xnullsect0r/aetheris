@@ -306,7 +306,12 @@ def main(argv: list[str]) -> int:
                 reap = rest[i + 1]
                 rest = rest[:i] + rest[i + 2:]
             wid, gen, off = rest[0], rest[1] if len(rest) > 1 else "", int(rest[2]) if len(rest) > 2 else 0
-            return attach(wid, gen if gen not in ("-", "") else "", off, cmd, reap)
+            rc = attach(wid, gen if gen not in ("-", "") else "", off, cmd, reap)
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            os._exit(rc)   # never wait on the stdin pump thread (it blocks interpreter shutdown)
         if op == "serve":
             return serve(argv[1], argv[2])
         if op == "stop":

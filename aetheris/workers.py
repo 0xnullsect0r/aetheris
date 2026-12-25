@@ -92,7 +92,7 @@ KV_RUNNER_POS = "runner_pos"   # worker id -> [generation, byte offset read] of 
 
 def backend() -> str:
     """workers.backend: cli (claude -p, the default) | sdk (the Agent SDK, aetheris.worker_sdk)."""
-    b = (config.get("workers.backend") or "cli").lower()
+    b = str(config.get("workers.backend") or "cli").strip().lower()
     return b if b in ("cli", "sdk") else "cli"
 
 
@@ -453,6 +453,12 @@ class Worker:
         if self.detached() and await self.reattach():
             return   # its agent was still running on the host (a dropped link, our restart): attached again
         await manager.capacity_wait(self)
+        try:
+            await self._start()
+        finally:
+            manager.release(self)
+
+    async def _start(self):
         self.stop_relay()
         env = self._env()
         if self.detached():
@@ -474,7 +480,6 @@ class Worker:
             self.backend = "cli"
             self.started_once = True
             self.started_at = time.time()
-            manager.note_start()
             self._reader = asyncio.create_task(self._read_loop())
             self.set_status("idle")
             log.info("worker %s started detached pid=%s", self.id, self.proc.pid)
@@ -519,7 +524,6 @@ class Worker:
         self._expect_header = False
         self.started_once = True
         self.started_at = time.time()
-        manager.note_start()
         self._reader = asyncio.create_task(self._read_loop())
         self.set_status("idle")
         log.info("worker %s started pid=%s", self.id, self.proc.pid)
@@ -558,7 +562,6 @@ class Worker:
         self._expect_header = False
         self.started_once = True
         self.started_at = time.time()
-        manager.note_start()
         self._reader = asyncio.create_task(self._read_loop())
         self.set_status("idle")
         log.info("worker %s started on the Agent SDK pid=%s", self.id, self.proc.pid)
@@ -684,6 +687,7 @@ class Worker:
             try:   # the Agent SDK ends the turn and keeps the process
                 await self.proc.interrupt()
                 self.busy = False
+                self.set_status("idle")
                 db.audit("aetheris", "worker_interrupt", f"{self.id} (sdk)")
                 return
             except Exception:
@@ -843,6 +847,9 @@ class Worker:
                     self._rt_offset = getattr(self, "_rt_offset", 0) + len(raw)
                 continue
             if isinstance(ev, dict) and ev.get("type") == "aetheris_runner":
+                if not ev.get("alive") and "offset" not in ev:
+                    agent_rc = ev.get("rc")   # the agent ended before this attach: keep our position, use its rc
+                    continue
                 self._on_header(ev)
                 self._expect_header = False
                 continue
@@ -920,20 +927,21 @@ class Worker:
             self.set_status("exited")
         log.info("worker %s exited rc=%s", self.id, rc)
         self._app_state()
-        if was_busy and not self.should_quick_restart(rc):
+        from . import hold
+        restarting = self.should_quick_restart(rc) and not hold.blocks("restarting a crashed agent")
+        if was_busy and not restarting:
             try:
                 from . import groups
                 groups.on_worker_exit(self)   # a room turn cut off: the room is told
             except Exception:
                 log.exception("room turn exit of %s", self.id)
-        if rc in (0, -15, None):
+        if rc in (0, -15, 143, None) or getattr(self, "_ending", False):
             return
         log.error("worker %s exited rc=%s after %.0fs; stderr:\n%s", self.id, rc, time.time() - self.started_at,
                   err.strip() or "(empty)")
-        from . import hold
-        if self.should_quick_restart(rc) and hold.blocks("restarting a crashed agent"):
+        if self.should_quick_restart(rc) and not restarting:
             db.audit("aetheris", "quick_restart_held", f"{self.id}: rc={rc}")
-        elif self.should_quick_restart(rc):
+        elif restarting:
             self._quick_retries += 1
             # flip --session-id/--resume if the session state disagreed with what we assumed
             if re.search(r"already in use|No conversation found|session.*not found", err, re.I):
@@ -959,8 +967,8 @@ class Worker:
 
     def should_quick_restart(self, rc) -> bool:
         """Auto-restart a worker whose process failed (rc!=0) within QUICK_EXIT_S of starting, at most twice."""
-        return (rc not in (0, -15, None) and time.time() - self.started_at < QUICK_EXIT_S
-                and self._quick_retries < 2 and self.status != "stopped")
+        return (rc not in (0, -15, 143, None) and time.time() - self.started_at < QUICK_EXIT_S
+                and self._quick_retries < 2 and self.status != "stopped" and not getattr(self, "_ending", False))
 
 
 def _room_turn(wid: str):
@@ -1013,11 +1021,13 @@ class Manager:
         self.workers: dict[str, Worker] = {}
         self.sink: Sink = Sink()
         self._starts: list[float] = []
+        self._pending = 0     # starts that passed capacity_wait whose process isn't up yet (reserved slots)
         self._load: tuple[float, dict] = (0.0, {})
 
     # ---- capacity: a cap on live agents, starts in waves, none while the host is loaded
     def live_count(self, exclude: "Worker | None" = None) -> int:
-        return sum(1 for w in self.workers.values() if w is not exclude and (w.proc_alive() or w.relaying()))
+        return self._pending + sum(1 for w in self.workers.values()
+                                   if w is not exclude and (w.proc_alive() or w.relaying()))
 
     def cap(self) -> int:
         from . import failover
@@ -1026,6 +1036,12 @@ class Manager:
 
     def note_start(self) -> None:
         self._starts = [t for t in self._starts if time.time() - t < 3600] + [time.time()]
+
+    def release(self, w: "Worker") -> None:
+        """The reserved start of w is over (its process is up, or the start failed)."""
+        if getattr(w, "_capacity_reserved", False):
+            w._capacity_reserved = False
+            self._pending = max(0, self._pending - 1)
 
     async def host_load(self, max_age: float = 20) -> dict:
         """{load1, cpus, mem_percent} of the worker host ({} when it can't be read), cached max_age seconds."""
@@ -1070,6 +1086,9 @@ class Manager:
         while True:
             why = await self.capacity_reason(w)
             if why is None:
+                self.note_start()      # reserve the wave slot and the agent slot before any await
+                self._pending += 1
+                w._capacity_reserved = True
                 return
             if not told:
                 told = True

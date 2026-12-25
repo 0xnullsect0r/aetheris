@@ -245,6 +245,7 @@ DEFAULTS: dict = {
     # Weekly subscription usage governor (aetheris/governor.py): paces the owner's Claude week so it lasts.
     "governor": {"enabled": False, "refresh_minutes": 10, "burst_points": 5,
                  "thresholds": {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85},
+                 "max_running": {"green": 60, "yellow": 40, "orange": 20, "red": 10},   # agents running per level
                  "policies": {},            # per level overrides of governor.DEFAULT_POLICIES
                  "priority_projects": [],   # ORDERED: first = most important (throttled last)
                  "throttle_order": []},     # the rest: first = throttled first

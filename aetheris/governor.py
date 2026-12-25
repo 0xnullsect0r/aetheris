@@ -215,8 +215,16 @@ DEFAULT_POLICIES = {
 }
 
 
+DEFAULT_MAX_RUNNING = {"green": 60, "yellow": 40, "orange": 20, "red": 10}
+
+
 def policy(level: str) -> dict:
-    return {**DEFAULT_POLICIES[level], **((cfg("policies") or {}).get(level) or {})}
+    """The level's policy. max_running comes from governor.max_running (config; high by default: the cap that
+    matters is the worker host's capacity, workers.max_agents), unless governor.policies sets it for the level.
+    Raising it starts nothing by itself (and nothing starts at all while the owner's hold is on)."""
+    mr = {**DEFAULT_MAX_RUNNING, **(cfg("max_running") or {})}
+    return {**DEFAULT_POLICIES[level], "max_running": int(mr.get(level, DEFAULT_MAX_RUNNING[level])),
+            **((cfg("policies") or {}).get(level) or {})}
 
 
 def state(now: float | None = None) -> dict:
@@ -339,9 +347,13 @@ def exempt(project: str | None, now: float | None = None) -> bool:
 def running(manager) -> list:
     """Agents working right now (a turn in flight, or a live process of a session cut off by a restart)."""
     from . import bgprobe
-    out = []
+    out, seen = [], set()
     for w in list(manager.workers.values()):
+        # one entry per worker: the sub-agents a worker runs inside its own Claude Code session never count
+        if w.id in seen:
+            continue
         if w.busy or (getattr(w, "relaying", None) and w.relaying()) or bgprobe.is_live(w.session_id or ""):
+            seen.add(w.id)
             out.append(w)
     return out
 

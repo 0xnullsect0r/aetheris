@@ -21,3 +21,21 @@ environment come from `config.yaml`; you can add your own with `environment.stan
 | Strict-tool limit (20 tools / 16 union params) | - | asserted at import and before every deploy | - |
 | API budget | yes (shown in context) | hard daily/monthly caps; safe mode at 100% | `budget.*` |
 | Read-only outside the owner's server | yes | HTTP-level guard | - |
+
+## Stop, hold and the owner's messages first
+
+- **Stop Aetheris** (app button, `POST /app/v1/control/hold`, brain `workers action=hold`): a HOLD flag every loop
+  checks (`aetheris/hold.py`). While on, nothing starts or resumes (proactive audit = report only, governor queue,
+  failover/failback resumes, limbo, crash auto-restart), and nothing proactive is sent; crash/failover events still
+  are. An active directive saying "stop everything" / "no worker starts" holds too; Resume clears both. The owner
+  writing to an agent themself is still delivered.
+- **Stop agents**: per agent (thread control `stop`) and all at once (`POST /app/v1/control/stop-agents`; more
+  than two need `confirm: true`, so the app warns first). Both end the agent on its host.
+- **Inbox** (`aetheris/inbox.py`): each owner message gets an instant ack from code; a background turn is
+  preempted (it runs again after the reply); messages arriving while Aetheris answers are queued and answered
+  together in one reply; **Read now** (`POST /app/v1/control/read-now`) interrupts and answers the queue at once.
+  While the owner waits for that reply no question cards, event messages or reminders are sent.
+- **Long tool calls** (`tools.background_after_s`, 5 s) continue as background jobs, so the chat is never blocked.
+- **Events** (`aetheris/events.py`): an agent exiting unexpectedly or a host failing over is posted to the owner in
+  plain words as it happens, batched (`events.batch_seconds`), at most `events.max_per_hour`.
+- Every message that reaches the owner in the app is logged (audit action `delivered`).

@@ -935,7 +935,9 @@ class Brain:
                     self._locked_turn(key, text, where, on_progress, auto_ack, images, app_thread))
                 self.turn_tasks[key] = {"task": child, "owner": owner_msg or _owner_batch, "since": time.time()}
                 try:
-                    return await child
+                    r = await child
+                    self._preempted.pop(key, None)
+                    return r
                 except asyncio.CancelledError:
                     me = asyncio.current_task()
                     if not child.cancelled() or (me is not None and me.cancelling()) or key not in self._preempted:
@@ -1287,7 +1289,7 @@ class Brain:
         done, _ = await asyncio.wait({task}, timeout=after)
         if done:
             return task.result()
-        return jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key)
+        return jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key, after=after)
 
     async def _tool(self, name: str, inp: dict, key: str) -> str:
         db.audit("brain", f"tool:{name}", json.dumps(inp)[:1000])
@@ -1363,6 +1365,12 @@ class Brain:
             return await control.stop_agent(w, "aetheris")
         if name == "stop_all":
             from . import control
+            if not inp.get("confirm"):
+                live = [f"{w.id} ({w.project})" for w in control.live_agents(manager)]
+                if not live:
+                    return "No agent was running."
+                return ("NOT STOPPED (warn the owner first, then call stop_all text=confirm): This would stop "
+                        f"{len(live)} agent{'s' if len(live) != 1 else ''}: {', '.join(live)}.")
             r = await control.stop_all(manager, bool(inp.get("confirm")), "aetheris")
             return r["text"] if r["ok"] else ("NOT STOPPED (warn the owner first, then call stop_all text=confirm): "
                                               + r["text"])

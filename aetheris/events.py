@@ -36,11 +36,11 @@ def why_of(rc, err: str = "") -> str:
         if line and not line.startswith("aetheris-reap"):
             last = line
             break
-    if re.search(r"usage limit|rate.?limit|429", err or "", re.I):
+    if re.search(r"usage limit|rate.?limit|\b429\b", err or "", re.I):
         why = "it hit the Claude usage limit"
     elif re.search(r"Connection (closed|reset|timed out)|Broken pipe|kex_exchange|No route to host", err or "", re.I):
         why = "its connection to the worker host dropped"
-    elif re.search(r"out of memory|oom", err or "", re.I):
+    elif re.search(r"out of memory|\boom\b|oom-kill", err or "", re.I):
         why = "it ran out of memory"
     why = why or f"it exited with code {rc}"
     if last and rc not in (255,) and len(last) < 200 and not why.startswith("its connection"):
@@ -57,8 +57,6 @@ def worker_exited(w, rc, err: str, was_busy: bool) -> None:
     doing = []
     if hold.active():
         doing.append("nothing restarts while you have Aetheris on hold")
-    elif w.should_quick_restart(rc):
-        doing.append("restarting it now")
     elif was_busy:
         doing.append("the audit will resume it where it stopped")
     else:

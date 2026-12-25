@@ -44,7 +44,7 @@ def test_levels_match_the_owner_example():
     now = START + 15.5 * H
     usage(25.7, now)
     st = G.state(now)
-    assert st["level"] == "red" and st["policy"]["max_running"] == 1
+    assert st["level"] == "red" and st["policy"]["max_running"] == 10     # configurable, high by default
     usage(9, now)                                  # under pace
     assert G.state(now)["level"] == "green"
     usage(15, now)                                 # ratio ~1.07 -> yellow
@@ -58,7 +58,10 @@ def test_levels_match_the_owner_example():
 def test_policy_table_overrides_from_config():
     setup(policies={"orange": {"max_running": 3, "builder_model": ""}})
     assert G.policy("orange")["max_running"] == 3 and G.policy("orange")["new_projects"] == "queue"
-    assert G.policy("red")["max_running"] == 1
+    assert G.policy("red")["max_running"] == 10
+    assert G.policy("green")["max_running"] == 60 and G.policy("yellow")["max_running"] == 40
+    setup(max_running={"green": 99})
+    assert G.policy("green")["max_running"] == 99 and G.policy("yellow")["max_running"] == 40
 
 
 class W:
@@ -67,7 +70,7 @@ class W:
 
 
 def test_cap_starts_resume_and_model_by_level_with_exemptions():
-    setup(priority_projects=["Keeper"])
+    setup(priority_projects=["Keeper"], max_running={"red": 1})
     now = START + 15.5 * H
     usage(25.7, now)                                         # red: cap 1
     a, b, c = W("w1", "alpha", busy=True), W("w2", "beta"), W("w3", "keeper")
@@ -284,3 +287,10 @@ def test_on_the_standby_usage_is_read_with_the_primarys_login(monkeypatch):
     monkeypatch.setattr(host, "sh", no_sh)
     u = asyncio.run(G.refresh(force=True))
     assert u["used"] == 48.6 and calls == ["primary-host"]
+
+
+def test_subagents_inside_one_worker_count_once():
+    setup()
+    w = W("w9", "alpha", busy=True)
+    m = types.SimpleNamespace(workers={"w9": w, "w9-dup": w})   # the same worker seen twice (its sub-agents)
+    assert len(G.running(m)) == 1

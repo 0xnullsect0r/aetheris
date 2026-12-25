@@ -277,10 +277,10 @@ hub = Hub()
 
 def log_delivery(thread: str, data: dict, event_id) -> None:
     """Every message that reaches the owner in the app is logged (audit 'delivered'): where, from whom, its event id
-    and text, so 'did it reach Ari, when and where' is always answerable (archive action=audit / deliveries)."""
+    and text, so 'did it reach the owner, when and where' is always answerable (the audit table)."""
     try:
         db.audit(str(data.get("source") or "aetheris")[:40], "delivered",
-                 f"{thread} #{event_id} [{data.get('urgency') or '-'}] {' '.join(str(data.get('text') or '').split())[:400]}")
+                 f"{thread} #{event_id if event_id is not None else '-'} [{data.get('urgency') or '-'}] {' '.join(str(data.get('text') or '').split())[:400]}")
     except Exception:
         log.debug("delivery log failed", exc_info=True)
 
