@@ -8,6 +8,7 @@
 #                          Empty = the brain runs on this machine: restart the local service only.
 #   AETHERIS_DEPLOY_API_URL  the brain's API as seen from the target host (deploy.api_url), default http://127.0.0.1:8787
 #   AETHERIS_DEPLOY_CONFIG   local config.yaml to ship (default ~/.config/aetheris/config.yaml; skipped if missing)
+#   AETHERIS_DEPLOY_TRUST_CI =1: a green CI run for exactly this commit replaces the local test run (clean tree only)
 #   AETHERIS_WORKER_COPY     local worker copy to refresh (default ~/aetheris, used by the worker MCP; "" = skip)
 #   AETHERIS_DEPLOY_WAIT     max seconds to wait for the brain to go idle (deploy.wait_seconds, default 900)
 set -uo pipefail
@@ -35,7 +36,18 @@ flock -w 3600 9 || { echo "[self-deploy] another deploy is still running"; exit 
 echo "[self-deploy] source $SRC -> ${VM:-this machine}${WORKER_COPY:+ + worker copy $WORKER_COPY}"
 
 # preflight: offline tests (incl. the API's strict-tool limits, which /health can't catch) and the privacy check
-if ! bash "$SRC/scripts/test.sh" "$PY" >/tmp/aetheris-deploy-tests.log 2>&1; then
+# AETHERIS_DEPLOY_TRUST_CI=1: a green CI run for exactly this commit (clean tree) stands in for the local run, for a
+# source host too loaded to run the suite in time (a swarm of agents); otherwise the full suite runs here
+CI_OK=""
+if [ "${AETHERIS_DEPLOY_TRUST_CI:-}" = 1 ] && command -v gh >/dev/null && [ -z "$(git -C "$SRC" status --porcelain)" ]; then
+  HEAD_SHA=$(git -C "$SRC" rev-parse HEAD)
+  if [ "$(cd "$SRC" && gh run list --commit "$HEAD_SHA" --workflow CI --json conclusion -q '.[0].conclusion' 2>/dev/null)" = success ]; then
+    CI_OK=1; echo "[self-deploy] CI passed for $HEAD_SHA: using it instead of the local test run"
+  else
+    echo "[self-deploy] no green CI run for $HEAD_SHA: running the tests here"
+  fi
+fi
+if [ -z "$CI_OK" ] && ! bash "$SRC/scripts/test.sh" "$PY" >/tmp/aetheris-deploy-tests.log 2>&1; then
   grep -E "^FAIL" /tmp/aetheris-deploy-tests.log; echo "[self-deploy] tests failed — not deploying"; exit 3
 fi
 TOK=$(R 'grep -h ^AETHERIS_API_TOKEN= ~/.config/aetheris/aetheris.env 2>/dev/null | cut -d= -f2') || true
