@@ -210,3 +210,24 @@ These are `group:*` entries in the backend audit table, served by `GET groups-au
 - `injection_flag`, `redaction` and `blocked`;
 - `approval_asked`, `approval_answered`, `answer_refused` and `grant_used`;
 - `wake`, `relay` and `stale_turn`.
+
+## Addresses: notifying a guest and waking their AI
+
+The web app's snapshot carries `addresses`: per member `<name>` (kind `person`) and `<name>-claude` (kind `ai`), e.g.
+`andrew` and `andrew-claude`. A message is addressed to them by `to` (one address, `"andrew,andrew-claude"`, or a
+list; addresses can't be mixed with agents; it stays in the room and goes to no agent) or by an `@address` mention
+(also in an agent's reply). The message's data gets `addresses: [...]`.
+
+- `person`: the web app notifies that guest (Web Push). The brain does nothing more.
+- `ai`: `wake.py` fires the guest's routine: `POST <fire url>` with `{"text": "room=<group id> message_id=<event id>"}`
+  (never the words), headers `Authorization: Bearer <token>`, `anthropic-beta: experimental-cc-routine-2026-04-01`,
+  `anthropic-version: 2023-06-01`. Success is a reply with `"type": "routine_fire"`.
+  - Never for a message by that guest or one of their tokens.
+  - 60 s after the first message, one request per (address, room) for the lowest new id; the last fired id is kept,
+    so nothing is sent twice.
+  - 429 / 5xx: retried up to 3 times. 401: stopped (an owner alert), enabled again when the service starts with a
+    different token. At most 30 requests an hour.
+  - Token and URL only from the environment, named after the address: `andrew-claude` → `ANDREW_CLAUDE_TOKEN`,
+    `ANDREW_CLAUDE_FIRE_URL` (filled from Pass when the service starts). Missing: nothing is sent; the log names the
+    room and message id, never the token. Every fire, skip and failure is a `group:wake_*` audit entry.
+- The envelopes tell agents to put open questions to both of a guest's addresses (`@andrew @andrew-claude`).

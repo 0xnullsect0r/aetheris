@@ -16,6 +16,8 @@ P = "/app/v1"
 def add_routes(app: web.Application, bot) -> None:
     from .app_api import body, err
     groups.BOT = bot
+    from . import wake
+    wake.startup()   # an address stopped by a 401 is enabled again once its token was replaced
 
     def _gid(req) -> str | None:
         g = req.match_info["gid"]

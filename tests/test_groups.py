@@ -839,3 +839,170 @@ def test_unaddressed_goes_to_the_live_agents_or_the_first_that_exists():
     with_client(go)
     ev = [e for e in room_events("fam") if e["kind"] == "message"][-1]["data"]
     assert ev["to"] == "agents" and sorted(ev["to_all"]) == ["other-app", "testproject"]
+
+
+# ---------------------------------------------------------------- waking a guest's AI (wake.py)
+ADDR = [{"id": "guest-a", "guest_id": "3", "kind": "person", "name": "Guest A"},
+        {"id": "guest-a-claude", "guest_id": "3", "kind": "ai", "name": "Guest A's Claude"}]
+
+
+def _wake_setup(monkeypatch, replies):
+    """A fake routine endpoint: returns `replies` in turn; records every request."""
+    from aetheris import wake
+    calls = []
+
+    async def fake_post(url, token, body):
+        calls.append({"url": url, "token": token, "body": body})
+        r = replies.pop(0) if replies else (200, {"type": "routine_fire"}, None)
+        return r
+    monkeypatch.setattr(wake, "_post", fake_post)
+    monkeypatch.setattr(wake, "WAIT_S", 0.05)
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep(asyncio.sleep))
+    monkeypatch.setenv("GUEST_A_CLAUDE_TOKEN", "tok-xyz")
+    monkeypatch.setenv("GUEST_A_CLAUDE_FIRE_URL", "https://routines.example/fire")
+    wake._pending.clear(); wake._tasks.clear(); wake._sent.clear()
+    db.kv_set(wake.FIRED_KEY, {}); db.kv_set(wake.DISABLED_KEY, {})
+    return calls
+
+
+def _fast_sleep(real):
+    async def s(t, *a, **k):
+        return await real(min(t, 0.05), *a, **k)
+    return s
+
+
+def test_a_message_to_the_ai_address_fires_once_with_only_the_room_and_id(monkeypatch):
+    fresh()
+    add_worker()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+    calls = _wake_setup(monkeypatch, [])
+
+    async def go(c, _b):
+        r1 = await c.post("/app/v1/groups/dad/messages", json={"text": "Question for you", "to": "guest-a,guest-a-claude"}, headers=actor_h(OWNER))
+        r2 = await c.post("/app/v1/groups/dad/messages", json={"text": "and another", "to": "guest-a-claude"}, headers=actor_h(GUEST_B))
+        first = (await r1.json())["event_id"]
+        assert await until(lambda: calls, 300)
+        await asyncio.sleep(0.2)
+        assert len(calls) == 1   # one per room, for the lowest new id
+        assert calls[0] == {"url": "https://routines.example/fire", "token": "tok-xyz", "body": {"text": f"room=dad message_id={first}"}}
+        assert "Question" not in json.dumps(calls)
+        ev = [e for e in room_events() if e["kind"] == "message"][0]["data"]
+        assert ev["addresses"] == ["guest-a", "guest-a-claude"] and ev["to"] == "room"
+        # nothing again for ids already covered by the success
+        from aetheris import wake
+        assert await wake.fire("guest-a-claude", "dad", first) == "skipped"
+        _ = r2
+    with_client(go)
+
+
+def test_no_wake_for_the_person_address_or_the_guests_own_messages(monkeypatch):
+    fresh()
+    add_worker()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+    calls = _wake_setup(monkeypatch, [])
+
+    async def go(c, _b):
+        await c.post("/app/v1/groups/dad/messages", json={"text": "fyi", "to": "guest-a"}, headers=actor_h(OWNER))
+        await c.post("/app/v1/groups/dad/messages", json={"text": "@guest-a-claude look", "to": "room"}, headers=actor_h(GUEST))
+        await c.post("/app/v1/groups/dad/messages", json={"text": "@guest-a-claude me too", "to": "room"}, headers=actor_h(TOKEN))
+        await asyncio.sleep(0.4)
+        assert calls == []
+    with_client(go)
+
+
+def test_an_agent_reply_that_mentions_the_ai_wakes_it(monkeypatch):
+    fresh()
+    add_worker()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+    calls = _wake_setup(monkeypatch, [])
+
+    async def go(c, _b):
+        g = groups.get("dad")
+        groups.say(g, {"type": "agent", "id": "testproject", "name": "TestProject"}, "Done, no questions.", project="testproject")
+        ev = groups.say(g, {"type": "agent", "id": "testproject", "name": "TestProject"}, "Which colour? @guest-a @guest-a-claude", project="testproject")
+        assert await until(lambda: calls, 300)
+        assert calls[0]["body"] == {"text": f"room=dad message_id={ev['id']}"}
+        assert ev["data"]["addresses"] == ["guest-a", "guest-a-claude"]
+    with_client(go)
+
+
+def test_retries_on_429_and_5xx_then_stops_on_401_and_tells_the_owner(monkeypatch):
+    fresh()
+    add_worker()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+    from aetheris import wake
+    calls = _wake_setup(monkeypatch, [(429, {}, 1.0), (503, {}, None), (200, {"type": "routine_fire"}, None)])
+
+    async def go(c, _b):
+        assert await wake.fire("guest-a-claude", "dad", 10) == "fired"
+        assert len(calls) == 3
+        calls.clear()
+        monkeypatch.setattr(wake, "_post", _always(401))
+        assert await wake.fire("guest-a-claude", "dad", 11) == "failed"
+        assert await wake.fire("guest-a-claude", "dad", 12) == "disabled"
+        alerts = [e for e in hub.page("main", None, 50)[0] if e["kind"] == "notice" and "401" in e["data"].get("text", "")]
+        assert alerts and "tok-xyz" not in json.dumps(alerts)
+        # a new token at the next start enables it again
+        monkeypatch.setenv("GUEST_A_CLAUDE_TOKEN", "tok-new")
+        wake.startup()
+        assert not (db.kv_get(wake.DISABLED_KEY, {}) or {})
+    with_client(go)
+
+
+def _always(status):
+    async def p(url, token, body):
+        return status, {}, None
+    return p
+
+
+def test_without_the_token_nothing_is_sent_and_the_log_names_no_secret(monkeypatch, caplog):
+    fresh()
+    from aetheris import wake
+    calls = _wake_setup(monkeypatch, [])
+    monkeypatch.delenv("GUEST_A_CLAUDE_TOKEN")
+
+    async def go(c, _b):
+        assert await wake.fire("guest-a-claude", "dad", 5) == "skipped"
+    with caplog.at_level("WARNING"):
+        with_client(go)
+    assert calls == []
+    assert "GUEST_A_CLAUDE_TOKEN not set; not firing room=dad message_id=5" in caplog.text
+
+
+def test_at_most_30_requests_an_hour(monkeypatch):
+    fresh()
+    from aetheris import wake
+    calls = _wake_setup(monkeypatch, [])
+    waited = []
+    real = asyncio.sleep
+
+    async def sleep(t, *a, **k):
+        waited.append(t)
+        return await real(0)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    async def go(c, _b):
+        now = time.time()
+        wake._sent.extend([now - 10] * wake.CAP)
+        orig = wake._under_cap
+
+        async def once():
+            # the cap makes it wait about an hour; then (as if the hour passed) the window is empty
+            n = time.time()
+            while wake._sent and n - wake._sent[0] > 3600:
+                wake._sent.popleft()
+            if len(wake._sent) >= wake.CAP:
+                waited.append(3600 - (n - wake._sent[0]) + 1)
+                wake._sent.clear()
+        monkeypatch.setattr(wake, "_under_cap", once)
+        assert await wake.fire("guest-a-claude", "dad", 20) == "fired"
+        _ = orig
+    with_client(go)
+    assert any(w > 3000 for w in waited) and len(calls) == 1
+
+
+def test_the_envelope_tells_agents_to_ask_both_addresses():
+    fresh()
+    groups.put("dad", groups.validate(snapshot(addresses=ADDR)))
+    env = groups.envelope(groups.get("dad"), GUEST, "hi")
+    assert "Open questions for a guest go to both their addresses in your reply (Guest A: write @guest-a @guest-a-claude)" in env

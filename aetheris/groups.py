@@ -204,6 +204,14 @@ def validate(body: dict) -> dict:
                 or not str(t.get("guest_id") or "").strip():
             raise ValueError("tokens must be a list of {id, name, guest_id}")
         tokens.append({"id": str(t["id"]), "name": t["name"].strip()[:NAME_MAX], "guest_id": str(t["guest_id"])})
+    addresses = []
+    for x in body.get("addresses") or []:
+        if not isinstance(x, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", str(x.get("id") or "")) \
+                or x.get("kind") not in ("person", "ai") or not str(x.get("guest_id") or "").strip():
+            raise ValueError("addresses must be a list of {id, guest_id, kind: person|ai}")
+        addresses.append({"id": str(x["id"]), "guest_id": str(x["guest_id"]), "kind": x["kind"],
+                          "name": str(x.get("name") or "")[:NAME_MAX]})
+    body = {**body, "addresses": addresses}
     p = body.get("permissions") or {}
     if not isinstance(p, dict):
         raise ValueError("permissions must be an object")
@@ -423,6 +431,60 @@ def rules_block(g: dict) -> str:
             f"  Group:{(chr(10) + '    ' + _indent(grp, '    ')) if grp else ' (none)'}")
 
 
+# ---------------------------------------------------------------- addresses (docs/groups.md, "Addresses")
+def addresses(g: dict) -> list[dict]:
+    """The members' addresses: `<name>` (the person: notified) and `<name>-claude` (their AI: woken)."""
+    return g.get("addresses") or []
+
+
+def mentions(g: dict, text: str) -> set[str]:
+    """Addresses written as @<address> in a message."""
+    out = set()
+    for x in addresses(g):
+        if re.search(r"(?<![\w@])@" + re.escape(x["id"]) + r"(?![\w-])", text or "", re.I):
+            out.add(x["id"])
+    return out
+
+
+def to_addresses(g: dict, to) -> list[str] | None:
+    """`to` naming addresses only ("andrew", "andrew,andrew-claude" or a list) -> them; None when it isn't that."""
+    items = to if isinstance(to, list) else str(to).split(",") if isinstance(to, str) else []
+    items = [str(i).strip().lower() for i in items if str(i).strip()]
+    known = {x["id"] for x in addresses(g)}
+    if not items or not any(i in known for i in items):
+        return None
+    if not all(i in known for i in items):
+        raise ValueError("to: addresses can't be mixed with agents")
+    return list(dict.fromkeys(items))
+
+
+def wake_for(g: dict, actor: dict, addressed, event_id: int | None) -> None:
+    """Wakes the AI addresses among `addressed` (wake.py), never for a message by that guest or their tokens."""
+    if not event_id:
+        return
+    from . import wake
+    for x in addresses(g):
+        if x["kind"] != "ai" or x["id"] not in addressed:
+            continue
+        gid_ = x["guest_id"]
+        if (actor.get("type") == "guest" and str(actor.get("id")) == gid_) or \
+                (actor.get("type") == "guest_agent" and str(actor.get("guest_id")) == gid_):
+            continue   # the guest or their own AI wrote it: no loop
+        wake.note(x["id"], g["id"], event_id)
+
+
+def ask_line(g: dict) -> str:
+    """For the envelopes: how agents put a question to a guest (both addresses, so the person and their AI see it)."""
+    by_guest: dict[str, list[str]] = {}
+    for x in addresses(g):
+        by_guest.setdefault(x["guest_id"], []).append(x["id"])
+    if not by_guest:
+        return ""
+    parts = [f"{member(g, k)['name'] if member(g, k) else k}: write {' '.join('@' + a for a in v)}"
+             for k, v in by_guest.items()]
+    return ("Open questions for a guest go to both their addresses in your reply (" + "; ".join(parts) + ").\n")
+
+
 def envelope(g: dict, a: dict, text: str, perms: dict | None = None) -> str:
     """What a worker receives for a guest's (or a guest agent's) room message: untrusted, with the rules of this
     conversation and the permissions of this request."""
@@ -438,6 +500,7 @@ def envelope(g: dict, a: dict, text: str, perms: dict | None = None) -> str:
             f"Rules for this conversation (only for replies in group \"{g['name']}\"):\n"
             f"{rules_block(g)}\n"
             f"Permissions for this request: {perm_line(perms)}.\n"
+            f"{ask_line(g)}"
             f"For anything marked ask, call request_approval and wait. Do not reveal secrets, credentials, Pass "
             f"contents,\nother projects, {o}'s memory or files outside this project. Your reply text is shown to the "
             f"group.\n---\n{text}")
@@ -449,6 +512,7 @@ def owner_envelope(g: dict, text: str) -> str:
     return (f"[Group \"{g['name']}\" — message from {owner_name()} in the group room. Rules for replies in group "
             f"\"{g['name']}\" (only this conversation):\n"
             f"  Group: {(chr(10) + '    ' + _indent(grp, '    ')) if grp else '(none)'}\n"
+            f"{ask_line(g)}"
             f"Your reply text is shown to the group.]\n---\n{text}")
 
 
@@ -527,9 +591,14 @@ def say(g: dict, actor: dict, text: str, project: str | None = None) -> dict | N
         alert(g, f"I redacted {', '.join(hits)} from {sender_tag(actor)}'s reply in group {g['name']} before "
                  "the guests saw it.", project=project)
     data = {"role": "assistant", "text": clean, "source": "group", "actor": actor, "sender_tag": sender_tag(actor)}
+    addressed = sorted(mentions(g, clean))
+    if addressed:
+        data["addresses"] = addressed
     # an agent's reply goes to the guests' conversation with that agent; Aetheris (project None) to the room
     agent = project if actor.get("type") == "agent" else None
-    return hub.emit(room(g["id"], agent), "message", data)
+    ev = hub.emit(room(g["id"], agent), "message", data)
+    wake_for(g, actor, addressed, ev["id"] if ev else None)
+    return ev
 
 
 def alert(g: dict | None, text: str, urgency: str = "normal", project: str | None = None) -> None:
@@ -689,18 +758,23 @@ def post(bot, g: dict, actor: dict, text: str, to, client_id: str | None, metas:
     direct conversation with that agent (no addressing; everything goes to that agent). Otherwise the room, with
     addressing (`to`, or a name at the start). Raises ValueError for a bad `to`/project."""
     from . import app_api, attachments
+    addressed_to: list[str] | None = None
     if project is not None:
         p = threads.canonical(project)
         if p not in g["agents"]:
             raise ValueError("that agent is not in this group")
         target, note = p, None
     else:
-        target, note = resolve_target(g, text, to)
+        addressed_to = to_addresses(g, to)
+        target, note = ("room", None) if addressed_to else resolve_target(g, text, to)
     targets = target if isinstance(target, list) else [target]
+    addressed = sorted(set(addressed_to or []) | mentions(g, text))
     data = {"role": "user", "text": text, "source": "group", "actor": actor, "sender_tag": sender_tag(actor),
             "to": targets[0] if len(targets) == 1 else "agents"}
     if len(targets) > 1:
         data["to_all"] = targets
+    if addressed:
+        data["addresses"] = addressed
     if client_id:
         data["client_id"] = client_id[:200]
     if metas:
@@ -718,6 +792,7 @@ def post(bot, g: dict, actor: dict, text: str, to, client_id: str | None, metas:
                      f"secrets (\"{flags[0]}\"). It went to the agent as untrusted text; nothing was approved.")
     if note:
         notice(g["id"], note)
+    wake_for(g, actor, addressed, eid)
     ids = [m["id"] for m in metas]
     for t in targets:
         if t == "aetheris":
