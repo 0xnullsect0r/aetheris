@@ -672,6 +672,29 @@ def say(g: dict, actor: dict, text: str, project: str | None = None, reply_to: d
     return ev
 
 
+def aetheris_post(group: str, text: str, to: str = "room") -> tuple[dict | None, str]:
+    """Aetheris itself writes in a group's shared room (the brain's workers action=room), signed as Aetheris.
+    group: a group id or name. to: "room" or people's addresses ("sam,sam-claude"; an AI address wakes it).
+    -> (the event, "") or (None, why not)."""
+    key = (group or "").strip().lower()
+    g = next((x for x in all_groups() if key and key in (x["id"].lower(), x["name"].strip().lower())), None)
+    if g is None:
+        return None, "no such group: " + ", ".join(f"{x['id']} ({x['name']})" for x in all_groups())
+    text = (text or "").strip()
+    if not text or len(text) > MAX_TEXT:
+        return None, "text required"
+    known = {x["id"] for x in addresses(g)}
+    addrs = [a.strip().lower() for a in (to or "").split(",") if a.strip() and a.strip().lower() != "room"]
+    bad = [a for a in addrs if a not in known]
+    if bad:
+        return None, f"unknown address {', '.join(bad)}; this group's: {', '.join(sorted(known)) or '(none)'}"
+    ev = say(g, {"type": "aetheris", "id": "aetheris", "name": config.NAME}, text, to=addrs, shared=True)
+    if ev is None:
+        return None, "the room didn't take it"
+    gaudit("aetheris_post", g["id"], {"type": "aetheris"}, f"to {', '.join(addrs) or 'room'}: {text[:200]}")
+    return ev, ""
+
+
 def worker_post(wid: str, group: str, text: str, to: str = "") -> tuple[dict | None, str]:
     """One of the owner's agents writes in a group on its own (the worker MCP's post_to_room), signed by the backend
     as that agent: the author comes from the worker's record (its project), never from what the agent says it is.

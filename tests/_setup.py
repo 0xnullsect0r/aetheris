@@ -29,7 +29,7 @@ def _pin_checkout():
                 del sys.modules[name]
     import aetheris
     paths = [Path(p).resolve() for p in aetheris.__path__]
-    if paths != [ROOT / "aetheris"]:
+    if set(paths) != {ROOT / "aetheris"}:   # the checkout only (it may be listed twice: tests/ and the editable install)
         raise SystemExit(f"tests/_setup.py: `aetheris` resolves to {paths}, not this checkout ({ROOT / 'aetheris'}). "
                          "Unset PYTHONPATH (scripts/test.sh does).")
 

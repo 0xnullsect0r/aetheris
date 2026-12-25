@@ -1161,3 +1161,33 @@ def test_an_owner_agent_post_to_the_ai_address_wakes_it_a_guest_agent_never_wake
     g = groups.get("dad")
     groups.post(None, g, {**TOKEN, "sign": "Report helper"}, "me again @guest-a-claude", "room", None, [])
     assert len(woken) == 1
+
+
+def test_aetheris_posts_in_the_room_as_itself_and_wakes_the_ai_address(monkeypatch):
+    """The brain's workers action=room: signed as Aetheris (never the owner or a guest's AI), addressed people are
+    tagged, an AI address is woken, unknown addresses and groups are refused."""
+    from aetheris import wake
+    fresh()
+    groups.put("dad", groups.validate(snapshot(addresses=[
+        {"id": "guest-a", "guest_id": "3", "kind": "person", "name": "Guest A"},
+        {"id": "guest-a-claude", "guest_id": "3", "kind": "ai", "name": "Guest A's Claude"}])))
+    noted = []
+    monkeypatch.setattr(wake, "note", lambda addr, gid, ev: noted.append((addr, gid, ev)))
+    ai = "guest-a-claude"
+    ev, why = groups.aetheris_post("Dad", "Test from Aetheris: please confirm.", ai)
+    assert ev and not why
+    d = ev["data"]
+    assert d["actor"]["type"] == "aetheris" and d["sender_tag"] == config.NAME and d["addresses"] == [ai]
+    assert d.get("to") == "room" and d["to_names"]
+    assert noted == [(ai, "dad", ev["id"])]
+    assert groups.aetheris_post("dad", "x", "nobody-claude")[0] is None
+    assert groups.aetheris_post("nope", "x")[0] is None
+    assert groups.aetheris_post("dad", "  ")[0] is None
+    ev2, _ = groups.aetheris_post("dad", "hello room")
+    assert ev2 and not ev2["data"].get("addresses") and len(noted) == 1
+
+
+def test_brain_room_action_maps_to_room_post():
+    from aetheris import brain as B
+    name, inp = B.GROUPED["workers"]({"action": "room", "project": "dad", "text": "hi", "worker_id": "a,a-claude"})
+    assert name == "room_post" and inp == {"group": "dad", "text": "hi", "to": "a,a-claude"}
