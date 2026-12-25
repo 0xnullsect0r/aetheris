@@ -1218,9 +1218,9 @@ def agent_limits_json() -> str:
 
 
 def reconcile_archived() -> list[str]:
-    """The thread archive store wins over project_state: a project archived there (threads.ARCHIVE/*.json) whose
-    state says otherwise is marked done again, unless the owner restored it after that archive (a later state set
-    by the owner). Written directly (no "archived" notice: it already was). -> project keys fixed."""
+    """The newer decision wins: a project archived in the thread archive store (threads.ARCHIVE/*.json) whose
+    project_state says otherwise is marked done again, unless that state was set AFTER the archive (by anyone: the
+    brain restarts projects on the owner's word; taking the store's side killed a restarted agent, 2026-12-25). Written directly (no "archived" notice: it already was). -> project keys fixed."""
     from datetime import datetime
     from . import threads
     store: dict[str, float] = {}
@@ -1242,8 +1242,8 @@ def reconcile_archived() -> list[str]:
         cur = ps.get(key)
         if not cur or cur.get("state") == "done":
             continue   # never archived by state (a quiet thread closed by auto-archive), or already done
-        if cur.get("by") == "owner" and float(cur.get("ts") or 0) > ats:
-            continue   # restored by the owner after it was archived
+        if float(cur.get("ts") or 0) > ats and cur.get("by") in ("owner", "brain", "app"):
+            continue   # set active again after that archive (the owner, or the brain on the owner's word): newer wins
         ps[key] = {**cur, "state": "done", "ts": time.time(), "by": "archive",
                    "note": f"archived in the archive store; project_state said {cur.get('state')}"}
         fixed.append(key)

@@ -1378,6 +1378,7 @@ class Brain:
     # ---------- tools ----------
     async def _run_tool(self, name: str, inp: dict, key: str) -> str:
         async def go() -> str:
+            host.BRAIN_TOOL.set(True)   # its remote commands are the orchestrator's (a forced Stop kills them)
             try:
                 return await self._tool(name, inp, key)
             except Exception as e:

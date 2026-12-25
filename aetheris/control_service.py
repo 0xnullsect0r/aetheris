@@ -318,13 +318,54 @@ class Control:
             return []
         return [f"{self.sub_host}:{p}" for p in out.split() if p.isdigit()]
 
+    def tool_hosts(self) -> list[str]:
+        """ssh targets where the orchestrator may have remote tool commands running: the worker host and the
+        configured ssh hosts."""
+        out = []
+        if config.WORKER_HOST:
+            out.append(config.WORKER_HOST)
+        try:
+            from . import ssh_access
+            for alias, ent in (ssh_access.hosts() or {}).items():
+                user, addr, port = ent[0], ent[1], ent[2]
+                out.append(f"{user}@{addr}" + (f":{port}" if port and str(port) != "22" else ""))
+        except Exception:
+            pass
+        return list(dict.fromkeys(out))
+
+    async def kill_remote_tools(self) -> list[str]:
+        """SIGKILL the orchestrator's own in-flight remote tool commands (host.BRAIN_PIDFILE groups) on every host,
+        in parallel, ~4 s each: a hard-killed brain can't abort them itself. -> ["host:pid", ...]"""
+        from .host import kill_brain_tools_cmd
+        cmd = kill_brain_tools_cmd()
+
+        async def one(t):
+            argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+            tgt = t
+            if ":" in t.rsplit("@", 1)[-1]:
+                tgt, port = t.rsplit(":", 1)
+                argv += ["-p", port]
+            try:
+                from . import ssh_access
+                argv += ["-i", ssh_access.key()]
+            except Exception:
+                pass
+            rc, out = await self.run(argv + [tgt, cmd], 4)
+            return [f"{t.split('@')[-1]}:{p}" for p in (out or "").split() if p.isdigit()] if rc == 0 else []
+        res = await asyncio.gather(*(one(t) for t in self.tool_hosts()), return_exceptions=True)
+        return [x for r in res if isinstance(r, list) for x in r]
+
     async def kill_sub_brain(self, main_pid: int) -> list[str]:
+        tools = asyncio.ensure_future(self.kill_remote_tools())
         remote = asyncio.ensure_future(self.kill_remote_sub_brain())
         local = [str(p) for p in self.sub_brain_pids(main_pid) if self.kill(p)]
-        try:
-            return local + await remote
-        except Exception:
-            return local
+        out = list(local)
+        for t in (remote, tools):
+            try:
+                out += await t
+            except Exception:
+                pass
+        return out
 
     async def healthy(self, timeout: float = 2.0) -> bool:
         st, d = await self.http("GET", "/health", timeout=timeout, auth="api")

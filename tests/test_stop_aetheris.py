@@ -399,3 +399,38 @@ def test_stop_during_inline_wait_cancels_the_self_jobbed_call(env):
         assert t.done()
     run(go())
     assert state["cancelled"]
+
+
+def test_brain_tool_commands_get_a_brain_pidfile_and_the_forced_stop_kills_only_those():
+    """A hard-killed brain can't abort its remote commands: the control service runs kill_brain_tools_cmd on the
+    hosts. Only the orchestrator's own commands (BRAIN_TOOL) are marked; agents' commands are left alone."""
+    from aetheris import host
+
+    async def go():
+        tok = host.BRAIN_TOOL.set(True)
+        try:
+            brain_cmd, _ = host.killable("sleep 33.1 & sleep 33.1; echo late")
+        finally:
+            host.BRAIN_TOOL.reset(tok)
+        agent_cmd, agent_kill = host.killable("sleep 33.2; echo agent")
+        assert host.BRAIN_PIDFILE in brain_cmd and host.BRAIN_PIDFILE not in agent_cmd
+        ps = [await asyncio.create_subprocess_exec("bash", "-c", c, stdout=asyncio.subprocess.DEVNULL,
+                                                   start_new_session=True) for c in (brain_cmd, agent_cmd)]
+        for _ in range(60):
+            await asyncio.sleep(0.05)
+            if _alive("sleep 33.1") and _alive("sleep 33.2"):
+                break
+        p = await asyncio.create_subprocess_exec("bash", "-c", host.kill_brain_tools_cmd(),
+                                                 stdout=asyncio.subprocess.PIPE)
+        out, _ = await p.communicate()
+        assert out.split()
+        assert await _gone("sleep 33.1")
+        assert _alive("sleep 33.2")                     # an agent's command keeps running
+        await host.abort_remote(["bash", "-c"], agent_kill)
+        assert await _gone("sleep 33.2")
+        for x in ps:
+            try:
+                x.kill()
+            except ProcessLookupError:
+                pass
+    run(go())

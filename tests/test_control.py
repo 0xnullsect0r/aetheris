@@ -337,18 +337,20 @@ def test_archive_store_wins_over_project_state(tmp_path, monkeypatch):
     monkeypatch.setattr(threads, "ARCHIVE", tmp_path)
     now = time.time()
     iso = lambda t: datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")   # noqa: E731
-    for proj, t in (("ghost-kit", now - 100), ("usb-stick", now - 100), ("restored", now - 500), ("quiet", now)):
+    for proj, t in (("ghost-kit", now - 100), ("usb-stick", now - 100), ("restored", now - 500), ("quiet", now),
+                    ("rebooted", now - 500)):
         (tmp_path / f"{proj}-1.json").write_text(json.dumps({"meta": {"project": proj, "archived_at": iso(t)},
                                                              "workers": [], "messages": []}))
     db.kv_set("project_state", {
         "ghost-kit": {"state": "active", "ts": now - 1000, "by": "system"},      # older than the archive
         "usb-stick": {"state": "active", "ts": now - 10, "by": "rule"},          # newer, but not the owner's
-        "restored": {"state": "active", "ts": now - 50, "by": "owner"}})         # the owner restored it after
+        "restored": {"state": "active", "ts": now - 50, "by": "owner"},          # the owner restored it after
+        "rebooted": {"state": "active", "ts": now - 50, "by": "brain"}})         # the brain restarted it after (owner's word)
     fixed = workers.reconcile_archived()
     ps = db.kv_get("project_state", {})
     assert sorted(fixed) == ["ghost-kit", "usb-stick"]
     assert ps["ghost-kit"]["state"] == ps["usb-stick"]["state"] == "done" and ps["ghost-kit"]["by"] == "archive"
-    assert ps["restored"]["state"] == "active" and "quiet" not in ps            # no state: nothing invented
+    assert ps["restored"]["state"] == ps["rebooted"]["state"] == "active" and "quiet" not in ps            # no state: nothing invented
     assert len(audits("project_reconcile")) == 2
     assert workers.reconcile_archived() == []
 

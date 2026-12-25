@@ -1,5 +1,6 @@
 """Run shell commands on the worker host (config workers.host): locally, or over ssh when the brain lives elsewhere."""
 import asyncio
+import contextvars
 import os
 import secrets
 import shlex
@@ -22,12 +23,26 @@ def ssh_opts(connect: int = 30) -> list[str]:
             "-o", f"ControlPath={CONTROL_DIR}/%C"]
 
 
+# set while the orchestrator itself runs a tool (Brain._run_tool): its remote commands get a "brain" pidfile, which
+# the control service's forced Stop kills on every host (agents' own commands are never touched)
+BRAIN_TOOL: contextvars.ContextVar[bool] = contextvars.ContextVar("aetheris_brain_tool", default=False)
+TOOL_PIDFILE = "/tmp/.aetheris-tool-"
+BRAIN_PIDFILE = TOOL_PIDFILE + "brain-"
+
+
+def kill_brain_tools_cmd() -> str:
+    """Shell for a host: SIGKILL every process group of the orchestrator's own remote tool commands. Prints pids."""
+    return ("sh -c " + shlex.quote(f"for f in {BRAIN_PIDFILE}*; do [ -f \"$f\" ] || continue; p=$(cat \"$f\" 2>/dev/null); "
+            "[ -n \"$p\" ] && { kill -KILL -- -$p 2>/dev/null; pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; "
+            "echo $p; }; rm -f \"$f\"; done; true"))
+
+
 def killable(cmd: str, shell: str = '"${SHELL:-/bin/sh}" -c') -> tuple[str, str]:
     """A remote command that can be aborted for real: killing our ssh client does not stop the command on the far
     end (with ControlMaster the connection even stays up), so the command runs in its own process group (setsid
     where it exists) with its pid in a file, and the returned kill command (run over ssh on abort) SIGKILLs that
     whole group. -> (command for the remote login shell, kill command). POSIX sh only (also under tcsh/BSD)."""
-    pidf = f"/tmp/.aetheris-tool-{secrets.token_hex(6)}"
+    pidf = f"{BRAIN_PIDFILE if BRAIN_TOOL.get() else TOOL_PIDFILE}{secrets.token_hex(6)}"
     inner = f"echo $$ > {pidf}; {shell} {shlex.quote(cmd)}; rc=$?; rm -f {pidf}; exit $rc"
     body = (f"if command -v setsid >/dev/null 2>&1; then exec setsid -w sh -c {shlex.quote(inner)}; "
             f"else exec sh -c {shlex.quote(inner)}; fi")
