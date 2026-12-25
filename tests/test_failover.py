@@ -153,6 +153,8 @@ def test_failover_after_consecutive_failures_and_failback_after_stable_up():
     reaps = " ".join(c for c in order[:pull_i] if "aetheris-reap" in c)
     assert "11111111-aaaa" in reaps                  # moved to the standby: its stale copy on the primary is reaped
     assert "22222222-bbbb" not in reaps              # parked (repo not on the standby): left running on the primary
+    standby_reaps = " ".join(c for t, c in calls if t == "u@standby" and "aetheris-reap" in c)
+    assert "11111111-aaaa" in standby_reaps          # and its copy on the standby is ended too (no twin sessions)
     assert not failover.on_standby()
 
 

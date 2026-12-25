@@ -332,6 +332,10 @@ async def failback(bot, manager, now: float | None = None, force: bool = False) 
         _failback_failed(bot, f"failback: handing the mirror marker back failed ({out2.strip()[:200]}); workers stay "
                               "on the standby", now + time.time() - started)
         return False
+    # the moved sessions must not keep running on the standby as well: a suspend only cuts our link to a remote
+    # process, and after the last failback six copies kept working there next to their resumed twins on the primary
+    if sids:
+        await ssh(scfg("host"), "; ".join(reap_cmd(s) for s in sids), 120)
     _point(False)
     now = time.time()
     back = [w.id for w in workers if _active(w, now) and w.id not in parked]
