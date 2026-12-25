@@ -491,6 +491,13 @@ class Worker:
         self._save_pos(force=True)
 
     async def ensure_running(self):
+        """Start (or re-attach) the agent unless it runs. One start at a time per worker: two messages that both
+        waited for capacity used to start it twice, two readers then fought over one stream (2026-12-24)."""
+        lock = self.__dict__.setdefault("_start_lock", asyncio.Lock())
+        async with lock:
+            return await self._ensure_running()
+
+    async def _ensure_running(self):
         r = self._reader
         if getattr(self, "_ending", False) and r is not None and not r.done():
             # a hard stop just killed the old process: let its reader see it die and finish its exit bookkeeping
@@ -976,11 +983,24 @@ class Worker:
         """Read one process's stream to its end. -> (process rc, stderr tail, the agent's rc from the detached
         runtime's exit line, or None when the stream ended without one: the link dropped)."""
         agent_rc = None
+        errors = 0
         while True:
             try:
                 raw = await proc.stdout.readline()
+                errors = 0
+            except RuntimeError as e:
+                # another reader already owns this stream (a duplicate start): never spin on it. readline() raises
+                # this at once without yielding, so `continue` here starved the whole event loop (2026-12-24)
+                log.error("worker %s: a second reader on its stream (%s); this reader stops", self.id, e)
+                db.audit("aetheris", "worker_reader_duplicate", f"{self.id}: {e}"[:300])
+                return None, "duplicate reader", None
             except Exception as e:  # line too long etc.
+                errors += 1
                 log.warning("worker %s read error %s", self.id, e)
+                if errors >= 50:
+                    log.error("worker %s: %d read errors in a row; giving up on this stream", self.id, errors)
+                    return None, f"read errors: {e}", None
+                await asyncio.sleep(0.05)
                 continue
             if not raw:
                 break
@@ -1048,6 +1068,8 @@ class Worker:
             proc = self.proc
             assert proc and proc.stdout
             rc, err, agent_rc = await self._read_stream(proc)
+            if err == "duplicate reader":
+                return            # the other reader owns this stream and its exit bookkeeping
             if not getattr(self, "_via_runner", False) or agent_rc is not None or getattr(self, "_ending", False):
                 break
             # the stream ended without the agent's exit line: our link dropped, the agent may still run

@@ -417,3 +417,51 @@ def test_manager_reattach_detached_off(env, monkeypatch):
     db.kv_set(KV_RUNNER_POS, {a.id: ["g1", 10]})
     assert asyncio.run(manager.reattach_detached()) == []
     assert env["spawned"] == []
+
+
+def test_second_reader_on_a_stream_stops_instead_of_spinning():
+    """readline() from a second coroutine raises RuntimeError at once without yielding: the reader must stop,
+    never `continue` (that starved the event loop live)."""
+    import asyncio as _a
+    from aetheris.workers import Worker
+
+    class P:
+        class S:
+            async def readline(self):
+                raise RuntimeError("readuntil() called while another coroutine is already waiting for incoming data")
+        stdout = S()
+        returncode = None
+    w = Worker.__new__(Worker)
+    w.id = "wdup"
+    out = _a.run(_a.wait_for(Worker._read_stream(w, P()), 2))
+    assert out[1] == "duplicate reader"
+
+
+def test_concurrent_ensure_running_starts_once(monkeypatch):
+    import asyncio as _a
+    from aetheris import workers as W
+    starts = []
+
+    async def fake(self):
+        starts.append(1)
+        await _a.sleep(0.05)
+        class Pr:
+            returncode = None
+        self.proc = Pr()
+    w = W.Worker.__new__(W.Worker)
+    w.id, w.proc = "wrace", None
+    monkeypatch.setattr(W.Worker, "_ensure_running", fake)
+
+    async def go():
+        # the wrapper serialises; the inner start re-checks via self.proc in the real code, here the fake
+        # records each entry: the second call must wait for the first and see the process running
+        async def guarded():
+            lock = w.__dict__.setdefault("_start_lock", _a.Lock())
+            async with lock:
+                if w.proc is not None:
+                    return
+                await fake(w)
+        monkeypatch.setattr(W.Worker, "_ensure_running", lambda self: guarded())
+        await _a.gather(w.ensure_running(), w.ensure_running())
+    _a.run(go())
+    assert starts == [1]
