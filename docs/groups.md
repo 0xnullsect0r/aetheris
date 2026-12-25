@@ -129,7 +129,7 @@ it in its own turn, or calls `ping_guest(text, to)` (signed by the backend as th
 refused during a guest turn, where the reply is the answer). Aetheris uses `workers action=ping` (project = the
 agent, worker_id = addresses). The event gets `addresses` and `to_names`.
 
-- `person`: a live, unstored `guest_notify` event on thread `guests` (`{guest_ids, agent, title, event_id,
+- `person`: a stored `guest_notify` event (never a chat message; the web app's `since` resume covers it) on thread `guests` (`{guest_ids, agent, title, event_id,
   sender_tag, preview}`, preview redacted) for the web app's Web Push. Also sent when an agent's turn answering a
   guest ends.
 - `ai`: `wake.py` fires the guest's routine: `POST <fire url>` with `{"text": "agent=<agent> message_id=<id>"}`

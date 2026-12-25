@@ -216,7 +216,7 @@ def validate(body: dict) -> dict:
     for t in body.get("tokens") or []:
         if not isinstance(t, dict) or not str(t.get("id") or "").strip() or not isinstance(t.get("name"), str):
             raise ValueError("tokens must be a list of {id, name, agents?}")
-        tok = {"id": str(t["id"]), "name": t["name"].strip()[:NAME_MAX]}
+        tok = {"id": str(t["id"]), "name": _clean_name(t["name"])}
         if t.get("agents") is not None:
             tok["agents"] = [p for p in _projects(t["agents"], f"tokens[{t['id']}].agents") if p in agents]
         tokens.append(tok)
@@ -240,6 +240,7 @@ def validate(body: dict) -> dict:
             perms[kind][key] = _perm_map(row, f"permissions.{kind}.{k}")
     out = {"name": name.strip(), "agents": agents, "full_history": fh, "addresses": addresses, "tokens": tokens,
            "rules": rules, "agent_rules": agent_rules, "permissions": perms}
+    check_token_names(out)
     for k, v in body.items():   # extra fields the web app may add are kept as they are
         if k not in out and k != "id":
             out[k] = v
@@ -255,6 +256,7 @@ def put(guest_id: str, snap: dict) -> bool:
     clash = [a["id"] for a in snap.get("addresses") or [] if a["id"] in taken]
     if clash:
         raise ValueError(f"address {clash[0]} belongs to {taken[clash[0]]}")
+    check_token_names(snap, guest_id)
     now = _now()
     had = db.one("SELECT 1 FROM guests WHERE id=? AND archived IS NULL", guest_id)
     data = json.dumps(snap, separators=(",", ":"))
@@ -406,31 +408,66 @@ def _has_run(hay: list[str], needle: list[str]) -> bool:
     return bool(n) and any(hay[i:i + n] == needle for i in range(len(hay) - n + 1))
 
 
-def check_sign(g: dict, a: dict, sign) -> str:
-    """A guest agent's signature, cleaned (spaces collapsed), or BadActor saying why it can't be used."""
-    s = " ".join(str(sign or "").split())
+def _name_problem(what: str, s: str, agents, others, limit: int = SIGN_MAX) -> str | None:
+    """Why `s` (an AI's display name: a sign or a token's name) can't be used, or None. It may not contain the
+    owner's or the assistant's name, a role word or one of the owner's agents (`agents`), nor be one of `others`
+    (people, addresses, other tokens)."""
     if not s:
-        raise BadActor("sign must not be empty")
-    if len(s) > SIGN_MAX or not SIGN_RX.fullmatch(s) or not re.search(r"[A-Za-z]", s):
-        raise BadActor(f"sign: up to {SIGN_MAX} plain letters, digits, spaces and . ' _ - (your agent's own name)")
+        return f"{what} must not be empty"
+    if len(s) > limit or not SIGN_RX.fullmatch(s) or not re.search(r"[A-Za-z]", s):
+        return f"{what}: up to {limit} plain letters, digits, spaces and . ' _ - (the agent's own name)"
     w = _words(s)
     for name in [owner_name(), config.NAME, *ROLE_WORDS]:
         if _has_run(w, _words(name)):
-            raise BadActor(f"sign may not contain \"{name}\": sign with your own agent's name")
-    for p in g.get("agents") or []:
+            return f"{what} may not contain \"{name}\": use the agent's own name"
+    for p in agents or []:
         for name in {p, agent_title(p)}:
             if _has_run(w, _words(name)):
-                raise BadActor(f"sign may not name {name}, one of {owner_name()}'s agents")
+                return f"{what} may not name {name}, one of {owner_name()}'s agents"
+    for name in others:
+        nw = _words(name)
+        if nw and w == nw:
+            return f"{what} may not be \"{name}\": that is someone else"
+    return None
+
+
+def _clean_name(v) -> str:
+    return " ".join(str(v or "").replace("\u2019", "'").replace("\u2018", "'").split())
+
+
+def check_sign(g: dict, a: dict, sign) -> str:
+    """A guest agent's signature, cleaned (spaces collapsed), or BadActor saying why it can't be used."""
+    s = _clean_name(sign)
     others = []
     for x in all_guests():
         others.append(x["name"])
         others += [n for ad in x.get("addresses") or [] for n in (ad["id"], ad.get("name") or "")]
         others += [t["name"] for t in x.get("tokens") or [] if not (x["id"] == g["id"] and t["id"] == a.get("id"))]
-    for name in others:
-        nw = _words(name)
-        if nw and w == nw:
-            raise BadActor(f"sign may not be \"{name}\": that is someone else")
+    why = _name_problem("sign", s, g.get("agents"), others)
+    if why:
+        raise BadActor(why)
     return s
+
+
+def check_token_names(snap: dict, guest_id: str | None = None) -> None:
+    """Token names follow the sign rules (a token shows as "<name> (AI)", so it can't pass as the owner, the assistant,
+    an agent or a person): within the snapshot (the guest's own name and person addresses, its other tokens) and,
+    with guest_id, against every other guest. Raises ValueError."""
+    own = [snap.get("name") or ""] + [n for ad in snap.get("addresses") or [] if ad.get("kind") == "person"
+                                      for n in (ad["id"], ad.get("name") or "")]
+    if guest_id is not None:
+        for x in all_guests():
+            if x["id"] == str(guest_id):
+                continue
+            own.append(x["name"])
+            own += [n for ad in x.get("addresses") or [] for n in (ad["id"], ad.get("name") or "")]
+            own += [t["name"] for t in x.get("tokens") or []]
+    toks = snap.get("tokens") or []
+    for t in toks:
+        mates = [o["name"] for o in toks if o is not t]
+        why = _name_problem(f"tokens[{t['id']}].name", t["name"], snap.get("agents"), own + mates, NAME_MAX)
+        if why:
+            raise ValueError(why)
 
 
 def sender_tag(a: dict) -> str:
@@ -439,7 +476,9 @@ def sender_tag(a: dict) -> str:
         return owner_name()
     if t == "guest_agent" and a.get("sign"):
         return f"{a['sign']} (via {a.get('name') or 'guest AI'})"
-    if t in ("guest", "guest_agent"):
+    if t == "guest_agent":   # a token always reads as an AI, never as a person or the owner
+        return f"{a.get('name') or 'guest'} (AI)"
+    if t == "guest":
         return a.get("name") or "guest"
     if t == "aetheris":
         return config.NAME
@@ -683,14 +722,16 @@ def to_names(addrs: list[dict], ids: list[str]) -> list[str]:
 
 
 def _guest_notify(guest_ids: list[str], project: str, ev: dict | None, sender: str, text: str) -> None:
-    """A live event for the web app's Web Push to these guests (never stored)."""
+    """An event on the owner stream (thread `guests`) for the web app's Web Push to these guests. Stored, so a push
+    sent while the web app reconnects (or after its stream was dropped as too slow) arrives with its `since` replay;
+    never a chat message (kind guest_notify: no thread timeline, preview or unread count shows it)."""
     ids = sorted({str(i) for i in guest_ids if i})
     if not ids or not ev or not ev.get("id"):
         return
     clean, _ = redact(" ".join((text or "").split()))
     hub.emit("guests", "guest_notify", {"guest_ids": ids, "agent": threads.canonical(project),
                                         "title": agent_title(project), "event_id": ev["id"], "sender_tag": sender,
-                                        "preview": clean[:180]}, persist=False)
+                                        "preview": clean[:180]})
 
 
 def wake_for(project: str, actor: dict | None, addressed, event_id: int | None, ev: dict | None = None,
@@ -974,8 +1015,22 @@ def stream_view(g: dict, a: dict, ev: dict) -> dict | None:
 
 
 def last_event(g: dict, a: dict, project: str) -> dict | None:
-    evs, _ = page(g, a, project, limit=1)
-    m = next((e for e in reversed(evs) if e["kind"] == "message"), None) or (evs[-1] if evs else None)
+    """The newest event this guest sees in the agent's thread, by time (ties by id): rooms folded into the threads
+    have new ids but their old times, so the highest id isn't the latest."""
+    p = threads.canonical(project)
+    m = None
+    cur: tuple | None = None
+    while m is None:
+        if cur is None:
+            rows = db.q("SELECT * FROM app_events WHERE thread=? AND kind IN ('message','notice') ORDER BY ts DESC, "
+                        "id DESC LIMIT 500", thread_of(p))
+        else:
+            rows = db.q("SELECT * FROM app_events WHERE thread=? AND kind IN ('message','notice') AND (ts<? OR (ts=? "
+                        "AND id<?)) ORDER BY ts DESC, id DESC LIMIT 500", thread_of(p), cur[0], cur[0], cur[1])
+        m = next((v for v in (view_event(g, a, p, hub.row(r)) for r in rows) if v), None)
+        if len(rows) < 500:
+            break
+        cur = (rows[-1]["ts"], rows[-1]["id"])
     if not m:
         return None
     return {"ts": m["ts"], "preview": " ".join((m["data"].get("text") or "").split())[:140], "event_id": m["id"],
@@ -1218,9 +1273,29 @@ def _finished(w, r, result: str) -> None:
                "the guest)")
         alert(g, f"{agent_title(p)}'s reply to {g['name']} had {', '.join(hits)} in it; I redacted it before the "
                  "guest saw it.", project=p)
-    last = db.one("SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY id DESC LIMIT 1",
-                  thread_of(p))
-    _guest_notify([g["id"]], p, hub.row(last) if last else None, f"{agent_title(p)} (agent)", text)
+    a = _actor_of(r) or {}
+    if a.get("type") == "guest_agent" and guest_id_of(a) == g["id"]:
+        return   # the guest's own AI asked: it has the reply; the person isn't pushed for their AI's exchange
+    reply = _reply_event(p, r)
+    _guest_notify([g["id"]], p, reply, f"{agent_title(p)} (agent)", text)
+
+
+def _reply_event(p: str, r) -> dict | None:
+    """The agent's reply to guest turn r: its newest assistant message tagged with that turn (annotate()), else
+    (several turns answered at once) the newest one tagged with that guest since r's message."""
+    fallback = None
+    for row in db.q("SELECT * FROM app_events WHERE thread=? AND kind='message' AND id>? ORDER BY id DESC LIMIT 200",
+                    thread_of(p), int(r["event_id"] or 0)):
+        ev = hub.row(row)
+        d = ev["data"]
+        gt = d.get("guest_turn") or {}
+        if d.get("role") != "assistant" or not gt:
+            continue
+        if gt.get("turn") == r["id"]:
+            return ev
+        if fallback is None and str(gt.get("guest_id") or "") == str(r["group_id"]):
+            fallback = ev
+    return fallback
 
 
 def on_turn_end(w, result: str) -> None:

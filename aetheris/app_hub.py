@@ -264,12 +264,15 @@ class Hub:
         return db.one("SELECT COALESCE(MAX(id),0) m FROM app_events")["m"]
 
     def last_message(self, thread: str) -> dict | None:
-        r = db.one("SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY id DESC LIMIT 1", thread)
+        """The thread's newest message by time (ties by id): rows moved in later (the room migration) have new ids
+        but their old times, so the highest id isn't the latest."""
+        r = db.one("SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY ts DESC, id DESC LIMIT 1",
+                   thread)
         return self.row(r) if r else None
 
     def last_ts(self, thread: str) -> float:
-        r = db.one("SELECT ts FROM app_events WHERE thread=? ORDER BY id DESC LIMIT 1", thread)
-        return r["ts"] if r else 0.0
+        r = db.one("SELECT MAX(ts) ts FROM app_events WHERE thread=?", thread)
+        return (r["ts"] or 0.0) if r else 0.0
 
     def threads_with_events(self) -> list[str]:
         return [r["thread"] for r in db.q("SELECT DISTINCT thread FROM app_events")]

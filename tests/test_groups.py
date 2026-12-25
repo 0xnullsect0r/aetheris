@@ -367,10 +367,10 @@ def test_the_reply_is_tagged_and_a_guest_sees_only_their_own_exchange_without_to
     assert "Owner's private plan" in [e["data"]["text"] for e in view("4")]
     assert db.one("SELECT status FROM group_turns")["status"] == "done"
     assert groups.turn_policy(w.id)["origin"] is None
-    # the guest hears back (a live guest_notify for the web app's push), never stored
+    # the guest hears back (a guest_notify for the web app's push), pointing at the reply itself
     n = [e for e in live if e["kind"] == "guest_notify"]
-    assert n and n[-1]["data"]["guest_ids"] == ["3"] and n[-1]["data"]["agent"] == "testproject" and "id" not in n[-1]
-    assert not db.q("SELECT 1 FROM app_events WHERE kind='guest_notify'")
+    assert n and n[-1]["data"]["guest_ids"] == ["3"] and n[-1]["data"]["agent"] == "testproject"
+    assert n[-1]["data"]["event_id"] == reply["id"] and n[-1]["thread"] == "guests"
 
 
 def test_paging_before_after_and_one_message_by_id():
@@ -923,3 +923,115 @@ def test_audit_feed():
         assert (await (await c.get("/app/v1/groups-audit", headers=H)).json())["entries"] == es
     with_client(go)
     _ = app_api
+
+
+# ---------------------------------------------------------------- guest web-app review fixes
+def test_guest_notify_is_stored_on_the_owner_stream_but_is_never_a_chat_message():
+    fresh()
+    add_worker()
+    put("3")
+    put("4", full_history=["TestProject"])
+    start = hub.max_id()
+    hub.subs.clear()   # the web app is reconnecting: no live subscriber gets the push
+    e1 = hub.emit(T, "message", {"role": "assistant", "text": "To: guest-a\nWhich colour?"})
+    rows = db.q("SELECT * FROM app_events WHERE kind='guest_notify'")
+    assert len(rows) == 1 and rows[0]["thread"] == "guests"
+    # the web app's `since` resume brings it back
+    replay = [e for e in hub.since(start) if e["kind"] == "guest_notify"]
+    assert replay and replay[0]["data"]["event_id"] == e1["id"] and replay[0]["data"]["guest_ids"] == ["3"]
+    # ...but it is no chat message: not in a thread listing, preview or a guest's view
+    assert all(t["id"] != "guests" for t in app_api.thread_list())
+    assert app_api.thread_obj(T)["last"]["event_id"] == e1["id"]
+    assert hub.last_message("guests") is None
+    for gid in ("3", "4"):
+        assert all(e["kind"] != "guest_notify" for e in view(gid))
+        assert groups.last_event(groups.get(gid), GUEST if gid == "3" else GUEST_B, "testproject")["event_id"] \
+            == e1["id"]
+
+
+def _guest_turn(w, actor, text, between=None):
+    live = []
+
+    async def go(c, _b):
+        orig = hub.publish
+        hub.publish = lambda ev: (live.append(ev), orig(ev))
+        await c.post("/app/v1/guest/threads/testproject/messages", json={"text": text}, headers=actor_h(actor))
+        assert await until(lambda: w.sent)
+        await w._handle_event({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}})
+        if between:
+            between()
+        await w._handle_event({"type": "result", "result": "Done.", "total_cost_usd": 0.01})
+    try:
+        with_client(go)
+    finally:
+        del hub.publish
+    return [e for e in live if e["kind"] == "guest_notify"]
+
+
+def test_the_person_is_not_pushed_for_their_own_ais_exchange():
+    fresh()
+    w = add_worker()
+    put("3")
+    assert _guest_turn(w, TOKEN, "status?") == []
+    assert db.one("SELECT status FROM group_turns")["status"] == "done"
+
+
+def test_the_push_after_a_guest_turn_points_at_the_reply_not_the_newest_message():
+    fresh()
+    w = add_worker()
+    put("3")
+    n = _guest_turn(w, GUEST, "status?", between=lambda: hub.emit(
+        T, "message", {"role": "user", "text": "owner aside", "source": "app"}))
+    reply = [e for e in thread_events(kind="message") if e["data"].get("text") == "Done."][0]
+    assert len(n) == 1 and n[0]["data"]["event_id"] == reply["id"]
+
+
+def test_token_names_follow_the_sign_rules_and_a_token_always_reads_as_an_ai():
+    fresh()
+    add_worker()
+    put("4")
+    for bad in ("Alex", "Aetheris", "Alex helper", "TestProject bot", "admin", "Guest A", "guest-a", "", "!!",
+                "x" * 200):
+        try:
+            groups.validate(snap(tokens=[{"id": "7", "name": bad}]))
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    try:   # two tokens with one name
+        groups.validate(snap(tokens=[{"id": "7", "name": "Helper"}, {"id": "8", "name": "helper"}]))
+        raise AssertionError("duplicate token name")
+    except ValueError:
+        pass
+    try:   # another guest's name (checked when stored)
+        put("3", tokens=[{"id": "7", "name": "Guest B"}])
+        raise AssertionError("another guest's name")
+    except ValueError:
+        pass
+    assert groups.validate(snap(tokens=[{"id": "7", "name": " Guest A’s  Claude "}]))["tokens"][0]["name"] \
+        == "Guest A's Claude"
+
+    async def go(c, _b):
+        r = await c.put("/app/v1/guests/3", json=snap(tokens=[{"id": "7", "name": "Alex"}]), headers=H)
+        assert r.status == 422
+        assert (await c.put("/app/v1/guests/3", json=snap(), headers=H)).status == 201
+    with_client(go)
+    assert groups.sender_tag({**TOKEN, "name": "Guest A's Claude"}) == "Guest A's Claude (AI)"
+    assert groups.sender_tag({**TOKEN, "sign": "Report helper"}) == "Report helper (via Guest A's Claude)"
+    _, a = groups.resolve(actor_h(TOKEN)["X-Aetheris-Actor"])
+    assert groups.sender_tag(a) == "Guest A's Claude (AI)"
+
+
+def test_previews_pick_the_latest_message_by_time_not_by_id():
+    fresh()
+    add_worker()
+    put("3", full_history=["TestProject"])
+    new = hub.emit(T, "message", {"role": "assistant", "text": "newest"})
+    # a row moved in by the room migration: a higher id, an older time
+    old = db.ex("INSERT INTO app_events(ts,thread,kind,turn,data) VALUES(?,?,?,?,?)", new["ts"] - 3600, T, "message",
+                None, json.dumps({"role": "user", "text": "migrated", "source": "group", "actor": GUEST,
+                                  "guest_id": "3"}))
+    assert old > new["id"]
+    assert hub.last_message(T)["id"] == new["id"]
+    assert app_api.thread_obj(T)["last"]["event_id"] == new["id"]
+    assert groups.last_event(groups.get("3"), GUEST, "testproject")["event_id"] == new["id"]
+    assert groups.threads_for(groups.get("3"), GUEST)[0]["last"]["preview"] == "newest"
