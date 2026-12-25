@@ -441,12 +441,10 @@ class Worker:
             tail += ["--reap", self.session_id, "--"] + self._cmd()
         if self.wh()[0]:
             from . import failover, placement
-            cfg = json.dumps(self._mcp_cfg_dict())
             q = shlex.quote(self.cwd)
             mk = (f"{{ test -d {q} || {{ echo 'aetheris: this repo is not on the standby host' >&2; exit 3; }}; }}"
                   if failover.on_standby() and placement.on_default(self) else f"mkdir -p {q}")
-            pre = "" if attach_only else (f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
-                                          f"/tmp/aetheris-{self.id}-mcp.json && cd {q} && ")
+            pre = "" if attach_only else f"{mk} && cd {q} && "   # the MCP config is written first (_write_mcp_cfg)
             remote = (pre + f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
                       f"AETHERIS_AGENT_LIMITS={shlex.quote(agent_limits_json())} "
                       f"AETHERIS_WORKER_ID={shlex.quote(self.id)} PYTHONPATH={shlex.quote(root)} exec "
@@ -459,6 +457,32 @@ class Worker:
         env["PYTHONPATH"] = root
         env["AETHERIS_AGENT_LIMITS"] = agent_limits_json()
         return tail, self.cwd
+
+    def mcp_cfg_path(self) -> str:
+        return f"/tmp/aetheris-{self.id}-mcp.json"
+
+    async def _write_mcp_cfg(self) -> None:
+        """Write the agent's MCP config (it holds the API token) to its file on the agent's host, mode 600, through
+        stdin: never on a command line, where any local user could read it from /proc (2026-12-25)."""
+        data = json.dumps(self._mcp_cfg_dict()).encode()
+        path = self.mcp_cfg_path()
+        target = self.wh()[0]
+        if not target:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            return
+        p = await asyncio.create_subprocess_exec(
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", target,
+            f"umask 077 && cat > {shlex.quote(path)} && chmod 600 {shlex.quote(path)}",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, err = await asyncio.wait_for(p.communicate(data), 60)
+        if p.returncode != 0:
+            raise RuntimeError(f"writing {self.id}'s MCP config on {target} failed: "
+                               f"{(err or b'').decode(errors='replace')[:200]}")
 
     async def _spawn(self, argv: list[str], cwd: str | None, env: dict) -> None:
         self.proc = await asyncio.create_subprocess_exec(
@@ -571,6 +595,7 @@ class Worker:
                                           f"{config.WORKSTATION} is back (the work there is untouched)")
             if backend(self.project) == "sdk" and await self._start_sdk_detached(env):
                 return
+            await self._write_mcp_cfg()
             argv, cwd = self._attach_argv(env)
             await self._spawn(argv, cwd, env)
             self._via_runner = True
@@ -586,7 +611,6 @@ class Worker:
             return
         self.backend = "cli"
         if self.wh()[0]:
-            cfg = json.dumps(self._mcp_cfg_dict())
             # A Aetheris restart kills the ssh link but not the remote claude, which keeps working orphaned (its
             # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
             # survivor holding this session first.
@@ -608,8 +632,7 @@ class Worker:
             mk = (f"{{ test -d {shlex.quote(self.cwd)} || {{ echo 'aetheris: this repo is not on the standby host' "
                   f">&2; exit 3; }}; }}" if on_sb else f"mkdir -p {shlex.quote(self.cwd)}")
             remote = (f"{reap_cmd(self.session_id)}; "
-                      f"{mk} && umask 077 && printf %s {shlex.quote(cfg)} > "
-                      f"/tmp/aetheris-{self.id}-mcp.json && cd {shlex.quote(self.cwd)} && "
+                      f"{mk} && cd {shlex.quote(self.cwd)} && "
                       f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
                       f"AETHERIS_WORKER_ID={shlex.quote(self.id)} exec "
                       + " ".join(shlex.quote(c) for c in self._cmd()))
@@ -617,6 +640,7 @@ class Worker:
         else:
             Path(self.cwd).mkdir(parents=True, exist_ok=True)
             argv, run_cwd = self._cmd(), self.cwd
+        await self._write_mcp_cfg()
         await self._spawn(argv, run_cwd, env)
         self._via_runner = False
         self._expect_header = False
@@ -641,6 +665,7 @@ class Worker:
             settings = (json.dumps(self.hook_settings(mcp), separators=(",", ":"))
                         if config.get("groups.hook", True) else None)
             spec = worker_sdk.spec_for(self, model, sysp, mcp, settings, self.started_once, app_hub.enabled())
+            await self._write_mcp_cfg()
             argv, cwd = self._attach_argv(env, sdk=spec)
             await self._spawn(argv, cwd, env)
 
@@ -716,8 +741,7 @@ class Worker:
                 # never create an empty repo directory on the standby (it would look like the work is gone)
                 mk = (f"{{ test -d {q} || {{ echo 'aetheris: this repo is not on the standby host' >&2; exit 3; }}; }}"
                       if standby else f"mkdir -p {q}")
-                prefix = (f"{reap_cmd(self.session_id)}; {mk} && umask 077 && printf %s "
-                          f"{shlex.quote(json.dumps(self._mcp_cfg_dict()))} > /tmp/aetheris-{self.id}-mcp.json && "
+                prefix = (f"{reap_cmd(self.session_id)}; {mk} && "
                           f"cd {q} && PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
                           f"AETHERIS_WORKER_ID={shlex.quote(self.id)}")
             else:
@@ -727,9 +751,10 @@ class Worker:
             model = governor.builder_model(self.kind, self.project) or config.WORKER_MODEL
             settings = (json.dumps(self.hook_settings(self._mcp_config()), separators=(",", ":"))
                         if config.get("groups.hook", True) else None)
-            opts = worker_sdk.options_for(self, model, sysp, self._mcp_cfg_dict()["mcpServers"], settings,
+            opts = worker_sdk.options_for(self, model, sysp, self.mcp_cfg_path(), settings,   # a path: no token on argv
                                           self.started_once, worker_sdk.wrapper(self, prefix),
                                           None if self.wh()[0] else self.cwd, env, app_hub.enabled())
+            await self._write_mcp_cfg()
             self.proc = await worker_sdk.SDKProcess.start(opts)
         except RepoMissing:
             raise   # not an SDK problem: the CLI would hit the same missing repo, so no fallback

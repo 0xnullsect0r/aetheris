@@ -341,6 +341,7 @@ def test_sdk_on_standby_repo_missing_raises_without_fallback(monkeypatch):
 
 def test_sdk_on_standby_never_creates_the_repo_dir(monkeypatch):
     w, started, prefixes, sshs = _sdk_on_standby(monkeypatch, "wbk10", "present")
+    monkeypatch.setattr(workers.Worker, "_write_mcp_cfg", lambda self: asyncio.sleep(0))
     asyncio.run(_ensure(w))
     assert len(started) == 1 and w.backend == "sdk"
     assert sshs and "ls -A" in sshs[0]
@@ -582,11 +583,17 @@ def test_detached_sdk_remote_attach_writes_the_mcp_file_and_runs_claude_there(mo
     config.C["workers"]["backend"] = "sdk"
     w, spawned, _ = _detached_sdk(monkeypatch, [FakeAttach([_hdr()])], "wbk23")
     config.WORKER_HOST = "workhost"
+    wrote = []
+
+    async def fake_write(self):
+        wrote.append(self.mcp_cfg_path())
+    monkeypatch.setattr(workers.Worker, "_write_mcp_cfg", fake_write)
     asyncio.run(_ensure(w))
+    assert wrote == ["/tmp/aetheris-wbk23-mcp.json"]          # written first, through stdin
     argv = spawned[0]
     assert argv[0] == "ssh" and "workhost" in argv
     remote = argv[-1]
-    assert "/tmp/aetheris-wbk23-mcp.json" in remote and "mkdir -p" in remote and "PATH=$HOME/.local/bin" in remote
+    assert "printf" not in remote and "mkdir -p" in remote and "PATH=$HOME/.local/bin" in remote   # no config on argv
     import shlex
     tail = shlex.split(remote.split(" exec ", 1)[1])
     spec, cli = _sdk_spec(tail)

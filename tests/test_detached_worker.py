@@ -199,7 +199,7 @@ def test_attach_argv_ssh_keepalive(env, monkeypatch):
     assert "ServerAliveInterval=7" in argv and "ServerAliveCountMax=3" in argv and "BatchMode=yes" in argv
     remote = argv[-1]
     assert f"-m aetheris.agent_runner attach {w.id} - 0 --reap {w.session_id} -- claude -p" in remote
-    assert f"/tmp/aetheris-{w.id}-mcp.json" in remote and "mkdir -p" in remote and " exec " in remote
+    assert "printf" not in remote and "mkdir -p" in remote and " exec " in remote   # the MCP config is never on argv
     # attach only: no mcp file write, no cd, no command
     argv, _ = w._attach_argv(w._env(), attach_only=True)
     assert "--reap" not in argv[-1] and "printf" not in argv[-1] and argv[-1].endswith(f"attach {w.id} - 0")
@@ -459,3 +459,28 @@ def test_concurrent_ensure_running_starts_once(monkeypatch):
         await _a.gather(w.ensure_running(), w.ensure_running())
     _a.run(_a.wait_for(go(), 5))
     assert starts == [1]
+
+
+def test_the_mcp_config_never_goes_on_a_command_line(monkeypatch, tmp_path):
+    """The MCP config holds the API token: the attach argv only names the file, and _write_mcp_cfg writes it with
+    mode 600 through stdin (any local user can read a command line from /proc)."""
+    import asyncio as _a
+    import os as _os
+    from aetheris import config as C
+    from aetheris import workers as W
+    w = W.Worker.__new__(W.Worker)
+    w.id, w.project, w.cwd, w.kind = "wsec", "secproj", str(tmp_path / "repo"), "builder"
+    w.session_id, w.started_once = "sess-sec", False
+    marker = "not-a-real-value-for-the-test"
+    monkeypatch.setattr(W.Worker, "_mcp_cfg_dict", lambda self: {"mcpServers": {"aetheris": {"env": {"T": marker}}}})
+    monkeypatch.setattr(W.Worker, "mcp_cfg_path", lambda self: str(tmp_path / "mcp.json"))
+    monkeypatch.setattr(W.Worker, "wh", lambda self: ("", ""))
+    _a.run(w._write_mcp_cfg())
+    f = tmp_path / "mcp.json"
+    assert marker in f.read_text() and (_os.stat(f).st_mode & 0o777) == 0o600
+    monkeypatch.setattr(W.Worker, "wh", lambda self: ("user@host", "/home/user/aetheris"))
+    monkeypatch.setattr(W.Worker, "_runner_pos", lambda self: ("", 0), raising=False)
+    monkeypatch.setattr(W.Worker, "_runner_py", lambda self: ("python3", "/home/user/aetheris"), raising=False)
+    monkeypatch.setattr(W.Worker, "_cmd", lambda self: ["claude", "--mcp-config", "/tmp/aetheris-wsec-mcp.json"])
+    argv, _ = w._attach_argv({"MCP_TOOL_TIMEOUT": "60"})
+    assert marker not in " ".join(argv) and "printf" not in argv[-1]
