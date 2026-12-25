@@ -124,12 +124,23 @@ async def until(pred, n=200):
     return pred()
 
 
+def _group_rows(prefix):
+    """Every persisted event of a group: its room and the guests' conversations with each agent, in order."""
+    from aetheris import db as _db
+    rows = _db.q("SELECT * FROM app_events WHERE thread=? OR thread LIKE ? ORDER BY id", prefix, prefix + "/%")
+    return [hub.row(r) for r in rows]
+
+
 def room_events(gid="dad"):
-    return [e for e in hub.page(groups.room(gid), None, 500)[0]]
+    return _group_rows(groups.room(gid))
 
 
 def notices(thread):
-    return [e["data"]["text"] for e in hub.page(thread, None, 500)[0] if e["kind"] == "notice"]
+    if thread.startswith("group:") and "/" not in thread:
+        evs = _group_rows(thread)
+    else:
+        evs = hub.page(thread, None, 500)[0]
+    return [e["data"]["text"] for e in evs if e["kind"] == "notice"]
 
 
 # ---------------------------------------------------------------- snapshots
@@ -153,8 +164,10 @@ def test_put_get_delete_groups_and_rooms_stay_out_of_threads():
         assert len(gs) == 1
         g = gs[0]
         assert g["id"] == "dad" and g["name"] == "Dad" and g["default_agent"] == "testproject" and g["last"] is None
-        assert g["agents"] == [{"project": "testproject", "title": "TestProject", "state": "idle"},
-                               {"project": "later-project", "title": "later-project", "state": "unknown"}]
+        assert g["agents"] == [{"project": "testproject", "title": "TestProject", "state": "idle",
+                                "thread": "group:dad/testproject", "last": None},
+                               {"project": "later-project", "title": "later-project", "state": "unknown",
+                                "thread": "group:dad/later-project", "last": None}]
         r = await c.post("/app/v1/groups/dad/messages", json={"text": "hello", "to": "room"}, headers=actor_h(GUEST))
         assert r.status == 202
         g = (await (await c.get("/app/v1/groups", headers=H)).json())["groups"][0]
@@ -764,3 +777,34 @@ def test_a_room_message_never_taken_up_fails_after_the_wait():
     with_client(go)
     assert db.one("SELECT status FROM group_turns")["status"] == "failed"
     assert any("didn't take that message up" in (e["data"].get("text") or "") for e in room_events() if e["kind"] == "notice")
+
+
+def test_guests_talk_to_each_agent_directly():
+    """2026-12-24 design: a guest writes in their conversation with one agent; no addressing, no shared room: every
+    message goes to that agent (still wrapped as untrusted, guest hook in force) and its reply comes back there."""
+    fresh()
+    a = add_worker("TestProject", "w1a2b")
+    b = add_worker("other-app", "w3c4d")
+    groups.put("two", groups.validate(snapshot(name="Two", agents=["TestProject", "other-app"], default_agent=None)))
+
+    async def go(c, _b):
+        r = await c.post("/app/v1/groups/two/agents/other-app/messages", json={"text": "how is it going?"},
+                         headers=actor_h(GUEST))
+        assert r.status == 202
+        assert await until(lambda: b.sent)
+        assert not a.sent and "how is it going?" in b.sent[0] and "untrusted" in b.sent[0].lower()
+        assert groups.turn_policy(b.id)["origin"]                       # a guest turn: the hook's policy applies
+        await b._handle_event({"type": "result", "result": "Going well: the build is green.", "total_cost_usd": 0})
+        r = await c.get("/app/v1/groups/two/agents/other-app/events", headers=H)
+        evs = (await r.json())["events"]
+        msgs = [(e["data"]["role"], e["data"]["text"]) for e in evs if e["kind"] == "message"]
+        assert msgs == [("user", "how is it going?"), ("assistant", "Going well: the build is green.")]
+        assert all(e["thread"] == "group:two/other-app" for e in evs)
+        assert not [e for e in hub.page("group:two", None, 50)[0] if e["kind"] == "message"]   # nothing in a room
+        assert (await c.get("/app/v1/groups/two/agents/nope/events", headers=H)).status == 404
+        r = await c.post("/app/v1/groups/two/agents/nope/messages", json={"text": "hi"}, headers=actor_h(GUEST))
+        assert r.status == 422
+        lst = (await (await c.get("/app/v1/groups", headers=H)).json())["groups"][0]["agents"]
+        other = next(x for x in lst if x["project"] == "other-app")
+        assert other["thread"] == "group:two/other-app" and other["last"]["preview"].startswith("Going well")
+    with_client(go)

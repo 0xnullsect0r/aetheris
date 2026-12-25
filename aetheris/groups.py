@@ -93,8 +93,11 @@ def live_row(wid: str):
     return _row(rid) if rid else None
 
 
-def room(gid: str) -> str:
-    return "group:" + gid
+def room(gid: str, project: str | None = None) -> str:
+    """The group's shared room thread, or (project given) the guests' own conversation with that agent:
+    group:<gid>/<project>. Guests talk to each agent directly (2026-12-24 design); the room remains for Aetheris
+    and owner notices."""
+    return "group:" + gid + (f"/{threads.canonical(project)}" if project else "")
 
 
 def owner_name() -> str:
@@ -507,12 +510,13 @@ def redact(text: str) -> tuple[str, list[str]]:
 
 
 # ---------------------------------------------------------------- room output
-def notice(gid: str, text: str, level: str = "info", **extra) -> dict | None:
-    """A notice in the room (through the outbound guard: some carry an agent's words, e.g. an approval summary)."""
+def notice(gid: str, text: str, level: str = "info", project: str | None = None, **extra) -> dict | None:
+    """A notice in the room, or in the conversation with one agent (project) (through the outbound guard: some carry
+    an agent's words, e.g. an approval summary)."""
     clean, hits = redact(text)
     if hits:
         gaudit("redaction", gid, "system", f"{', '.join(hits)} redacted from a room notice")
-    return hub.emit(room(gid), "notice", {"text": clean, "level": level, "source": "group", **extra})
+    return hub.emit(room(gid, project), "notice", {"text": clean, "level": level, "source": "group", **extra})
 
 
 def say(g: dict, actor: dict, text: str, project: str | None = None) -> dict | None:
@@ -523,7 +527,9 @@ def say(g: dict, actor: dict, text: str, project: str | None = None) -> dict | N
         alert(g, f"I redacted {', '.join(hits)} from {sender_tag(actor)}'s reply in group {g['name']} before "
                  "the guests saw it.", project=project)
     data = {"role": "assistant", "text": clean, "source": "group", "actor": actor, "sender_tag": sender_tag(actor)}
-    return hub.emit(room(g["id"]), "message", data)
+    # an agent's reply goes to the guests' conversation with that agent; Aetheris (project None) to the room
+    agent = project if actor.get("type") == "agent" else None
+    return hub.emit(room(g["id"], agent), "message", data)
 
 
 def alert(g: dict | None, text: str, urgency: str = "normal", project: str | None = None) -> None:
@@ -543,8 +549,9 @@ def alert(g: dict | None, text: str, urgency: str = "normal", project: str | Non
             log.exception("group alert to main failed")
 
 
-def last_event(gid: str) -> dict | None:
-    r = db.one("SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY id DESC LIMIT 1", room(gid))
+def last_event(gid: str, project: str | None = None) -> dict | None:
+    r = db.one("SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY id DESC LIMIT 1",
+               room(gid, project))
     if not r:
         return None
     ev = hub.row(r)
@@ -552,29 +559,30 @@ def last_event(gid: str) -> dict | None:
             "sender_tag": ev["data"].get("sender_tag")}
 
 
-def page(gid: str, before: int | None = None, after: int | None = None, limit: int = 200) -> tuple[list, bool]:
-    """Room events (message and notice only), oldest first, and whether there are more (older for before/none,
-    newer for after)."""
+def page(gid: str, before: int | None = None, after: int | None = None, limit: int = 200,
+         project: str | None = None) -> tuple[list, bool]:
+    """Room events, or (project) the conversation with one agent (message and notice only), oldest first, and
+    whether there are more (older for before/none, newer for after)."""
     limit = max(1, min(int(limit), 500))
+    t = room(gid, project)
     kinds = "kind IN ('message','notice')"
     if after is not None:
-        rows = db.q(f"SELECT * FROM app_events WHERE thread=? AND {kinds} AND id>? ORDER BY id LIMIT ?", room(gid),
+        rows = db.q(f"SELECT * FROM app_events WHERE thread=? AND {kinds} AND id>? ORDER BY id LIMIT ?", t,
                     int(after), limit + 1)
         return [hub.row(r) for r in rows[:limit]], len(rows) > limit
     if before:
         rows = db.q(f"SELECT * FROM app_events WHERE thread=? AND {kinds} AND id<? ORDER BY id DESC LIMIT ?",
-                    room(gid), int(before), limit + 1)
+                    t, int(before), limit + 1)
     else:
-        rows = db.q(f"SELECT * FROM app_events WHERE thread=? AND {kinds} ORDER BY id DESC LIMIT ?", room(gid),
-                    limit + 1)
+        rows = db.q(f"SELECT * FROM app_events WHERE thread=? AND {kinds} ORDER BY id DESC LIMIT ?", t, limit + 1)
     return [hub.row(r) for r in reversed(rows[:limit])], len(rows) > limit
 
 
 def attachment_in_room(gid: str, att: str) -> bool:
     if not re.fullmatch(r"att_[0-9a-f]{16}", att or ""):
         return False
-    for r in db.q("SELECT data FROM app_events WHERE thread=? AND kind IN ('message','notice') AND data LIKE ?",
-                  room(gid), f"%{att}%"):
+    for r in db.q("SELECT data FROM app_events WHERE (thread=? OR thread LIKE ?) AND kind IN ('message','notice') "
+                  "AND data LIKE ?", room(gid), room(gid) + "/%", f"%{att}%"):
         try:
             d = json.loads(r["data"] or "{}")
         except ValueError:
@@ -605,7 +613,8 @@ def agent_state(p: str) -> str:
 
 def group_obj(g: dict) -> dict:
     return {"id": g["id"], "name": g["name"],
-            "agents": [{"project": p, "title": agent_title(p), "state": agent_state(p)} for p in g["agents"]],
+            "agents": [{"project": p, "title": agent_title(p), "state": agent_state(p), "thread": room(g["id"], p),
+                        "last": last_event(g["id"], p)} for p in g["agents"]],
             "default_agent": g.get("default_agent") or (g["agents"][0] if len(g["agents"]) == 1 else None),
             "last": last_event(g["id"])}
 
@@ -623,6 +632,7 @@ def on_worker_state(w, st: str) -> None:
         _working[p] = on
         for g in groups_of(p):
             hub.emit(room(g["id"]), "working", {"project": p, "working": on}, persist=False)
+            hub.emit(room(g["id"], p), "working", {"project": p, "working": on}, persist=False)
     except Exception:
         log.exception("group working indicator failed")
 
@@ -660,18 +670,27 @@ def resolve_target(g: dict, text: str, to) -> tuple[str, str | None]:
 
 
 # ---------------------------------------------------------------- posting
-def post(bot, g: dict, actor: dict, text: str, to, client_id: str | None, metas: list[dict]) -> dict:
-    """A room message: stored and shown at once, then relayed in the background. -> the event. Raises ValueError
-    for a bad `to`."""
+def post(bot, g: dict, actor: dict, text: str, to, client_id: str | None, metas: list[dict],
+         project: str | None = None) -> dict:
+    """A message: stored and shown at once, then relayed in the background. -> the event. project given: the guest's
+    direct conversation with that agent (no addressing; everything goes to that agent). Otherwise the room, with
+    addressing (`to`, or a name at the start). Raises ValueError for a bad `to`/project."""
     from . import app_api, attachments
-    target, note = resolve_target(g, text, to)
+    if project is not None:
+        p = threads.canonical(project)
+        if p not in g["agents"]:
+            raise ValueError("that agent is not in this group")
+        target, note = p, None
+    else:
+        target, note = resolve_target(g, text, to)
     data = {"role": "user", "text": text, "source": "group", "actor": actor, "sender_tag": sender_tag(actor),
             "to": target}
     if client_id:
         data["client_id"] = client_id[:200]
     if metas:
         data["attachments"] = [attachments.public(m) for m in metas]
-    ev = hub.emit(room(g["id"]), "message", data)
+    # a message to an agent lives in the conversation with that agent; to Aetheris or the room, in the room
+    ev = hub.emit(room(g["id"], target if target not in ("aetheris", "room") else None), "message", data)
     eid = ev["id"] if ev else None
     if is_guest(actor):
         gaudit("message", g["id"], actor, f"event {eid}, {len(text)} chars, to {target}")
@@ -752,7 +771,7 @@ async def dispatch(bot, rid: int) -> str:
     if w is None:
         _set(rid, status="failed")
         notice(g["id"], f"{title} has no agent running right now, so nobody got that. {owner_name()} has been told.",
-               "warn")
+               "warn", project=p)
         if guest:
             alert(g, f"{sender_tag(actor)} wrote to {title} in group {g['name']}, but {title} has no agent "
                      "running.", project=p)
@@ -762,7 +781,7 @@ async def dispatch(bot, rid: int) -> str:
     if w.busy or app_api.orphan_live(w):
         if r["status"] != "queued":
             _set(rid, status="queued")
-        notice(g["id"], f"{title} is in the middle of something: it gets this when its current turn ends.")
+        notice(g["id"], f"{title} is in the middle of something: it gets this when its current turn ends.", project=p)
         return "queued"
     older = db.one("SELECT id FROM group_turns WHERE status='queued' AND project=? AND id<? ORDER BY id LIMIT 1", p,
                    rid)
@@ -774,7 +793,7 @@ async def dispatch(bot, rid: int) -> str:
     # guest-origin approval). A guest's message never answers anything.
     if not guest and app_api.answer_pending(w, r["text"], images):
         _set(rid, status="done", worker_id=w.id)
-        notice(g["id"], f"{owner_name()}'s message answered {title}'s pending question.")
+        notice(g["id"], f"{owner_name()}'s message answered {title}'s pending question.", project=p)
         return "answered"
     return await _send(g, actor, rid, w, _wrapped(g, actor, r["text"], perms), images)
 
@@ -799,12 +818,12 @@ async def _send(g: dict, actor: dict, rid: int, w, text: str, images: list[str])
             await send_to(w, text, images)
     except Archived:
         _set(rid, status="failed")
-        notice(g["id"], f"{agent_title(w.project)} is archived, so it can't take messages.", "warn")
+        notice(g["id"], f"{agent_title(w.project)} is archived, so it can't take messages.", "warn", project=w.project)
         return "archived"
     except Exception as e:
         log.exception("room message %s to %s failed", rid, w.id)
         _set(rid, status="failed")
-        notice(g["id"], f"Couldn't reach {agent_title(w.project)} ({type(e).__name__}).", "warn")
+        notice(g["id"], f"Couldn't reach {agent_title(w.project)} ({type(e).__name__}).", "warn", project=w.project)
         return "failed"
     finally:
         w._room_sending = False
@@ -836,14 +855,14 @@ async def _wake(bot, g: dict, actor: dict, rid: int, p: str, st: str, perms: dic
     except Exception as e:
         log.exception("waking %s for room message %s failed", p, rid)
         _set(rid, status="failed")
-        notice(g["id"], f"Couldn't wake {agent_title(p)} ({type(e).__name__}).", "warn")
+        notice(g["id"], f"Couldn't wake {agent_title(p)} ({type(e).__name__}).", "warn", project=p)
         return "failed"
     finally:
         ROOM_SEND.reset(tok)
     w = app_api.project_worker(p)
     if w is not None:
         _set(rid, worker_id=w.id)
-    notice(g["id"], f"Woke {agent_title(p)}.")
+    notice(g["id"], f"Woke {agent_title(p)}.", project=p)
     return str(out)
 
 
@@ -910,7 +929,8 @@ def _end_replayed(w, result: str) -> None:
         _set(r["id"], status="failed", worker_id=w.id)
         g = get(r["group_id"])
         if g:
-            notice(g["id"], f"{agent_title(w.project)} didn't take that message up; try again.", "warn")
+            notice(g["id"], f"{agent_title(w.project)} didn't take that message up; try again.", "warn",
+                   project=w.project)
         gaudit("stale_turn", r["group_id"], "system", f"room turn {r['id']} of {w.id}: no replay of its envelope")
 
 
@@ -930,7 +950,7 @@ def on_worker_exit(w) -> None:
             _set(r["id"], status="failed", worker_id=w.id)
             g = get(r["group_id"])
             if g:
-                notice(g["id"], f"{agent_title(w.project)} stopped before it replied.", "warn")
+                notice(g["id"], f"{agent_title(w.project)} stopped before it replied.", "warn", project=w.project)
     except Exception:
         log.exception("room turn exit of %s", getattr(w, "id", "?"))
     # room messages queued behind it stay queued (an interrupt or an archive must not restart it): they go in when
@@ -1043,7 +1063,8 @@ def blocked(wid: str, tool: str, actions: list[str], reason: str, detail: str = 
         return
     title = agent_title(r["project"])
     what = ", ".join(a.replace("_", " ") for a in actions)
-    notice(gid, f"{title} was stopped from doing something ({what}) that needs {owner_name()}'s approval.", "warn")
+    notice(gid, f"{title} was stopped from doing something ({what}) that needs {owner_name()}'s approval.", "warn",
+           project=r["project"])
     perms = turn_policy(wid).get("permissions") or {}
     hit = "a deny rule" if any(perms.get(a) == "deny" or a == "never" for a in actions) else "an ask rule"
     alert(g, f"Blocked in group {g['name']}: {title} tried {tool} ({what}) for {sender_tag(actor)}; {hit}. "
@@ -1068,7 +1089,7 @@ def request_approval_for_turn(g: dict, actor, rid: int | None, action: str, summ
                                  "options": ["Approve", "Decline"], "urgency": "normal", "by_guest": True,
                                  "group_id": g["id"], "action": action, "summary": summary})
     api.show_question_card(qid, force=True)
-    notice(g["id"], f"Waiting for {o}'s approval: {summary}", "info", approval=qid)
+    notice(g["id"], f"Waiting for {o}'s approval: {summary}", "info", project=project, approval=qid)
     gaudit("approval_asked", g["id"], actor, f"{qid} {action}: {summary}")
     bot = BOT
     if bot is not None and hasattr(bot, "report_to_main"):
@@ -1112,7 +1133,9 @@ def on_answer(qid: str, answer: str) -> None:
     gaudit("approval_answered", q["group_id"], "owner", f"{qid} {q['action']}: {'approved' if ok else 'declined'} "
            f"({answer[:100]})")
     if g:
-        notice(g["id"], f"{owner_name()} {'approved' if ok else 'declined'}: {summary}", "info", approval=qid)
+        trow = _row(q["group_turn"]) if q["group_turn"] else None
+        notice(g["id"], f"{owner_name()} {'approved' if ok else 'declined'}: {summary}", "info",
+               project=trow["project"] if trow else None, approval=qid)
     rid = q["group_turn"]
     r = _row(rid) if rid else None
     if not r or not ok:

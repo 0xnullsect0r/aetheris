@@ -8,7 +8,7 @@ import asyncio
 
 from aiohttp import web
 
-from . import attachments, groups
+from . import attachments, groups, threads
 
 P = "/app/v1"
 
@@ -55,7 +55,10 @@ def add_routes(app: web.Application, bot) -> None:
             limit = int(req.query.get("limit") or 200)
         except ValueError:
             return err(422, "before, after and limit must be integers")
-        evs, more = groups.page(gid, before, after, max(1, min(limit, 500)))
+        project = req.match_info.get("project")
+        if project is not None and threads.canonical(project) not in groups.get(gid)["agents"]:
+            return err(404, "that agent is not in this group")
+        evs, more = groups.page(gid, before, after, max(1, min(limit, 500)), project=project)
         return web.json_response({"events": evs, "more": more})
 
     async def post_message(req: web.Request):
@@ -87,7 +90,8 @@ def add_routes(app: web.Application, bot) -> None:
         if bot is None:
             return err(503, "not ready")
         try:
-            ev = groups.post(bot, g, actor, txt.strip(), d.get("to"), cid, metas)
+            ev = groups.post(bot, g, actor, txt.strip(), d.get("to"), cid, metas,
+                             project=req.match_info.get("project"))
         except ValueError as e:
             return err(422, str(e))
         return web.json_response({"ok": True, "event_id": ev.get("id")}, status=202)
@@ -129,6 +133,9 @@ def add_routes(app: web.Application, bot) -> None:
         web.get(P + "/groups", list_groups), web.put(P + "/groups/{gid}", put_group),
         web.delete(P + "/groups/{gid}", delete_group), web.get(P + "/groups/{gid}/events", events),
         web.post(P + "/groups/{gid}/messages", post_message),
+        # the guests' direct conversation with one agent (no addressing: everything goes to that agent)
+        web.get(P + "/groups/{gid}/agents/{project}/events", events),
+        web.post(P + "/groups/{gid}/agents/{project}/messages", post_message),
         web.get(P + "/groups/{gid}/attachments/{att}", attachment),
         web.get(P + "/turn-policy", turn_policy), web.post(P + "/turn-policy/consume", consume),
         web.get(P + "/groups-audit", audit)])

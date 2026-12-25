@@ -23,6 +23,8 @@ route. A group id matches `^[a-z0-9][a-z0-9-]{0,39}$`.
 | `GET groups` | `{"groups": [{"id", "name", "agents": [{"project", "title", "state"}], "default_agent", "last"}]}`. `state` is `working`, `idle`, or `unknown` (no such project yet). `last` is the room's last message `{ts, preview, event_id, sender_tag}` or `null`. |
 | `GET groups/<gid>/events?before=&after=&limit=` | Same envelope as `GET threads/<t>/events` (`{"events", "more"}`), but only the room's `message` and `notice` events. `after` pages forward. A room never holds project-thread events. |
 | `POST groups/<gid>/messages` | Body `{"text", "to"?, "client_id"?, "attachments"?}` plus the **required** header `X-Aetheris-Actor` (below). Returns `202 {"ok": true, "event_id"}`. Returns `422` for a missing or invalid actor, an actor who isn't in the snapshot, or a bad `to`. |
+| `GET groups/<gid>/agents/<project>/events` | **The guests' direct conversation with one agent** (the design since 2026-12-24: guests talk to each agent the way the owner talks to a project, no shared room, no addressing). Same query and result as the room's events, for thread `group:<gid>/<project>`. `404` for an agent that isn't in the group. |
+| `POST groups/<gid>/agents/<project>/messages` | Body `{"text", "client_id"?, "attachments"?}` plus `X-Aetheris-Actor`. Every message goes straight to that agent: wrapped in the untrusted envelope, the guest hook in force, its reply (and notices about it) back in `group:<gid>/<project>`. `422` for an agent that isn't in the group. `GET groups` lists each agent with its `thread` and `last` message. |
 | `GET groups/<gid>/attachments/<att>` | Serves an attachment only when an event in that room references it. Returns `404` otherwise. Uploads still use `POST attachments`. |
 | `GET turn-policy?worker=<id>` | `{"origin": "guest:<id>@<gid>" \| "guest_agent:<id>@<gid>" \| null, "permissions", "grants", ...}`. |
 | `POST turn-policy/consume` | Body `{"worker", "action"}`. Uses one approval grant. Returns `200 {"ok": true}`, or `409` when there is no grant. |
@@ -73,6 +75,10 @@ A `message` gains these fields:
 `notice` events carry `source: "group"`. An approval notice also carries `approval: <qid>`.
 
 ## How a message is handled
+
+In a direct conversation (`groups/<gid>/agents/<project>/...`) step 1 doesn't apply: the target is that agent. Agent
+replies and notices about agent turns always go to the agent's conversation thread; the room thread keeps messages to
+the group's Aetheris and room-level notices.
 
 1. **Addressing.** When `to` is given, it must be one of the group's agents, `aetheris` or `room`. Without it:
    - text starting with an agent's title or project key followed by `,` or `:` goes to that agent;
