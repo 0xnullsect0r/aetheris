@@ -73,7 +73,7 @@ def _num(v) -> int:
 
 
 def _plural(n: int, word: str) -> str:
-    return f"{n} {word}{'' if n == 1 else 's'}"
+    return f"{n} {word}{'' if n == 1 else ('es' if word.endswith('s') else 's')}"
 
 
 def brain_url() -> str:
@@ -331,7 +331,18 @@ class Control:
                 out.append(f"{user}@{addr}" + (f":{port}" if port and str(port) != "22" else ""))
         except Exception:
             pass
-        return list(dict.fromkeys(out))
+        seen, uniq = set(), []
+        for t in out:   # the worker host may also be an ssh alias: same user@address once
+            k = t.split("@")[-1].split(":")[0]
+            try:
+                import socket
+                k = socket.gethostbyname(k)
+            except OSError:
+                pass
+            if k not in seen:
+                seen.add(k)
+                uniq.append(t)
+        return uniq
 
     async def kill_remote_tools(self) -> list[str]:
         """SIGKILL the orchestrator's own in-flight remote tool commands (host.BRAIN_PIDFILE groups) on every host,
@@ -473,8 +484,14 @@ class Control:
             restarted, rnote = await self.restart_brain("Stop Aetheris: the brain is unresponsive", by)
         bits = ["The brain didn't answer the stop within 3 s." if not answered else
                 "The brain took the stop, but its turn was still running 5 s later."]
-        bits.append(f"Killed {_plural(len(killed), 'orchestrator Claude Code process')} ({', '.join(killed)})."
-                    if killed else "No orchestrator Claude Code process was running.")
+        cli = [k for k in killed if ":" not in k or k.split(":", 1)[0] == self.sub_host]
+        tools = [k for k in killed if k not in cli]
+        if cli:
+            bits.append(f"Killed {_plural(len(cli), 'orchestrator Claude Code process')} ({', '.join(cli)}).")
+        else:
+            bits.append("No orchestrator Claude Code process was running.")
+        if tools:
+            bits.append(f"Killed its {_plural(len(tools), 'running tool command')} ({', '.join(tools)}).")
         if answered:
             bits.append("The hold is on.")
         elif hold:
