@@ -617,3 +617,84 @@ def test_limbo_rule_runs_in_the_audit_and_resumes_an_idle_unfinished_project(mon
     assert sent and sent[0][0] == w.id and "Continue with the next concrete step" in sent[0][1]
     assert not any("stuck" in r for r in a.review)
     assert (db.kv_get(limbo.KV) or {}).get("stuck", {}).get("outcome") == "resumed"
+
+
+def _quiet_send(w):
+    """A send that is recorded but leaves the agent idle (as a real worker looks right after the call)."""
+    async def send(text):
+        w.sent.append(text)
+    w.send = send
+
+
+def test_answered_owner_question_is_delivered_without_a_second_what_next_question():
+    """Live 12-25: a project waiting on an owner-only item whose question triage had just answered got a second
+    owner question ("idle with no next step; asked the owner what next") in the same tick the answer was delivered:
+    the closing invariant ran before the answers were delivered and didn't count the answered question."""
+    from aetheris import limbo
+    reset(limbo_rule=True)
+    m = Manager()
+    w = add(m, "shop", result="Built and tested.\nOWNER-ONLY: enter the 2FA code")
+    _quiet_send(w)
+    a = run(proactive.audit(m, **probes()))
+    qs = db.q("SELECT id FROM questions")
+    assert len(qs) == 1 and (db.kv_get("project_state") or {})["shop"]["state"] == "waiting", a.actions
+    q1 = qs[0]["id"]
+    # triage answers it (later: out of this tick's same-tick guard)
+    db.ex("UPDATE questions SET created=?, status='answered', answer='the code is in the vault', answered=?, "
+          "answered_by='aetheris' WHERE id=?", time.time() - 900, time.time() - 5, q1)
+    a = run(proactive.audit(m, **probes()))
+    assert len(w.sent) == 1 and "the code is in the vault" in w.sent[0]
+    assert db.one("SELECT COUNT(*) n FROM questions")["n"] == 1, (a.actions, [
+        r["question"] for r in db.q("SELECT question FROM questions")])
+    assert not any("asked the owner what next" in x for x in a.actions), a.actions
+    assert not db.one("SELECT 1 FROM audit WHERE action='proactive_invariant'")
+    # the next tick (agent still idle, answer just given): still no "what next?" question
+    a = run(proactive.audit(m, **probes()))
+    assert db.one("SELECT COUNT(*) n FROM questions")["n"] == 1 and limbo.just_delivered("shop", time.time(), 60)
+
+
+def test_triage_archive_answer_never_archives_a_project():
+    """Live 12-25: triage answered the audit's own "what next?" with "Archive it…" and the next tick archived the
+    project by itself. Only the owner archives: from triage it waits on the owner, who is told once."""
+    from aetheris import limbo
+    reset(limbo_rule=True)
+    m = Manager()
+    w = add(m, "shop", result="Shipped the page.")
+    _quiet_send(w)
+    db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created,answer,answered,answered_by) "
+          "VALUES('qarc001',?,'shop has no agent working. What next: give it a task, or archive it?','[]','normal',"
+          "'answered',?,'Archive it, nothing is left to do',?,'aetheris')", w.id, time.time() - 900, time.time())
+    db.kv_set(limbo.KV_QUESTIONS, {"qarc001": {"key": "shop", "wid": w.id}})
+    proactive.mark_project("shop", "waiting", "asked what next (qarc001)", by="rule")
+    ps = db.kv_get("project_state")
+    ps["shop"]["asked"] = "qarc001"
+    db.kv_set("project_state", ps)
+    a = run(proactive.audit(m, **probes()))
+    st = (db.kv_get("project_state") or {})["shop"]
+    assert st["state"] == "waiting" and st.get("archive_refused") == "qarc001", st
+    assert sum("only" in x and "archives a project" in x for x in a.alerts) == 1, a.alerts
+    assert not w.sent and db.one("SELECT COUNT(*) n FROM questions")["n"] == 1      # no new question either
+    for _ in range(2):                                                               # told once; stays waiting
+        a = run(proactive.audit(m, **probes()))
+        assert (db.kv_get("project_state") or {})["shop"]["state"] == "waiting"
+        assert not any("archives a project" in x for x in a.alerts) and not a.actions, (a.alerts, a.actions)
+    assert db.one("SELECT COUNT(*) n FROM questions")["n"] == 1
+    # the owner's own "archive it" does archive
+    db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created,answer,answered,answered_by) "
+          "VALUES('qarc002',?,'archive shop?','[]','normal','answered',?,'archive it',?,'owner')", w.id,
+          time.time() - 900, time.time())
+    db.kv_set(limbo.KV_QUESTIONS, {"qarc002": {"key": "shop", "wid": w.id}})
+    run(proactive.audit(m, **probes()))
+    assert (db.kv_get("project_state") or {})["shop"]["state"] == "done"
+
+
+def test_audit_cancels_pending_questions_of_an_archived_project():
+    reset()
+    m = Manager()
+    w = add(m, "gone")
+    db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) "
+          "VALUES('qgone01',?,'which colour?','[]','normal','pending',?)", w.id, time.time() - 7200)
+    db.kv_set("project_state", {"gone": {"state": "done", "by": "rule", "ts": time.time()}})   # archived earlier
+    a = run(proactive.audit(m, **probes()))
+    assert db.one("SELECT status FROM questions WHERE id='qgone01'")["status"] == "cancelled"
+    assert any("cancelled 1 pending question" in x for x in a.actions), a.actions

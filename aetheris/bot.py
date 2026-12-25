@@ -1739,7 +1739,13 @@ class AetherisBot(discord.Client, Sink):
         every = 60 * float(config.get("behaviour.question_redeliver_minutes") or 30)
         cap = int(config.get("behaviour.question_redeliver_max") or 3)
         # guest approvals are shown as cards to the owner (groups.py), never handed to the main conversation to answer
+        from . import limbo
         for r in db.q("SELECT * FROM questions WHERE status='pending' AND COALESCE(by_guest,0)=0"):
+            key = limbo.question_project(r["id"], r["worker_id"])
+            if key and limbo.archived(key):
+                # its project is archived: nothing of it is asked (it nagged "still unanswered after 129 min")
+                limbo.cancel_questions(key, "its project is archived")
+                continue
             hot = r["urgency"] in ("urgent", "critical")
             gap, limit = (900, 4) if hot else (every, cap + 1)
             if (r["pings"] or 0) >= limit or (r["last_ping"] or r["created"] or 0) > now - gap:

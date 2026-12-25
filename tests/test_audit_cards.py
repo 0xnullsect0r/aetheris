@@ -344,3 +344,50 @@ def test_tick_owner_waiting_skips_brief_and_reminders(monkeypatch):
     inbox._pending.clear()
     asyncio.run(b._tick())
     assert calls["brief"] == 1 and calls["remind"] == 1
+
+
+# ---------- archived projects ask nothing (live 12-25: "still unanswered after 30/60/99/129 min" for an archived one)
+
+def test_archiving_cancels_pending_questions_and_closes_their_cards():
+    from aetheris import limbo, proactive
+    worker("wa1", "arch")
+    worker("wa2", "other")
+    ask("qa1", "Which logo should the arch site use?", wid="wa1", project="arch")     # its agent's question
+    ask("qa2", "Deploy now?", wid="wa1", project="arch")                               # held, never shown
+    ask("qa3", "Which DB for the other service?", wid="wa2", project="other")
+    db.kv_set(limbo.KV_QUESTIONS, {"qa1": {"key": "arch", "wid": "wa1"}})
+    assert api.show_question_card("qa1")
+    proactive.mark_project("arch", "done", "the owner archived it", by="owner")
+    st = {r["id"]: r["status"] for r in db.q("SELECT id, status FROM questions")}
+    assert st == {"qa1": "cancelled", "qa2": "cancelled", "qa3": "pending"}, st
+    closed = [c for c in CARDS if c[1] == "question_answered" and c[2]["qid"] == "qa1"]
+    assert closed and closed[-1][2].get("cancelled") and "archived" in closed[-1][2]["answer"]
+    assert "qa2" not in (db.kv_get(api.CARDS) or {}) and not api.show_question_card("qa2")    # never shown later
+    assert "qa1" not in (db.kv_get(limbo.KV_QUESTIONS) or {})
+    db.kv_set("project_state", None)
+
+
+def test_reminders_skip_and_cancel_questions_of_archived_projects(monkeypatch):
+    from aetheris import config
+    worker("wa1", "arch")
+    worker("wa2", "other")
+    ask("qa1", "Which logo should the arch site use?", wid="wa1", project="arch")
+    ask("qa2", "Which DB for the other service?", wid="wa2", project="other")
+    db.ex("UPDATE questions SET created=?", time.time() - 7200)
+    db.kv_set("project_state", {"arch": {"state": "done", "by": "rule"}})   # archived before the fix: still pending
+    b = bot_mod.AetherisBot.__new__(bot_mod.AetherisBot)
+    reminded = []
+
+    async def deliver_question(qid, link=None, reminder=False):
+        reminded.append(qid)
+        return "dm"
+
+    async def worker_thread(w):
+        return None
+    b.deliver_question, b.worker_thread = deliver_question, worker_thread
+    monkeypatch.setattr(bot_mod, "manager", types.SimpleNamespace(get=lambda _w: None))
+    monkeypatch.setitem(config.C.setdefault("behaviour", {}), "question_redeliver_minutes", 30)
+    asyncio.run(b.remind_questions())
+    assert reminded == ["qa2"]
+    assert db.one("SELECT status FROM questions WHERE id='qa1'")["status"] == "cancelled"
+    db.kv_set("project_state", None)

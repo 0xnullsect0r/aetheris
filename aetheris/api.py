@@ -98,6 +98,16 @@ def show_question_card(qid: str, force: bool = False) -> bool:
     return True
 
 
+def close_question_card(qid: str, why: str) -> None:
+    """A cancelled question's card: a held card is dropped (never shown later), a shown one is closed in the app
+    (the answered event, marked cancelled, by Aetheris)."""
+    cards = db.kv_get(CARDS, {}) or {}
+    if cards.pop(qid, None) is not None:
+        db.kv_set(CARDS, cards)
+    if qid in (db.kv_get(CARDS_SHOWN, []) or []):
+        _app_question(qid, "question_answered", {"qid": qid, "answer": why, "by": "aetheris", "cancelled": True})
+
+
 def duplicate_card(qid: str, data: dict, shown: list[str]) -> str | None:
     """The id of a still-pending card already shown that asks the same thing (same project, same text or nearly):
     the audit, limbo and the worker itself could each raise the same question under a new id. A question the audit

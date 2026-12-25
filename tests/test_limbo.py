@@ -23,6 +23,7 @@ def reset():
                          "cooldown_minutes": 30, "head_max_age_days": 0, "exempt_projects": [], "live_urls": {}}
     db.kv_set(limbo.KV, {})
     db.kv_set(limbo.KV_QUESTIONS, {})
+    db.kv_set("limbo_waiting_told", [])
 
 
 def test_classify():
@@ -328,3 +329,31 @@ def test_never_two_questions_for_one_project_in_one_tick():
     age(q1, 3600)                                                     # a later tick: a different question is new
     q4 = limbo.create_question("wl1", "proj has no agent working and nothing queued. What next?", "proj")
     assert q4 != q1 and n_questions() == 3
+
+
+def test_waiting_alert_only_when_the_owner_has_something_new(monkeypatch):
+    """Live 12-25: "<project> is waiting on <owner>" was alerted every time the waiting path ran, even when
+    create_question suppressed a repeat the owner (or triage) had already answered."""
+    fresh()
+    db.kv_set("limbo_waiting_told", [])
+    add_worker("wl1")
+    result = "Built it.\nOWNER-ONLY: enter the 2FA code"
+
+    def handle():
+        a = proactive.Audit()
+        out = asyncio.run(limbo.handle(W("wl1"), {"last_result": result, "last_activity": time.time() - 3600},
+                                       "proj", a, None, None, time.time()))
+        return out, [x for x in a.alerts if "is waiting on" in x]
+    out, alerts = handle()
+    assert out == "waiting" and len(alerts) == 1 and n_questions() == 1        # new question: the owner is told
+    q1 = db.one("SELECT id FROM questions")["id"]
+    out, alerts = handle()
+    assert out == "waiting" and alerts == []                                   # same pending question: told already
+    age(q1, 900, 880, "the code is in the vault")
+    wl1 = Wk("wl1")
+    deliver({"wl1": wl1}, monkeypatch)
+    assert len(wl1.sent) == 1
+    db.kv_set("project_state", None)
+    out, alerts = handle()                                                     # the agent repeats the same items
+    assert out == "waiting" and alerts == [] and n_questions() == 1, alerts    # suppressed repeat: no ping
+    assert db.one("SELECT 1 FROM audit WHERE action='question_repeat_suppressed' AND detail LIKE ?", f"proj: same as {q1}%")

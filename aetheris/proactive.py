@@ -377,6 +377,8 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
         if prev.get("state") == "done" and prev.get("by") == "rule":
             limbo.pin(key, f"reopened by {by} after the audit archived it", by="auto")
     if state == "done":
+        # an archived project asks nothing: its pending questions are cancelled (they nagged the owner for hours)
+        limbo.cancel_questions(key, "its project was archived")
         if by != "rule":
             limbo.unpin(key)
         if by not in ("owner", "app") and not tell_archived(key, note, by):
@@ -809,8 +811,14 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         sig = row_sig(latest)
         if st.get("state") == "done":
             # archived: never resumed, nudged or reviewed, and nothing of it may run. Anything still running
-            # (a turn in flight, a copy orphaned by a restart on the worker host) is halted.
+            # (a turn in flight, a copy orphaned by a restart on the worker host) is halted, and nothing of it is
+            # asked: questions still pending (raised before it was archived) are cancelled.
             if acting():
+                from . import limbo
+                gone = limbo.cancel_questions(key, "its project is archived")
+                if gone:
+                    a.actions.append(f"cancelled {len(gone)} pending question(s) of {threads.title(key)}: it is "
+                                     f"archived ({', '.join(gone)})")
                 for r in rs:
                     if r["status"] in ("stopped", "gone"):
                         continue
@@ -905,6 +913,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                     db.kv_set("project_state", ps2)
                 a.actions.append(f"{threads.title(key)}: marked waiting without a question; asked the owner ({qid})")
             a.info.append(f"{threads.title(key)}: waiting on the owner ({st.get('note') or 'marked'})")
+            if limbo.answered_undelivered(key):
+                # its question was answered: the answer goes to its agent below (answered_questions), not a new
+                # "what next?" question in the same second (live 12-25: q0b9035, q7c677b)
+                explained[key] = "its question was answered; the answer goes to its agent this tick"
+            elif st.get("archive_refused"):
+                explained[key] = f"waiting on {config.OWNER} to archive it (told once; triage may not archive)"
             continue
         if w.kind == "planner" and latest["status"] != "exited" and latest["id"] not in interrupted:
             from . import limbo
@@ -996,18 +1010,20 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             rv[key] = {"sig": sig, "ts": now, "n": n + 1}
     a.open_projects = list(live_by_project)
     if acting():
+        # answers first: a project whose question was just answered is not "idle with no next step" (the closing
+        # invariant used to ask the owner "what next?" in the same second the answer was delivered)
+        from . import limbo as _limbo
+        try:
+            for k in await _limbo.answered_questions(manager, a) or ():
+                explained.setdefault(k, "the answer to its question was acted on this tick")
+        except Exception:
+            log.exception("limbo: answered questions failed")
         closing_invariant(open_keys, busy_keys, explained, manager, a, now)
     if limbo_seen:
         log.info("limbo rule: %d project(s): %s", len(limbo_seen),
                  ", ".join(f"{threads.title(k)}={v}" for k, v in sorted(limbo_seen.items())))
     else:
         log.info("limbo rule: no project in limbo")
-    if acting():
-        from . import limbo as _limbo
-        try:
-            await _limbo.answered_questions(manager, a)
-        except Exception:
-            log.exception("limbo: answered questions failed")
     if bookkeeping:
         db.kv_set("proactive_reviewed", rv)
     if acting():  # forget interrupted entries of workers that are gone/retired (fresh read: _resume pops its own)
@@ -1107,6 +1123,12 @@ def disposition(key: str, now: float, latest=None) -> str | None:
         return st["state"]
     if limbo.pending_question(key):
         return "waiting on the owner's answer"
+    if limbo.answered_undelivered(key):
+        return "its question was answered; the answer goes to its agent"
+    if limbo.just_delivered(key, now, 2 * TICK_S):
+        return "the answer to its question was just given to its agent"
+    if st.get("state") == "waiting" and st.get("archive_refused"):
+        return f"waiting on {config.OWNER} to archive it (told once)"
     e = (db.kv_get(limbo.KV, {}) or {}).get(key) or {}
     if e.get("outcome") in ("resumed", "cooldown") and now - (e.get("at") or 0) < 2 * TICK_S:
         return "next step sent"

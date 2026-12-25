@@ -123,6 +123,80 @@ def _really_pending(key: str) -> str | None:
     return None
 
 
+def answered_undelivered(key: str) -> str | None:
+    """A question raised for this project that is answered but whose answer answered_questions hasn't handled yet
+    (it goes to the agent this tick): the project is not idle with no next step."""
+    for qid, q in (db.kv_get(KV_QUESTIONS, {}) or {}).items():
+        if q.get("key") == key:
+            r = db.one("SELECT status FROM questions WHERE id=?", qid)
+            if r and r["status"] == "answered":
+                return qid
+    return None
+
+
+def just_delivered(key: str, now: float, within: float) -> bool:
+    """An answer to one of this project's questions was given to its agent within the last `within` seconds."""
+    return any(d.get("key") == key and now - float(d.get("at") or 0) < within
+               for d in db.kv_get(KV_DELIVERED, []) or [])
+
+
+def archived(key: str) -> bool:
+    return ((db.kv_get("project_state", {}) or {}).get(threads.canonical(key)) or {}).get("state") == "done"
+
+
+def question_project(qid: str, worker_id: str | None = None) -> str | None:
+    """The project a question belongs to: the one the rule raised it for, else its worker's."""
+    q = (db.kv_get(KV_QUESTIONS, {}) or {}).get(qid) or (db.kv_get(KV_ASKED, {}) or {}).get(qid)
+    if q and q.get("key"):
+        return q["key"]
+    if worker_id is None:
+        r = db.one("SELECT worker_id FROM questions WHERE id=?", qid)
+        worker_id = r["worker_id"] if r else None
+    r = db.one("SELECT project FROM workers WHERE id=?", worker_id) if worker_id else None
+    return threads.canonical(r["project"]) if r and r["project"] else None
+
+
+def cancel_questions(key: str, why: str = "its project was archived") -> list[str]:
+    """Cancel every pending question of this project (raised by the rule for it, or by one of its agents): status
+    cancelled, its app card closed, no more reminders. Guest approvals are left to their own flow. -> the ids."""
+    key = threads.canonical(key)
+    qids = []
+    for r in db.q("SELECT id, worker_id FROM questions WHERE status='pending' AND COALESCE(by_guest,0)=0"):
+        if question_project(r["id"], r["worker_id"]) == key:
+            qids.append(r["id"])
+    if not qids:
+        return []
+    from . import api
+    now = time.time()
+    for qid in qids:
+        db.ex("UPDATE questions SET status='cancelled', answered=? WHERE id=? AND status='pending'", now, qid)
+        try:
+            api.close_question_card(qid, f"cancelled: {why}")
+        except Exception:
+            log.exception("limbo: closing the card of %s failed", qid)
+    qs = db.kv_get(KV_QUESTIONS, {}) or {}
+    if [qs.pop(qid) for qid in qids if qid in qs]:
+        db.kv_set(KV_QUESTIONS, qs)
+    db.audit("aetheris", "questions_cancelled", f"{key}: {', '.join(qids)} ({why})"[:400])
+    return qids
+
+
+KV_TOLD = "limbo_waiting_told"      # [qid]: questions the owner was alerted about (waiting / cap)
+
+
+def tell_once(qid: str) -> bool:
+    """Alert the owner about this question only if it is new to them: not a suppressed repeat (already answered or
+    cancelled) and not alerted before."""
+    r = db.one("SELECT status FROM questions WHERE id=?", qid)
+    if r is not None and r["status"] != "pending":
+        return False
+    told = db.kv_get(KV_TOLD, []) or []
+    if qid in told:
+        return False
+    db.kv_set(KV_TOLD, (told + [qid])[-300:])
+    return True
+
+
 # ---------------------------------------------------------------- classification (pure)
 def classify(result: str) -> str:
     """done | owner | unfinished, from the agent's last result."""
@@ -497,13 +571,16 @@ def answered_by_owner(by) -> bool:
     return (by or "owner").strip().lower() == "owner"
 
 
-async def answered_questions(manager, a) -> None:
+async def answered_questions(manager, a) -> set[str]:
     """A question this rule raised was answered (by the owner, or by triage from the owner's earlier answers):
     reopen the project and give the agent the answer, once: an agent that already got the answer to the same
-    question within limbo.repeat_window_hours is neither sent it again nor restarted."""
+    question within limbo.repeat_window_hours is neither sent it again nor restarted. "Archive it" archives only
+    when the owner said it: from triage the project waits on the owner instead (told once).
+    -> the projects handled (their answer was acted on this tick: not idle with no next step)."""
     from . import proactive
     qs = db.kv_get(KV_QUESTIONS, {}) or {}
     changed = False
+    handled: set[str] = set()
     for qid, q in list(qs.items()):
         r = db.one("SELECT status, answer, answered_by, question FROM questions WHERE id=?", qid)
         if r is None or r["status"] == "cancelled":
@@ -516,16 +593,32 @@ async def answered_questions(manager, a) -> None:
         changed = True
         ans = (r["answer"] or "").strip()
         title = threads.title(q["key"])
+        owner = answered_by_owner(r["answered_by"])
         if ARCHIVE_ANSWER_RX.match(ans):
-            # "archive it": do exactly that (it used to restart the agent just to be told to archive)
-            proactive.mark_project(q["key"], "done", f"answered: {ans[:200]}", by="brain")
-            a.actions.append(f"{title}: the answer was to archive it; archived")
+            handled.add(q["key"])
+            if owner:
+                # "archive it": do exactly that (it used to restart the agent just to be told to archive)
+                proactive.mark_project(q["key"], "done", f"answered: {ans[:200]}", by="brain")
+                a.actions.append(f"{title}: the answer was to archive it; archived")
+                continue
+            # triage said "archive it" (live 12-25: it answered the audit's own "what next?" that way and the next
+            # tick archived a project by itself): only the owner archives. It waits on the owner, who is told once.
+            proactive.mark_project(q["key"], "waiting", f"{config.NAME} suggested archiving it ({qid}); only "
+                                   f"{config.OWNER} archives a project"[:300], by="rule")
+            ps = db.kv_get("project_state", {}) or {}
+            if q["key"] in ps:
+                ps[q["key"]].update(asked=qid, archive_refused=qid)
+                db.kv_set("project_state", ps)
+            a.alerts.append(f"{title}: {config.NAME} answered {qid} with \"{ans[:160]}\", but only {config.OWNER} "
+                            f"archives a project: it stays open, waiting on {config.OWNER} (archive it or give it a "
+                            "task)")
+            db.audit("aetheris", "archive_refused", f"{q['key']}: {qid} answered by {r['answered_by']}: {ans[:200]}")
             continue
         w = manager.get_or_load(q["wid"]) if hasattr(manager, "get_or_load") else manager.get(q["wid"])
         if w is None:
             continue
+        handled.add(q["key"])
         now = time.time()
-        owner = answered_by_owner(r["answered_by"])
         if delivered(w.id, qid, r["question"] or "", now, answer=ans, by_owner=owner):
             # the same answer already reached this agent: sending it again restarted the agent for nothing
             settle(q["key"], qid, w.id, now)
@@ -562,6 +655,7 @@ async def answered_questions(manager, a) -> None:
             a.alerts.append(f"{title}: giving {w.id} the answer failed: {e}"[:300])
     if changed:
         db.kv_set(KV_QUESTIONS, qs)
+    return handled
 
 
 async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None, act: bool = True) -> str:
@@ -625,8 +719,9 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         qid = create_question(w.id, f"{title}: only you can do what is left: {items}", key, bot)
         proactive.mark_project(key, "waiting", f"owner-only items ({qid}): {items}"[:300], by="rule")
         _asked(key, qid)
-        a.alerts.append(f"{title} is waiting on {config.OWNER}: its agent says only {config.OWNER} can do what is "
-                        f"left: {items[:300]}")
+        if tell_once(qid):   # not for a suppressed repeat (already answered) nor a question already told
+            a.alerts.append(f"{title} is waiting on {config.OWNER}: its agent says only {config.OWNER} can do what "
+                            f"is left: {items[:300]}")
         db.audit("aetheris", "limbo_waiting", f"{key}: {qid}: {items[:300]}")
         note(key, "waiting", now)
         return "waiting"
@@ -637,7 +732,8 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         qid = create_question(w.id, text, key, bot)
         proactive.mark_project(key, "waiting", f"resume cap reached ({qid})", by="rule")
         _asked(key, qid)
-        a.alerts.append(text)
+        if tell_once(qid):
+            a.alerts.append(text)
         db.audit("aetheris", "limbo_cap", f"{key}: {qid}")
         note(key, "cap", now)
         return "cap"
