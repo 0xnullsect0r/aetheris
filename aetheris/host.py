@@ -30,10 +30,12 @@ TOOL_PIDFILE = "/tmp/.aetheris-tool-"
 BRAIN_PIDFILE = TOOL_PIDFILE + "brain-"
 
 
+# Group kills are written `kill -KILL -$p` (no `--`): dash, /bin/sh on Debian/Ubuntu hosts, rejects
+# `kill -KILL -- -$p` ("Illegal number: -"), which left the children of an aborted command running there.
 def kill_brain_tools_cmd() -> str:
     """Shell for a host: SIGKILL every process group of the orchestrator's own remote tool commands. Prints pids."""
     return ("sh -c " + shlex.quote(f"for f in {BRAIN_PIDFILE}*; do [ -f \"$f\" ] || continue; p=$(cat \"$f\" 2>/dev/null); "
-            "[ -n \"$p\" ] && { kill -KILL -- -$p 2>/dev/null; pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; "
+            "[ -n \"$p\" ] && { kill -KILL -$p 2>/dev/null; pkill -KILL -g $p 2>/dev/null; pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; "
             "echo $p; }; rm -f \"$f\"; done; true"))
 
 
@@ -46,7 +48,7 @@ def killable(cmd: str, shell: str = '"${SHELL:-/bin/sh}" -c') -> tuple[str, str]
     inner = f"echo $$ > {pidf}; {shell} {shlex.quote(cmd)}; rc=$?; rm -f {pidf}; exit $rc"
     body = (f"if command -v setsid >/dev/null 2>&1; then exec setsid -w sh -c {shlex.quote(inner)}; "
             f"else exec sh -c {shlex.quote(inner)}; fi")
-    kill = (f"p=$(cat {pidf} 2>/dev/null) && {{ kill -KILL -- -$p 2>/dev/null; pkill -KILL -P $p 2>/dev/null; "
+    kill = (f"p=$(cat {pidf} 2>/dev/null) && {{ kill -KILL -$p 2>/dev/null; pkill -KILL -g $p 2>/dev/null; pkill -KILL -P $p 2>/dev/null; "
             f"kill -KILL $p 2>/dev/null; }}; rm -f {pidf}; true")
     return "sh -c " + shlex.quote(body), "sh -c " + shlex.quote(kill)
 
