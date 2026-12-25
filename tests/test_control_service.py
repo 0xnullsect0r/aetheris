@@ -97,7 +97,15 @@ class FakeControl(cs.Control):
     async def kill_everywhere(self):
         if self.sweep_delay:
             await asyncio.sleep(self.sweep_delay)
+        self.swept = True
         return self.sweep
+
+    async def scan_everywhere(self):
+        # before the sweep: what runs; after it: what the sweep left
+        return self.scan_after if getattr(self, "swept", False) else self.scan_before
+
+    scan_before: list = []
+    scan_after: list = []
 
 
 def run(coro):
@@ -210,27 +218,35 @@ def test_stop_agents_warns_before_a_bulk_stop():
     assert st == 409 and len(r["would_stop"]) == 3 and not ctl.calls
 
 
-def test_stop_agents_without_the_brain_sweeps_and_marks_records():
-    _workers(("w1", "running"), ("w2", "background"), ("w9", "stopped"))
+def _procs(host, **wids):
+    return {"label": host, "procs": [{"pid": i, "wid": w} for w, n in wids.items() for i in range(n)],
+            "units": [{"unit": f"aetheris-agent-{w}-1"} for w in wids]}
+
+
+def test_stop_agents_without_the_brain_measures_by_scan_and_marks_only_running_records():
+    _workers(("w1", "running"), ("w2", "idle"), ("w8", "suspended"), ("w9", "stopped"))
     ctl = FakeControl("dead")
-    ctl.sweep = [{"host": "main", "units": 2, "killed": [11, 12], "left": 0, "by_wid": {"w1": [11], "w2": [12]}},
-                 {"host": "spare", "units": 0, "killed": 0, "left": 0, "by_wid": {}}]
+    ctl.scan_before = [_procs("main", w1=3, w2=2, wx=4), _procs("spare")]
+    ctl.scan_after = [_procs("main"), _procs("spare")]
     st, r = run(ctl.stop_agents(True))
     assert st == 200 and r["ok"] and r["path"] == "sweep"
-    assert r["hosts"][0] == {"host": "main", "killed": 2, "left": 0, "units": 2}
-    assert {x["status"] for x in db.q("SELECT status FROM workers")} == {"stopped"}
-    assert "main 2" in r["text"] and audits("control_stop_agents")
+    h = r["hosts"][0]
+    assert (h["host"], h["before"], h["killed"], h["left"], h["units"]) == ("main", 9, 9, 0, 3)
+    assert "main: stopped 3 agents (9 processes in 3 units); 0 left." in r["text"]
+    assert "spare: nothing was running." in r["text"] and "didn't answer" in r["text"]
+    st_ = {x["id"]: x["status"] for x in db.q("SELECT id, status FROM workers")}
+    assert st_ == {"w1": "stopped", "w2": "stopped", "w8": "suspended", "w9": "stopped"}   # an old record untouched
+    assert sorted(r["stopped"]) == ["w1", "w2", "wx"] and audits("control_stop_agents")
 
 
-def test_stop_agents_with_the_brain_marks_only_what_the_sweep_found():
-    _workers(("w1", "running"), ("w2", "idle"))
+def test_stop_agents_reports_what_is_left_honestly():
+    _workers(("w1", "running"))
     ctl = FakeControl("ok")
-    ctl.sweep = [{"host": "main", "units": 1, "killed": 1, "left": 1, "by_wid": {"w1": [11]}}]
+    ctl.scan_before = [_procs("main", w1=2)]
+    ctl.scan_after = [_procs("main", w1=1)]
     st, r = run(ctl.stop_agents(True))
-    assert r["path"] == "brain+sweep" and not r["ok"]          # one process left: honest
-    assert db.one("SELECT status FROM workers WHERE id='w1'")["status"] == "stopped"
-    assert db.one("SELECT status FROM workers WHERE id='w2'")["status"] == "idle"
-    assert "1 left!" in r["text"] and "could not be killed" in r["text"]
+    assert r["path"] == "brain+sweep" and not r["ok"]
+    assert "1 process LEFT." in r["text"] and r["hosts"][0]["killed"] == 1
 
 
 def test_stop_agents_slow_sweep_finishes_in_the_background():
@@ -246,7 +262,7 @@ def test_stop_agents_slow_sweep_finishes_in_the_background():
         r = run(go())
     finally:
         cs.SWEEP_TIMEOUT = old
-    assert r["pending"] and "still running" in r["text"]
+    assert r["pending"] and "still finishing" in r["text"]
     assert audits("control_stop_agents_sweep")
 
 

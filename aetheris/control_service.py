@@ -524,49 +524,87 @@ class Control:
         from . import procscan
         return await procscan.kill_everywhere()
 
-    async def stop_agents(self, confirm: bool, by: str = "owner") -> tuple[int, dict]:
-        live = await self._db_call(self._live_workers_sync, default=[]) or []
-        ids = [f"{r['id']} ({r['project']})" for r in live]
-        if len(live) > BULK_WARN and not confirm:
-            return 409, {"error": f"This would stop {len(live)} agents: {', '.join(ids)}. Confirm to stop them all.",
-                         "would_stop": ids}
-        st, bd = await self.http("POST", PREFIX + "/control/stop-agents", {"confirm": True},
-                                 timeout=BRAIN_STOP_AGENTS_TIMEOUT)
-        brain_ok = st == 200
-        sweep = asyncio.ensure_future(self.kill_everywhere())
-        hosts, swept, pending = [], [], False
+    async def scan_everywhere(self) -> list[dict]:
+        from . import procscan
+        return await procscan.scan_everywhere()
+
+    async def _scan_counts(self, budget: float) -> dict | None:
+        """{host label: {"procs": n, "units": n, "wids": [...]}} from a process scan, or None if it didn't finish."""
         try:
-            res = await asyncio.wait_for(asyncio.shield(sweep), SWEEP_TIMEOUT)
+            res = await asyncio.wait_for(self.scan_everywhere(), budget)
+        except Exception:
+            return None
+        out = {}
+        for r in res or []:
+            procs = r.get("procs") or []
+            out[str(r.get("label") or r.get("host") or "?")] = {
+                "procs": len(procs), "units": len(r.get("units") or []),
+                "wids": sorted({str(x.get("wid")) for x in procs if x.get("wid")}), "error": r.get("error") or ""}
+        return out
+
+    async def stop_agents(self, confirm: bool, by: str = "owner") -> tuple[int, dict]:
+        """Stop every agent that really runs. The result is measured, not assumed: a process scan of every agent
+        host before and after (the brain's own stop and our direct sweep both act in between)."""
+        before = await self._scan_counts(4.0)
+        live = await self._db_call(self._live_workers_sync, default=[]) or []
+        running = sorted({w for h in (before or {}).values() for w in h["wids"]} |
+                         {r["id"] for r in live if r.get("status") in ("running", "idle", "new")})
+        if len(running) > BULK_WARN and not confirm:
+            names = {r["id"]: r["project"] for r in live}
+            ids = [f"{w} ({names.get(w, '?')})" for w in running]
+            return 409, {"error": f"This would stop {len(ids)} agents: {', '.join(ids)}. Confirm to stop them all.",
+                         "would_stop": ids}
+        brain_call = asyncio.ensure_future(self.http("POST", PREFIX + "/control/stop-agents", {"confirm": True},
+                                                     timeout=BRAIN_STOP_AGENTS_TIMEOUT))
+        sweep = asyncio.ensure_future(self.kill_everywhere())   # at once, in parallel: never wait on the brain
+        pending = False
+        try:
+            await asyncio.wait_for(asyncio.shield(sweep), SWEEP_TIMEOUT)
         except asyncio.TimeoutError:
-            res, pending = [], True
+            pending = True
             self.bg.add(sweep)
             sweep.add_done_callback(lambda t: (self.bg.discard(t), self._sweep_done(t, by)))
         except Exception as e:
-            res = []
-            hosts.append({"host": "?", "killed": 0, "left": 0, "error": f"{type(e).__name__}: {e}"[:200]})
-        for h in res or []:
-            k, left = _num(h.get("killed")), _num(h.get("left"))
-            hosts.append({"host": str(h.get("host", "?")), "killed": k, "left": left, "units": _num(h.get("units"))})
-            swept.extend(str(w) for w in (h.get("by_wid") or {}))
-        marked = await self._db_call(self._mark_stopped_sync, None if not brain_ok else swept, default=[]) or []
-        killed = sum(h["killed"] for h in hosts)
-        left = sum(h["left"] for h in hosts)
-        stopped = list(dict.fromkeys(((bd or {}).get("stopped") or []) + swept + marked)) if brain_ok else \
-            list(dict.fromkeys(swept + marked))
-        bits = [str((bd or {}).get("text") or "") if brain_ok else "The brain didn't answer; stopped the agents directly."]
-        if hosts:
-            bits.append("Processes killed: " + ", ".join(f"{h['host']} {h['killed']}" + (f" ({h['left']} left!)" if h["left"] else "")
-                                                         for h in hosts) + ".")
+            log.warning("sweep failed: %r", e)
+        try:
+            st, bd = await brain_call
+        except Exception:
+            st, bd = 0, {}
+        brain_ok = st == 200
+        after = await self._scan_counts(4.0)
+        marked = await self._db_call(self._mark_stopped_sync, running, default=[]) or []
+        hosts = []
+        for lab in sorted(set(before or {}) | set(after or {})):
+            b, a = (before or {}).get(lab, {}), (after or {}).get(lab, {})
+            hosts.append({"host": lab, "before": b.get("procs"), "units": b.get("units"), "left": a.get("procs"),
+                          "killed": max(0, (b.get("procs") or 0) - (a.get("procs") or 0)) if b and a else None,
+                          "agents": b.get("wids", []), "error": a.get("error") or b.get("error") or ""})
+        bits = []
+        for h in hosts:
+            if h["before"] is None:
+                bits.append(f"{h['host']}: couldn't scan before the stop.")
+            elif not h["before"]:
+                bits.append(f"{h['host']}: nothing was running.")
+            else:
+                bits.append(f"{h['host']}: stopped {_plural(len(h['agents']), 'agent')} "
+                            f"({_plural(h['before'], 'process')} in {_plural(h['units'] or 0, 'unit')}); "
+                            + ("couldn't re-scan." if h["left"] is None else
+                               "0 left." if not h["left"] else f"{_plural(h['left'], 'process')} LEFT."))
+        if not hosts:
+            bits.append("Couldn't scan the agent hosts" + ("; the brain stopped its agents." if brain_ok else "."))
+        if not brain_ok:
+            bits.append("(The brain didn't answer in time; the hosts were swept directly.)")
         if pending:
-            bits.append("The process sweep is still running on the hosts.")
-        if left:
-            bits.append(f"{_plural(left, 'process')} could not be killed.")
-        text = " ".join(b for b in bits if b) or "No agent was running."
+            bits.append("The sweep is still finishing on a host.")
+        left = sum(h["left"] or 0 for h in hosts)
+        text = " ".join(bits)
         await self.audit(by, "control_stop_agents",
-                         f"path={'brain+sweep' if brain_ok else 'sweep'} killed={killed} left={left} "
+                         f"path={'brain+sweep' if brain_ok else 'sweep'} before={before} after={after} "
                          f"marked={marked}: {text}"[:900])
-        return 200, {"ok": left == 0, "path": "brain+sweep" if brain_ok else "sweep", "stopped": stopped,
-                     "would_stop": [], "hosts": hosts, "pending": pending, "text": text}
+        stopped = list(dict.fromkeys(running + (((bd or {}).get("stopped") or []) if brain_ok else [])))
+        return 200, {"ok": left == 0 and all(h["left"] is not None for h in hosts) and bool(hosts),
+                     "path": "brain+sweep" if brain_ok else "sweep", "stopped": stopped, "would_stop": [],
+                     "hosts": hosts, "pending": pending, "text": text}
 
     def _sweep_done(self, t: asyncio.Task, by: str) -> None:
         if t.cancelled():
