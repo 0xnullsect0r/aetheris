@@ -32,9 +32,22 @@ TITLES = {str(f["key"]): str(f["title"]) for f in (config.get("threads.families"
           if isinstance(f, dict) and f.get("key") and f.get("title")}
 
 
+_aliases: list = [None, {}]   # [db.gen() it was read at, aliases]
+
+
+def _alias_map() -> dict:
+    """kv project_aliases, re-read only after a DB write: canonical() runs thousands of times per thread-list
+    build (a SQLite read + JSON decode each time pinned the event loop at 100% CPU, 2026-12-26)."""
+    g = db.gen()
+    if _aliases[0] != g:
+        _aliases[1] = db.kv_get("project_aliases", {}) or {}
+        _aliases[0] = g
+    return _aliases[1]
+
+
 def canonical(project: str) -> str:
     p = (project or "").strip().lower()
-    al = db.kv_get("project_aliases", {}) or {}
+    al = _alias_map()
     if p in al:
         return al[p]
     for rx, key in FAMILIES:

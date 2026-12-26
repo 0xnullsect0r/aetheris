@@ -49,9 +49,21 @@ async def body(req: web.Request) -> dict | None:
 
 
 # ---------------------------------------------------------------- views
+_rows_cache: list = [None, {}]   # [db.gen(), {canonical project: [worker rows by created]}]
+
+
 def _worker_rows(project: str) -> list:
-    key = threads.canonical(project)
-    return [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
+    """The project's worker rows. The whole table is read and grouped once per DB write generation: a thread-list
+    build called this ~4x per project (70 projects x 196 rows, each canonicalized) and kept the event loop at
+    100% CPU, so the owner's messages waited minutes to even be acknowledged (2026-12-26)."""
+    g = db.gen()
+    if _rows_cache[0] != g:
+        by: dict[str, list] = {}
+        for r in db.q("SELECT * FROM workers ORDER BY created"):
+            by.setdefault(threads.canonical(r["project"]), []).append(r)
+        _rows_cache[1] = by
+        _rows_cache[0] = g
+    return list(_rows_cache[1].get(threads.canonical(project), ()))
 
 
 def project_worker(project: str):
@@ -188,9 +200,9 @@ def thread_list() -> list[dict]:
     pending = _pending_by_project()
     projects = [thread_obj("project:" + p, pending) for p in known_projects()]
 
-    def activity(t):
-        w = project_worker(t["project"])
-        return max(hub.last_ts(t["id"]), (getattr(w, "last_activity", 0) or 0) if w else 0)
+    def activity(t):   # the worker thread_obj already resolved (project_worker again per project was costly)
+        la = (t.get("worker") or {}).get("last_activity") or 0
+        return max(hub.last_ts(t["id"]), la)
     projects.sort(key=activity, reverse=True)
     projects.sort(key=lambda t: t["archived"])   # stable: archived ones after the rest, each by activity
     return [thread_obj("main", pending)] + projects
