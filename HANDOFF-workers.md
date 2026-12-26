@@ -124,7 +124,7 @@ What made it look like the agents died:
   it to a thread, would make it safe for good as the number of threads grows.
 - After deploying, the brain should set focus mode from memory #209: workers tool `focus` with the six fixer project
   keys. The memory alone is not enforced.
-- Test baseline: `test_config::test_defaults_are_generic`, `test_headless`, two in `test_owner_informed`,
+- Test baseline: full suite 1051 passed, 6 failed. The same failures happen on the untouched base commit on this host: `test_config::test_defaults_are_generic`, `test_feed_quiet::test_question_card...`, `test_headless`, two in `test_owner_informed`,
   `test_procscan::test_live_systemd_unit...` and the order-dependent `test_reliability::test_restart_waits...`
   (after `test_detached_worker`) also fail on the untouched base commit on this host. They were already failing
   before this branch.
