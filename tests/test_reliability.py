@@ -14,6 +14,8 @@ import _setup  # noqa: E402,F401
 
 from aetheris import bot as bot_mod, brain as brain_mod, db, llm, transcripts, workers  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 B = brain_mod.brain
 
 
@@ -150,7 +152,7 @@ def test_compacting_notice_when_reply_must_wait():
     async def notice(t):
         notices.append(t)
     oc = llm.create
-    llm.create = fake_create("ok")
+    llm.create = fake_create("The reply came after the compaction.")
 
     async def go():
         lock = B.locks.setdefault(key, asyncio.Lock())
@@ -163,7 +165,7 @@ def test_compacting_notice_when_reply_must_wait():
             lock.release()
         asyncio.create_task(release())
         r = await B.handle(key, "hi", "Discord DM", on_notice=notice)
-        assert r == "ok"
+        assert r == "The reply came after the compaction."
         assert notices == [brain_mod.COMPACT_NOTICE, brain_mod.COMPACT_DONE], notices
         notices.clear()
         await B.handle(key, "again", "Discord DM", on_notice=notice)  # nothing compacting: no notices

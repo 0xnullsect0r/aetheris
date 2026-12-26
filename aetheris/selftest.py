@@ -223,7 +223,11 @@ class SelfTest:
 
     def tool(self, name: str, **inp):
         """The brain's own path: Brain._run_tool (GROUPED translation, audit row, exceptions -> 'ERROR: ...')."""
-        return lambda: self.brain._run_tool(name, inp, KEY)
+        async def go():
+            from . import enforce
+            with enforce.turn(KEY, False):   # each probe is its own turn (enforce: per-turn foreground budget)
+                return await self.brain._run_tool(name, inp, KEY)
+        return go
 
     # ------------------------------------------------------------ groups
     async def run(self) -> list[Result]:
@@ -851,15 +855,17 @@ class SelfTest:
 
     async def unknown(self):
         await self.probe("brain", "unknown tool", self.tool("nonexistent_tool"), expect_error=True)
+        # web is always a background job (enforce): the probe checks it detaches (empty query: no network call)
+        await self.probe("web", "search(always background)", self.tool("web", action="search", query=""))
         if self.only:
             return  # a filtered run (--only) is not meant to cover every tool
         from . import brain as brain_mod
         offered = {t["name"] for t in brain_mod.TOOLS}
         tested = {r.tool for r in self.results}
-        missing = sorted(offered - tested - {"web_search"})
+        missing = sorted(offered - tested)
         self.results.append(Result("brain", "coverage", "inconsistent" if missing else "ok", 0,
                                    f"untested offered tools: {missing}" if missing else
-                                   f"all {len(offered) - 1} offered tools probed (web_search is server-side)"))
+                                   f"all {len(offered)} offered tools probed"))
 
 
 # ---------------------------------------------------------------- output

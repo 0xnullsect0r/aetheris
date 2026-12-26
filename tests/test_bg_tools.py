@@ -1,6 +1,6 @@
 """bgtools: Brain._run_tool moves a tool call still running after tools.background_after_s to a background job
 (jobs.adopt); the job row is finished and the notifier called when the task ends; never_background tools,
-SELF_JOBBED tools and workers list/hold/stop always run inline. Brain._tool is mocked; fully offline."""
+and (enforce) no tool, config value or action is exempt from the foreground cap. Brain._tool is mocked; fully offline."""
 import _setup  # noqa: F401
 
 import asyncio
@@ -114,111 +114,52 @@ def test_cancelled_background_job_is_not_notified(env):
     assert not env["notified"]
 
 
-@pytest.fixture
-def legacy(env, monkeypatch):
-    """tools.force_background off: the old exemptions (never_background, SELF_JOBBED, workers control actions)."""
-    monkeypatch.setitem(config.C["tools"], "force_background", False)
-    return env
-
-
-@pytest.mark.parametrize("name", ["memory", "notify", "job_status", "run_shell", "ssh"])
-def test_force_background_has_no_exemptions(env, name):
-    env["make"](0.4, "late result")
-
+def _bg_after(name, inp, monkeypatch=None):
     async def go():
-        out = await Brain()._run_tool(name, {}, "dm")
-        await asyncio.sleep(0.4)
+        out = await Brain()._run_tool(name, inp, "dm")
+        await asyncio.sleep(0.5)
         return out
-    assert run(go()).startswith("BACKGROUND JOB")
+    return run(go())
 
 
-def test_force_background_covers_workers_control(env):
-    env["make"](0.4, "late result")
-
-    async def go():
-        out = await Brain()._run_tool("workers", {"action": "list"}, "dm")
-        await asyncio.sleep(0.4)
-        return out
-    assert run(go()).startswith("BACKGROUND JOB")
-
-
-def test_fast_exempt_tool_still_inline(env):
-    env["make"](0.0, "quick")
-    assert run(Brain()._run_tool("memory", {}, "dm")) == "quick"
-
-
-def test_inline_cap_per_turn_backgrounds_the_rest(env, monkeypatch):
-    """After tools.max_inline_per_turn calls in one turn, the next slow call is a job at once (not after 5 s)."""
-    from aetheris.brain import TURN_KEY
-    monkeypatch.setitem(config.C["tools"], "background_after_s", 5)
-    monkeypatch.setitem(config.C["tools"], "max_inline_per_turn", 2)
-    env["make"](0.3, "slowish")
-
-    async def go():
-        b = Brain()
-        TURN_KEY.set("main")
-        b._turn_tools = {"main": 0}
-        outs = [await b._run_tool("web_fetch", {}, "main") for _ in range(3)]
-        await asyncio.sleep(0.4)
-        return outs, b._turn_tools["main"]
-    outs, n = run(go())
-    assert outs[0] == outs[1] == "slowish"
-    assert outs[2].startswith("BACKGROUND JOB") and "already ran 2 tool calls" in outs[2]
-    assert n == 3
-
-
-def test_inline_cap_not_counted_outside_a_turn(env, monkeypatch):
-    monkeypatch.setitem(config.C["tools"], "max_inline_per_turn", 1)
-    env["make"](0.0, "quick")
-
-    async def go():
-        b = Brain()
-        return [await b._run_tool("web_fetch", {}, "x") for _ in range(3)]
-    assert run(go()) == ["quick"] * 3
-
-
+# enforce (AUDIT-tools.md #1): there is no inline exemption any more. never_background, SELF_JOBBED and the
+# workers control actions used to run in the foreground for as long as they took; now every call is capped.
 @pytest.mark.parametrize("name", ["memory", "notify", "job_status"])
-def test_never_background_tools_run_inline(legacy, name):
-    env = legacy
-    env["make"](0.3, "inline result")
-    assert run(Brain()._run_tool(name, {}, "dm")) == "inline result"
+def test_never_background_tools_are_capped_too(env, name):
+    env["make"](0.4, "late result")
+    assert _bg_after(name, {}).startswith("BACKGROUND JOB")
 
 
-def test_never_background_from_config_is_honoured(legacy, monkeypatch):
-    env = legacy
+def test_never_background_from_config_is_ignored(env, monkeypatch):
     monkeypatch.setitem(config.C["tools"], "never_background", ["web_fetch"])
-    env["make"](0.3, "inline result")
-    assert run(Brain()._run_tool("web_fetch", {}, "dm")) == "inline result"
+    env["make"](0.4, "late result")
+    assert _bg_after("web_fetch", {}).startswith("BACKGROUND JOB")
 
 
 @pytest.mark.parametrize("name", sorted(SELF_JOBBED))
-def test_self_jobbed_tools_run_inline(legacy, name):
-    env = legacy
-    env["make"](0.3, "inline result")
-    assert run(Brain()._run_tool(name, {}, "dm")) == "inline result"
+def test_self_jobbed_tools_are_capped(env, name):
+    env["make"](0.4, "late result")
+    assert _bg_after(name, {}).startswith("BACKGROUND JOB")
 
 
 @pytest.mark.parametrize("action", ["list", "hold", "stop", "stop_all", "answer"])
-def test_workers_control_actions_run_inline(legacy, action):
-    env = legacy
-    env["make"](0.3, "inline result")
-    assert run(Brain()._run_tool("workers", {"action": action}, "dm")) == "inline result"
+def test_workers_control_actions_are_capped(env, action):
+    env["make"](0.4, "late result")
+    assert _bg_after("workers", {"action": action}).startswith("BACKGROUND JOB")
 
 
 def test_workers_other_action_can_go_background(env):
     env["make"](0.5)
-
-    async def go():
-        out = await Brain()._run_tool("workers", {"action": "start", "task": "x"}, "dm")
-        await asyncio.sleep(0.5)
-        return out
-    assert run(go()).startswith("BACKGROUND JOB")
+    assert _bg_after("workers", {"action": "start", "task": "x"}).startswith("BACKGROUND JOB")
 
 
-def test_background_after_zero_disables(env, monkeypatch):
-    monkeypatch.setitem(config.C["tools"], "background_after_s", 0)
-    env["make"](0.4, "inline result")
-    assert run(Brain()._run_tool("web_fetch", {}, "dm")) == "inline result"
+def test_background_after_zero_or_huge_cannot_lift_the_cap(env, monkeypatch):
+    from aetheris import enforce
+    monkeypatch.setattr(enforce, "FG_MAX_S", 0.2)
+    for v in (0, 10_000):
+        monkeypatch.setitem(config.C["tools"], "background_after_s", v)
+        env["make"](0.4, "late result")
+        assert _bg_after("web_fetch", {}).startswith("BACKGROUND JOB"), v
 
 
 def test_inline_exception_becomes_error_text(env):

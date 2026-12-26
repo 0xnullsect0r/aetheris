@@ -111,9 +111,8 @@ def test_worker_send_with_unsupported_claim_is_sent_back_once():
     u = type("U", (), {"name": "workers", "input": {"action": "send", "worker_id": "w1", "text": REAL_CLAIM}})()
     checked: set = set()
     r1 = asyncio.run(b._checked_tool(u, "main", list(REAL_EVIDENCE), checked))
-    assert r1.startswith("ERROR: not sent") and ran == []
-    r2 = asyncio.run(b._checked_tool(u, "main", list(REAL_EVIDENCE), checked))   # deliberate resend goes through
-    assert r2 == "sent to w1" and ran == [REAL_CLAIM]
+    # enforce.presend: the unsupported sentence is removed before sending (no send-back, no resend loophole)
+    assert r1 == "sent to w1" and len(ran) == 1 and "keyring is fixed" not in ran[0] and "Play Console" in ran[0]
 
 
 # ---- fix: a worker's DONE is checked against git before it is relayed

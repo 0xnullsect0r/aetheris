@@ -2027,7 +2027,11 @@ class AetherisBot(discord.Client, Sink):
     async def deliver(self, text: str, urgency: str = "normal", thread_id: int | None = None, skip_post=False,
                       view=None, attachments: list[dict] | None = None) -> list:
         """Send text written by the MAIN conversation (its notify tool, its replies to reported events) to the
-        owner, routed by availability. Everything else goes through report_to_main first. Returns sent DMs."""
+        owner, routed by availability. Everything else goes through report_to_main first. Returns sent DMs.
+        enforce: outside a live owner turn (or the bundle flush) the text goes into the ONE bundled channel instead."""
+        from . import enforce
+        if not enforce.may_deliver():
+            return enforce.bundle(text, urgency, bot=self, source=outgoing.current())
         route = av.route(urgency)
         if BUDGET_NOTICE_RX.match(text or ""):
             if db.kv_get("safe_mode_notified"):     # once per safe-mode episode (reset when a turn succeeds)

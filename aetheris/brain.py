@@ -9,13 +9,14 @@ import re
 import socket
 import subprocess
 import time
+import types
 from datetime import datetime
 from pathlib import Path
 
 from . import app_stream
 from . import availability as av
 from . import share as share_mod
-from . import config, db, devices, home, host, hygiene, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
+from . import config, db, devices, enforce, home, host, hygiene, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
 log = logging.getLogger("aetheris.brain")
@@ -131,7 +132,8 @@ here what which who whom been being has had does did doing about very really ful
 
 
 def claim_subjects(claim: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9][a-z0-9_.-]{3,}", (claim or "").lower()) if w not in _CLAIM_STOP}
+    words = (w.rstrip("._-") for w in re.findall(r"[a-z0-9][a-z0-9_.-]{3,}", (claim or "").lower()))
+    return {w for w in words if len(w) >= 4 and w not in _CLAIM_STOP}   # "deployed." is "deployed"
 
 
 def unsupported_claim(text: str, evidence: list[str]) -> str | None:
@@ -210,6 +212,8 @@ TOOLS = [
         "hold (text = status | stop [reason] | clear: the owner's Stop switch. While on, nothing starts or resumes "
         "and nothing proactive is sent; clear it ONLY when the owner says go) | stop_all (stop every running agent: "
         "text null = see which would stop; text 'confirm' after warning the owner (never bulk-stop unasked)) | "
+        "only (text = the agents the owner allows, comma-separated project names or worker ids, or 'clear': the owner's "
+        "'only these agents' rule; only the owner's own message may set it, and nothing else can start while it is set) | "
         "hosts (the worker hosts with their live agents) | move (worker_id + host: hard-stops the agent, copies its "
         "session and repo to that host and resumes the same session there; refused when the repo has uncommitted, "
         "unpushed or stashed work unless text='sync' (copies the working tree as it is); undone if it fails) | "
@@ -223,7 +227,7 @@ TOOLS = [
         "the owner's own words like 'on <host>' in text count too). Running agents are never moved by it. cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
-        "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
+        "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list", "only",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
                                                              "budget", "focus", "resume_policy",
@@ -422,7 +426,13 @@ TOOLS = [
                                      'query': {'type': 'string'}, 'item': {'type': 'string'}},
                       'required': ['action', 'paths', 'content', 'filename', 'title', 'visibility', 'password',
                                    'expires', 'slug', 'query', 'item']}},
-    {"type": "web_search_20260318", "name": "web_search", "max_uses": 3},
+    {"name": "web", "description": (
+        "Search the web or read a page. ALWAYS runs as a background job (the result is reported when it is ready; "
+        "reply meanwhile). action: search (query = what to find) | fetch (query = the URL and what to read in it)."),
+     "input_schema": {"type": "object", "additionalProperties": False,
+                      "properties": {"action": {"type": "string", "enum": ["search", "fetch"]},
+                                     "query": {"type": "string"}},
+                      "required": ["action", "query"]}},
 ]
 
 
@@ -491,6 +501,8 @@ def _g_workers(i):
                               "sync_tree": (i.get("text") or "").strip().lower() == "sync"}
     if a == "hosts":
         return "worker_hosts", {}
+    if a == "only":
+        return "agent_only", {"agents": i.get("text") or ""}
     if a == "ping":
         return "guest_ping", {"agent": i.get("project") or "", "text": i.get("text") or "",
                               "to": i.get("worker_id") or ""}
@@ -1063,6 +1075,14 @@ class Brain:
         if owner_msg and not _owner_batch and inbox.enabled():
             return await inbox.submit(self, key, text, where, on_progress, on_notice, auto_ack, images)
         app_thread = _app_thread if _owner_batch else app_stream.brain_input(key, text, where)
+        # enforce: the owner's right to be messaged directly lives exactly as long as the owner's own turn
+        with enforce.turn(key, enforce.owner_turn_of(text, where)):
+            return await self._handle_turn(key, text, where, on_progress, on_notice, auto_ack, images,
+                                           app_thread, owner_msg, _owner_batch)
+
+    async def _handle_turn(self, key, text, where, on_progress, on_notice, auto_ack, images, app_thread,
+                           owner_msg, _owner_batch) -> str:
+        from . import inbox
         if not where.startswith("background") and not (text or "").lstrip().startswith("("):
             av.owner_back(text)   # "I'm back": ends an open-ended unavailability before this turn reads <context>
         self.start_watchdog()
@@ -1440,13 +1460,18 @@ class Brain:
             if who:   # never a worker's words as a DM, not even on resend
                 db.audit("aetheris", "dm_echo_blocked", f"{key}: notify repeats {who}: {txt[:200]!r}")
                 return "ERROR: not sent. " + ECHO_NUDGE.format(who=who)
-        if txt and config.get("behaviour.fact_check", True) and txt not in checked:
-            claim = unsupported_claim(txt, evidence)
-            if claim:
-                checked.add(txt)
-                db.audit("aetheris", "fact_check_tool", f"{key}: {u.name} {claim!r} sent back")
-                return CLAIM_TOOL_NUDGE.format(claim=claim)
+        if txt:
+            # enforce.presend: fixed or dropped before it leaves, never sent back for a rewrite
+            fixed = enforce.presend(txt, evidence, where=f"{key}:{u.name}",
+                                    agents=None if u.name == "notify" else [])
+            if not fixed:
+                return "(not sent: nothing left after the pre-send check; say nothing more about it)"
+            if fixed != txt:
+                inp = dict(inp)
+                inp["text" if "text" in inp or u.name == "workers" else "message"] = fixed
+                u = types.SimpleNamespace(name=u.name, input=inp, id=getattr(u, "id", None))
         out = await self._run_tool(u.name, u.input, key)
+        enforce.note_action(u.name, inp)
         if u.name in ("workers", "self_evolve"):   # the worker this turn dealt with: promises link to it
             m = re.search(r"\b(?:started \w+|resumed existing \w+|sent to|queued: ) ?(w[0-9a-f]{4})\b", out or "")
             wid = (m.group(1) if m else None) or (inp.get("worker_id") if inp.get("action") in ("send", "start_builder")
@@ -1553,35 +1578,15 @@ class Brain:
                         msgs.append({"role": "user", "content": [{"type": "text", "text": ANSWER_NUDGE.format(
                             owner=OWNER, question=question)}]})
                         continue
-                    claim = unsupported_claim(final, evidence) if not fact_checked else None
-                    if claim and config.get("behaviour.fact_check", True) and owner_turn and (
-                            no_resend() or not config.get("brain.fact_check_resend_owner", False)):
-                        final += f"\n-# (not verified this turn: {claim[:120]})"   # labelled, no resend
-                        db.audit("aetheris", "fact_check_labelled", f"{key}: {claim!r} (owner turn, no resend)")
-                        break
-                    if claim and config.get("behaviour.fact_check", True):
-                        # fact-check, enforced: a status claim with no tool check behind it this turn goes back
-                        fact_checked = True
-                        db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back")
-                        msgs.append({"role": "user", "content": [{"type": "text", "text": fact_check_nudge(
-                            claim, background)}]})
-                        continue
-                    if fact_checked:
-                        final = after_fact_check(final, evidence, background, key)
-                    if fact_checked and final and not background and config.get("behaviour.fact_check", True) \
-                            and selfcheck.level("unchecked_claim") >= 2:
-                        left = unsupported_claim(final, evidence)
-                        if left:   # escalated: a claim still unsupported after the nudge is labelled, not hidden
-                            final += f"\n-# (not verified this turn: {left[:120]})"
-                            db.audit("aetheris", "fact_check_labelled", f"{key}: {left!r}")
                     break
                 tools_used += len(uses)
                 if em and texts and final:
                     em.message(final)   # what the owner is told before the tools run
-                if on_progress and texts and final and final not in sent:
+                shown = enforce.presend(final, evidence, where=f"{key}:progress") if texts and final else ""
+                if on_progress and shown and final not in sent:
                     sent.add(final)
                     try:
-                        await on_progress(final)
+                        await on_progress(shown)
                     except Exception:
                         log.exception("progress send failed")
                 elif on_progress and not texts and not acked and auto_ack_line(uses, auto_ack):
@@ -1625,12 +1630,14 @@ class Brain:
         # stale copies of the memories made every later turn, load, save and compaction bigger)
         turn_msg["content"] = [{"type": "text", "text": self.context_stub(where)}] + list(turn_msg["content"][1:])
         self._save(key, msgs)
+        if final and not self.failed.get(key) and final not in sent:
+            final = enforce.presend(final, evidence, where=f"{key}:reply")   # fixed or dropped, never "Done."
         if em:
-            em.end("error" if self.failed.get(key) else "done", final or ("" if sent else "Done."))
+            em.end("error" if self.failed.get(key) else "done", final)
         self._last_text[key] = "\n".join(sent | ({final} if final else set()))
         if final and final in sent:
             return ""
-        return final or "Done."
+        return final
 
     # ---------- tools ----------
     async def _run_tool(self, name: str, inp: dict, key: str) -> str:
@@ -1641,40 +1648,24 @@ class Brain:
             except Exception as e:
                 log.exception("tool %s failed", name)
                 return f"ERROR: {type(e).__name__}: {e}"
-        after = float(config.get("tools.background_after_s") or 0)
-        force = bool(config.get("tools.force_background", True))
-        never = set() if force else set(config.get("tools.never_background") or []) | SELF_JOBBED
-        # a turn that already ran max_inline_per_turn tool calls runs the rest in the background at once
-        counts = self.__dict__.setdefault("_turn_tools", {})
-        turn_key = self._tool_turn_key(key)
-        n = counts.get(turn_key, 0) + 1
-        if turn_key in counts:
-            counts[turn_key] = n
-        cap = int(config.get("tools.max_inline_per_turn") or 0)
-        over = bool(cap and after > 0 and n > cap)
+        # enforce.fg_window: at most FG_MAX_S seconds in the foreground for EVERY tool (config can only lower it),
+        # slow tools at most FG_MAX_CALLS times per turn; no never_background / SELF_JOBBED / action exemption
+        after = enforce.fg_window(name, inp)
         # every call is its own task, tracked so the owner's Stop can abort it (kill_turn), wherever it runs
         task = asyncio.ensure_future(go())
         live = self.__dict__.setdefault("tool_tasks", {}).setdefault(key, set())
         live.add(task)
         task.add_done_callback(live.discard)
-        if after <= 0 or name in never or (not force and name == "workers" and (inp or {}).get("action") in (
-                "list", "hold", "stop", "stop_all", "answer")):
-            return await task
-        if over:
-            after = 0.05   # a fast call still answers inline; anything slower is a job straight away
         # a call still running after `after` seconds goes on as a background job: the chat is never blocked for
         # minutes (the owner can be answered meanwhile; the result is reported when it finishes)
         try:
-            done, _ = await asyncio.wait({task}, timeout=after)
+            done, _ = await asyncio.wait({task}, timeout=after) if after > 0 else (set(), None)
         except asyncio.CancelledError:
             task.cancel()
             raise
         if done:
             return task.result()
         out = jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key, after=after)
-        if over:
-            out += (f"\n(system: this turn already ran {cap} tool calls in the foreground; further calls run in "
-                    f"the background. Answer {OWNER} now with what you have; results are reported when done.)")
         return out
 
     def _tool_turn_key(self, key: str) -> str:
@@ -1991,6 +1982,10 @@ class Brain:
                 since = _dt.datetime.fromisoformat(inp["since"][:10]).timestamp()
             res = await asyncio.to_thread(selfcheck.run, since, True)
             return selfcheck.report(res)
+        if name == "agent_only":
+            return enforce.set_agent_only(inp.get("agents") or "")
+        if name == "web":
+            return await web_research(inp.get("action") or "search", inp.get("query") or "")
         if name == "notify":
             img = (inp.get("image_path") or "").strip()
             if key != "main":  # only the main conversation writes to the owner: hand it over as input
@@ -1998,15 +1993,9 @@ class Brain:
                                               + (f" (with the image {img}: notify image_path)" if img else ""),
                                               inp["urgency"])
                 return "handed to the main conversation (it tells the owner in its own words)"
-            if hygiene.BACKGROUND.get() and not img:
-                # a background turn writes to the owner only through the chat-hygiene gate (one standalone message
-                # with a decision or a finished result, one summary per window)
-                sent = await self.bot.deliver_background(inp["text"], inp["urgency"], "notify (background turn)")
-                if not sent:
-                    return ("not sent: the owner is not watching and this carries no decision, question or finished "
-                            "result (or one summary already went out this window; it is held and bundled). Do not "
-                            "retry; reply NOTHING unless something needs them.")
-                return "delivered"
+            if not enforce.may_deliver():   # background turn: the one bundled channel, never a direct DM
+                enforce.bundle(inp["text"], inp["urgency"], bot=self.bot, source=f"{key}:notify")
+                return "queued for the owner's next bundled update (background turns never message directly)"
             atts = None
             if img:
                 try:
@@ -2191,6 +2180,21 @@ async def fetch_image(path: str) -> dict:
         return await asyncio.to_thread(attachments.save, data, os.path.basename(p))
     except attachments.AttachmentError as e:
         raise ValueError(str(e))
+
+
+async def web_research(action: str, query: str) -> str:
+    """The web tool's body (always a background job, enforce.ALWAYS_BACKGROUND): on the subscription a one-shot
+    Claude Code call with WebSearch/WebFetch, else an API call with the server-side web search."""
+    if not query.strip():
+        return "ERROR: web needs a query"
+    ask = (f"{'Search the web for' if action == 'search' else 'Fetch and read'}: {query}\n"
+           "Answer in under 200 words with the source URLs. Only facts the pages state.")
+    from . import sub_brain
+    if sub_brain.enabled():
+        return await sub_brain.quick(ask, model=config.SMALL_MODEL, timeout=180, web=True)
+    resp = await llm.create(model=config.SMALL_MODEL, max_tokens=1500, messages=[{"role": "user", "content": ask}],
+                            tools=[{"type": "web_search_20260318", "name": "web_search", "max_uses": 3}])
+    return "\n".join(b.text for b in resp.content if getattr(b, "type", "") == "text").strip() or "(no result)"
 
 
 def _bg(inp: dict, key: str):

@@ -9,6 +9,8 @@ import _setup  # noqa: E402,F401
 
 from aetheris import selftest  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 
 def test_offline_selftest_has_no_errors():
     st = selftest.SelfTest(live=False)

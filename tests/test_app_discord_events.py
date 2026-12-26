@@ -13,6 +13,8 @@ from aetheris import app_stream, config, db  # noqa: E402
 from aetheris.app_hub import hub  # noqa: E402
 from test_paused_projects import make, run  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 
 def test_owner_thread_message_to_worker_is_shown_once_as_discord():
     config.APP_TOKEN = "tok"

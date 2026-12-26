@@ -60,6 +60,11 @@ def install_guard(bot) -> None:
                 db.audit("guard", "dm_blocked", f"src={src} dest={dest} :: {text}"[:1500])
                 log.warning("BLOCKED owner-DM message from non-main source %s: %.120s", src, text)
                 raise SendBlocked(f"only the main conversation may write to the owner DM (source {src})")
+            if gid is None and src.startswith("main:deliver"):
+                from . import enforce
+                if not enforce.may_deliver():   # backstop: deliver() outside an owner turn / the bundle flush
+                    db.audit("guard", "dm_blocked", f"background deliver src={src} :: {text}"[:1500])
+                    raise SendBlocked("background turns reach the owner only through the bundled channel")
             db.audit("discord", "discord_out", f"src={src} dest={dest} :: {text}"[:1500])
         if route.method != "GET":
             gid = None

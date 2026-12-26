@@ -13,6 +13,8 @@ import _setup  # noqa: E402,F401
 
 from aetheris import availability as av, bot as bot_mod, brain as brain_mod, db  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 JOIN_OR_FOOTER = re.compile(r"📞|join\s*<#\d+>|join the voice|<t:\d+(:\w)?>|^-#\s*─", re.M | re.I)
 
 

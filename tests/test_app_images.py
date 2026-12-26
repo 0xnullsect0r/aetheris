@@ -19,6 +19,8 @@ from aetheris.brain import brain  # noqa: E402
 from aetheris.workers import manager  # noqa: E402
 from test_app_api import APP, WRK, H, FakeBot, add_worker, fresh, with_client  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 NS = types.SimpleNamespace
 
 

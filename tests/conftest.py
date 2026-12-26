@@ -13,3 +13,19 @@ def pytest_collection_finish(session):
                      and not Path(m.__file__).resolve().is_relative_to(_setup.ROOT))
     if foreign:
         raise SystemExit(f"aetheris modules imported from outside {_setup.ROOT}: {foreign}")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _delivery_mechanics_owner_turn(request):
+    """Test files that exercise bot.deliver's own mechanics (routing, chunking, dedupe, app/DM split, retries) set
+    DELIVERY_MECHANICS = True and run inside an owner turn, as real deliveries do (an owner turn or
+    enforce.flush). The gate itself (background -> bundle) is proven in test_enforce.py / test_owner_dm_guard.py."""
+    if not getattr(request.module, "DELIVERY_MECHANICS", False):
+        yield
+        return
+    from aetheris import enforce
+    with enforce.turn("main", True):
+        yield

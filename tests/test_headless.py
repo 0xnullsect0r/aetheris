@@ -15,6 +15,8 @@ from aetheris.app_hub import hub  # noqa: E402
 from aetheris.brain import brain  # noqa: E402
 from aetheris.headless import HeadlessBot  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 NS = types.SimpleNamespace
 H = {"Authorization": "Bearer head-token"}
 
@@ -84,7 +86,8 @@ def test_headless_boot_message_and_delivery():
             evs = (await (await c.get("/app/v1/threads/main/events", headers=H)).json())["events"]
             assert [e["kind"] for e in evs] == ["message", "turn_start", "message", "turn_end"]
             assert evs[0]["data"]["client_id"] == "c-9"
-            assert evs[2]["data"] == {"role": "assistant", "text": "Hello Alex, all quiet.", "source": "aetheris"}
+            # enforce.presend: a reply never starts with the owner's name
+            assert evs[2]["data"] == {"role": "assistant", "text": "All quiet.", "source": "aetheris"}
             assert b.busy()["messages"] == 0
             # a worker event goes through the main conversation and is delivered to the app
             await b.report_to_main("the TestProject builder (w0001) finished: tests pass", "normal")

@@ -15,6 +15,8 @@ import discord  # noqa: E402
 
 from aetheris import availability as av, bot as bot_mod, brain as brain_mod, config, db, proactive, threads  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 _get = config.get
 
 

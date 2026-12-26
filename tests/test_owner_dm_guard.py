@@ -15,7 +15,7 @@ import _setup  # noqa: E402,F401
 import discord  # noqa: E402
 from discord.http import Route  # noqa: E402
 
-from aetheris import bot as bot_mod, db, guard, outgoing, threads  # noqa: E402
+from aetheris import bot as bot_mod, db, enforce, guard, outgoing, threads  # noqa: E402
 from aetheris.brain import brain  # noqa: E402
 from test_questions import Thread, add_question, drive, setup_bot, worker  # noqa: E402
 from test_typing import patched  # noqa: E402
@@ -58,9 +58,13 @@ def test_non_main_paths_never_write_to_the_owner_dm():
                               "conv_key": "main", "created": 0, "finished": 1})
         await b.report_to_main("the proactive audit raised: host down", "urgent")
 
+    db.kv_set(enforce.BUNDLE_KV, [])
     with patched(*p, (bot_mod.jobs, "summary", lambda r: "job j1 done")):
         drive(b, every_path())
-    assert owner.sent, "the main conversation's reply should have reached the DM"
+        # enforce: background paths never write directly; their output waits in the ONE bundled channel
+        assert owner.sent == [], owner.sent
+        drive(b, enforce.flush(b, force=True))
+    assert owner.sent, "the main conversation's reply should have reached the DM (bundled)"
     bad = [(s, t) for s, t in owner.sent if not outgoing.is_main(s)]
     assert not bad, f"non-main source wrote to the owner DM: {bad}"
     assert all(s == "main:deliver" for s, _ in owner.sent)
@@ -80,7 +84,10 @@ def test_thread_conversation_notify_goes_through_main():
     with patched(*p):
         out = asyncio.run(brain._tool("notify", {"text": "deploy done", "urgency": "normal"}, "thread:42"))
         assert owner.sent == [] and "main conversation" in out and "deploy done" in reported[0]
-        asyncio.run(brain._tool("notify", {"text": "from main", "urgency": "normal"}, "main"))
+        async def owner_turn():
+            with enforce.turn("main", True):   # notify from the owner's own turn: direct
+                await brain._tool("notify", {"text": "from main, the deploy is live", "urgency": "normal"}, "main")
+        asyncio.run(owner_turn())
     assert [s for s, _ in owner.sent] == ["main:deliver"]
 
 
@@ -139,13 +146,20 @@ def test_http_guard_blocks_non_main_dm_and_audits_every_message():
         except guard.SendBlocked:
             pass
         with outgoing.source("main:deliver"):
-            assert await c.http.request(post(33), json={"content": "from main"}) == {"ok": True}
+            try:   # enforce backstop: main:deliver outside an owner turn / the bundle flush is refused too
+                await c.http.request(post(33), json={"content": "background deliver"})
+                raise AssertionError("background deliver reached the DM")
+            except guard.SendBlocked:
+                pass
+            with enforce.turn("main", True):
+                assert await c.http.request(post(33), json={"content": "from main"}) == {"ok": True}
         assert await c.http.request(post(11), json={"content": "thread text"}) == {"ok": True}
     try:
         asyncio.run(go())
     finally:
         cfg.DISCORD_GUILD_ID = orig
-    blocked = db.one("SELECT detail FROM audit WHERE action='dm_blocked' ORDER BY id DESC LIMIT 1")
+    blocked = db.one("SELECT detail FROM audit WHERE action='dm_blocked' AND detail LIKE '%worker_path%' "
+                     "ORDER BY id DESC LIMIT 1")
     assert "worker_path" in blocked["detail"] and "raw worker text" in blocked["detail"]
     outs = [r["detail"] for r in db.q("SELECT detail FROM audit WHERE action='discord_out' ORDER BY id DESC LIMIT 2")]
     assert any(d.startswith("src=main:deliver dest=dm") and "from main" in d for d in outs)
@@ -163,8 +177,8 @@ DM_ALLOWED = {
     "recover_unanswered": "reads DM history only",
 }
 DELIVER_CALLERS = {"_main_reports", "_tick", "tick", "_tool",  # main-conversation output only, plus:
-                   "retry_undelivered",
-                   "deliver_background", "flush_held_summaries"}  # background output through aetheris.hygiene  # the owner asked: agents' notes the brain could not report (safe mode)
+                   "flush",  # enforce.flush: the ONE bundled channel for every background message
+                   "retry_undelivered"}  # the owner asked: agents' notes the brain could not report (safe mode)
 #                                          are relayed without it, clearly labelled as such, never in its voice
 
 

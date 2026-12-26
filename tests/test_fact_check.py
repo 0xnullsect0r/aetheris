@@ -1,5 +1,5 @@
 """Offline tests: the fact-check rule. The prompt carries the hard rule; a reply asserting live state with no tool
-run in the turn is sent back once to be verified (and audited)."""
+run in the turn loses that sentence before it is sent (enforce.presend; audited), never a rewrite round trip."""
 import asyncio
 import os
 import sys
@@ -33,31 +33,42 @@ def _resp(text, tool=False):
     return types.SimpleNamespace(content=blocks, stop_reason="tool_use" if tool else "end_turn")
 
 
-def test_unchecked_claim_sent_back_once_then_answer_from_tools(monkeypatch):
-    # owner turns label instead of resending by default (test_responsiveness.py); the resend mode is opt-in
-    from aetheris import config
-    monkeypatch.setitem(config.C, "brain", {**config.C["brain"], "fact_check_resend_owner": True})
-    calls = []
-    script = [_resp("INIS is running again."), _resp("Checking.", tool=True), _resp("Checked: INIS is idle.")]
-
+def _brain(script, calls):
     async def create(**kw):
         calls.append([m for m in kw["messages"]])
         return script[len(calls) - 1]
 
     async def tool(name, inp, key):
         return "w1 idle"
-    orig = llm.create
-    llm.create = create
     b = brain_mod.Brain.__new__(brain_mod.Brain)
     brain_mod.Brain.__init__(b)
     b._run_tool = tool
     b._load = lambda key: []
     b._save = lambda key, msgs: None
-    b.context_block = lambda where, **k: "<context/>"
+    b.context_block = lambda where: "<context/>"
+    return b, create
+
+
+def test_unchecked_claim_dropped_silently_no_rewrite_loop():
+    # enforce.presend replaced the send-back loop: an unsupported status claim is removed before sending,
+    # with no extra model round trip, and a reply that is nothing but the claim is not sent at all
+    calls = []
+    b, create = _brain([_resp("INIS is running again.")], calls)
+    orig, llm.create = llm.create, create
     try:
         out = asyncio.run(b._turn("main", "is INIS running?", "Discord DM", None))
     finally:
         llm.create = orig
-    assert "Checked: INIS is idle." in out and len(calls) == 3
-    assert "fact-check" in calls[1][-1]["content"][0]["text"]
-    assert db.one("SELECT 1 FROM audit WHERE action='fact_check'")
+    assert out == "" and len(calls) == 1
+    assert db.one("SELECT 1 FROM audit WHERE action='presend_claims_removed'")
+
+
+def test_unchecked_sentence_removed_rest_kept():
+    calls = []
+    b, create = _brain([_resp("I looked into the logs for you. The fix is deployed.")], calls)
+    orig, llm.create = llm.create, create
+    try:
+        out = asyncio.run(b._turn("main", "what about the fix", "Discord DM", None))
+    finally:
+        llm.create = orig
+    assert out == "I looked into the logs for you." and len(calls) == 1

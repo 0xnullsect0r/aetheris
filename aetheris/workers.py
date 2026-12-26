@@ -618,6 +618,9 @@ class Worker:
             return
         if is_archived(self.project):     # second gate: nothing starts an archived project's agent
             raise Archived(f"{self.project} is archived: its agent can't run until the project is restored")
+        if not (self.proc and self.proc.returncode is None):
+            from . import enforce
+            enforce.check_agent_start(self.project, self.id)   # the owner's "only these agents" rule
         from . import placement
         if placement.moving(self.id):     # its session and repo are being copied: no start on either host
             raise RuntimeError(f"{self.id} is being moved to {placement.moving(self.id)}; try again in a minute")
@@ -1685,6 +1688,8 @@ class Manager:
     def create(self, project: str, cwd: str, kind: str, thread_id: int, task: str,
                extra_dirs: list[str] | None = None, host: str | None = None) -> Worker:
         """host: placement host id (aetheris.placement.choose; None = the default host); cwd is a path there."""
+        from . import enforce
+        enforce.check_agent_start(project)   # the owner's "only these agents" rule: no new agent outside it
         wid = "w" + secrets.token_hex(2)
         if host:
             from . import placement

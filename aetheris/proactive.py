@@ -1440,7 +1440,8 @@ async def tick(bot, use_llm: bool = True) -> Audit:
         if last.get("text") != digest or time.time() - last.get("ts", 0) > DIGEST_REPEAT_S:
             sent = await bot.deliver_background(digest, "normal", "proactive loop") or []   # aetheris.hygiene
             ids = [str(getattr(m, "id", "")) for m in sent if getattr(m, "id", None)]
-            to_app = any(getattr(m, "app_event", None) is not None or type(m).__name__ == "AppSent" for m in sent)
+            to_app = any(getattr(m, "app_event", None) is not None or type(m).__name__ in ("AppSent", "Bundled")
+                         for m in sent)
             if ids or to_app:  # a confirmed Discord message or app delivery counts as sent (else retried next tick)
                 db.kv_set("proactive_last_digest", {"text": digest, "ts": time.time()})
             note += f"; digest {'delivered, discord ids ' + ','.join(ids) if ids else 'NOT delivered (no message id)'}"
