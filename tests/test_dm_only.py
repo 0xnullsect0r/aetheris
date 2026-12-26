@@ -9,6 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 from aetheris import availability as av, bot as bot_mod, config, db  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 
 class Owner:
     def __init__(self, fail=0):

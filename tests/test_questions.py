@@ -15,6 +15,8 @@ from aetheris.brain import brain  # noqa: E402
 from aetheris.workers import manager  # noqa: E402
 from test_typing import make_bot, patched  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 _ids = iter(range(10_000, 99_999))
 
 

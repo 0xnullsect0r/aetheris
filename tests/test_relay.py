@@ -12,6 +12,8 @@ from aetheris import bot as bot_mod, relay  # noqa: E402
 from aetheris.workers import manager  # noqa: E402
 from test_typing import make_bot, patched  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 RAW = ("❓ **[shopsite] Pending question for Pat:**\n"
        "Should I migrate the listings DB tonight?\n\n"
        "**Options:**\n- Tonight\n- Weekend\n"

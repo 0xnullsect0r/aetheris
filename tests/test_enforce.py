@@ -141,7 +141,7 @@ def test_owner_turn_of_classifies_system_input_as_background():
 def test_bundle_is_one_standalone_message_with_gap():
     _reset_bundle()
     bot = FakeBot()
-    enforce.bundle("Ari, the photo library backup finished at 03:10.", "normal")
+    enforce.bundle(f"{config.OWNER}, the photo library backup finished at 03:10.", "normal")
     enforce.bundle("Done.", "normal")                     # bare: dropped
     enforce.bundle("The photo library backup finished at 03:10.", "normal")   # same after the name fix: deduped
     enforce.bundle("The weekly usage is at 40 percent of the cap.", "normal")

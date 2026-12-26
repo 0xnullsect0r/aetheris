@@ -12,6 +12,8 @@ import _setup  # noqa: E402,F401
 
 from aetheris import availability as av, bot as bot_mod, db  # noqa: E402
 
+DELIVERY_MECHANICS = True   # runs inside an owner turn (conftest); the gate itself: test_enforce.py
+
 BUDGET = "My API budget is spent (monthly cap $70 reached). I'm in safe mode: I can still relay to workers."
 
 
