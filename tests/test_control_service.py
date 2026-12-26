@@ -345,6 +345,87 @@ def test_http_routes_auth_and_shapes():
     run(go())
 
 
+# ---------------------------------------------------------------- Dec 26: Stop said it failed when it hadn't
+def test_hold_write_slower_than_the_budget_is_read_back_not_reported_failed(monkeypatch):
+    """The brain held SQLite's write lock: the hold write outlived the timeout but landed. The answer must say
+    what is in the DB ("Hold set."), not "Couldn't set the hold"."""
+    import time as _t
+    monkeypatch.setattr(cs, "HOLD_DB_BUDGET", 0.2)
+    ctl = FakeControl("dead")
+    real = ctl._set_hold_sync
+
+    def slow(by, reason):
+        r = real(by, reason)
+        _t.sleep(0.5)          # landed, but the call returns late (lock wait, slow disk)
+        return r
+    ctl._set_hold_sync = slow
+    r = run(ctl.stop_aetheris("frozen"))
+    assert r["hold"] and r["hold"]["active"]
+    assert "Hold set." in r["text"] and "Couldn't set" not in r["text"]
+
+
+def test_hold_write_still_queued_says_so(monkeypatch):
+    import time as _t
+    monkeypatch.setattr(cs, "HOLD_DB_BUDGET", 0.2)
+    ctl = FakeControl("dead")
+    real = ctl._set_hold_sync
+    ctl._set_hold_sync = lambda by, reason: (_t.sleep(0.6), real(by, reason))[1]
+    r = run(ctl.stop_aetheris("frozen"))
+    assert r["hold"] is None and "still queued" in r["text"]
+
+
+def test_stop_right_after_a_watchdog_restart_says_so_honestly():
+    ctl = FakeControl("dead")
+    ctl.last_restart = ctl.clock.t - 5
+    r = run(ctl.stop_aetheris())
+    assert r["restarted"] and "already restarted" in r["text"] and "restarted hard" not in r["text"]
+
+
+def test_control_state_falls_back_to_the_db_when_the_brain_is_wedged():
+    """GET control (what makes the app show its Stop buttons) answers while the brain doesn't."""
+    hold.set_hold("owner", "pressed", until_owner=True)
+    db.ex("INSERT INTO workers(id, project, status, created) VALUES('w1','p','running',1)")
+    ctl = FakeControl("dead")
+    d = run(ctl.control_state())
+    assert d["brain_unreachable"] and d["hold"]["active"] and d["hold"]["reason"] == "pressed"
+    assert d["agents"]["live"] == 1 and d["main"]["busy"] is False
+    d = run(FakeControl("ok").control_state())
+    assert d.get("control_service") and not d.get("brain_unreachable")
+
+
+def test_http_get_control_route():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def go():
+        client = TestClient(TestServer(cs.make_app(FakeControl("dead"))))
+        await client.start_server()
+        try:
+            r = await client.get("/app/v1/control")
+            assert r.status == 401
+            r = await client.get("/app/v1/control", headers={"Authorization": "Bearer app-secret"})
+            d = await r.json()
+            assert r.status == 200 and d["brain_unreachable"] and "hold" in d
+        finally:
+            await client.close()
+    run(go())
+
+
+def test_cli_out_of_band_stop_and_stop_agents():
+    rc, r = run(cs.cli(["stop"], FakeControl("dead")))
+    assert rc == 0 and r["path"] == "forced" and hold.brain_stopped()
+    ctl = FakeControl("dead")
+    ctl.scan_before = [{"label": "ws", "procs": [{"wid": "w1"}, {"wid": "w2"}, {"wid": "w3"}], "units": []}]
+    ctl.scan_after = [{"label": "ws", "procs": [], "units": []}]
+    rc, r = run(cs.cli(["stop-agents"], ctl))
+    assert rc == 1 and "--yes" in r["text"]
+    rc, r = run(cs.cli(["stop-agents", "--yes"], ctl))
+    assert rc == 0 and r["ok"] and "0 left" in r["text"]
+    rc, r = run(cs.cli(["status"], FakeControl("dead")))
+    assert rc == 0 and "NOT answering" in r["text"] and "hold on" in r["text"]
+    rc, r = run(cs.cli(["bogus"], FakeControl("ok")))
+    assert rc == 2 and "usage" in r["text"]
+
+
 def test_brain_url_uses_loopback_for_wildcard_hosts(monkeypatch):
     monkeypatch.setattr(config, "API_HOST", "0.0.0.0")
     assert cs.brain_url() == f"http://127.0.0.1:{config.API_PORT}"
