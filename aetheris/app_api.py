@@ -49,9 +49,21 @@ async def body(req: web.Request) -> dict | None:
 
 
 # ---------------------------------------------------------------- views
+_SNAP: dict | None = None   # {canonical project: [worker rows]} while thread_list builds one answer
+
+
+def _rows_by_project() -> dict:
+    out: dict = {}
+    for r in db.q("SELECT * FROM workers ORDER BY created"):
+        out.setdefault(threads.canonical(r["project"]), []).append(r)
+    return out
+
+
 def _worker_rows(project: str) -> list:
     key = threads.canonical(project)
-    return [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
+    if _SNAP is not None:
+        return list(_SNAP.get(key, ()))
+    return _rows_by_project().get(key, [])
 
 
 def project_worker(project: str):
@@ -185,15 +197,26 @@ def thread_obj(thread: str, pending: dict | None = None) -> dict:
 
 
 def thread_list() -> list[dict]:
-    pending = _pending_by_project()
-    projects = [thread_obj("project:" + p, pending) for p in known_projects()]
+    """Every thread for the app. Synchronous on the event loop, so it reads the workers table once (one snapshot
+    for the whole answer) instead of once per lookup: it was projects x 4 x workers SQL reads (73k for 91 projects
+    and 196 workers), seconds of a frozen loop per call, and every client refetches on each threads_changed."""
+    global _SNAP
+    _SNAP = _rows_by_project()
+    try:
+        pending = _pending_by_project()
+        projects = [thread_obj("project:" + p, pending) for p in known_projects()]
+        act: dict = {}
 
-    def activity(t):
-        w = project_worker(t["project"])
-        return max(hub.last_ts(t["id"]), (getattr(w, "last_activity", 0) or 0) if w else 0)
-    projects.sort(key=activity, reverse=True)
-    projects.sort(key=lambda t: t["archived"])   # stable: archived ones after the rest, each by activity
-    return [thread_obj("main", pending)] + projects
+        def activity(t):
+            if t["id"] not in act:
+                w = project_worker(t["project"])
+                act[t["id"]] = max(hub.last_ts(t["id"]), (getattr(w, "last_activity", 0) or 0) if w else 0)
+            return act[t["id"]]
+        projects.sort(key=activity, reverse=True)
+        projects.sort(key=lambda t: t["archived"])   # stable: archived ones after the rest, each by activity
+        return [thread_obj("main", pending)] + projects
+    finally:
+        _SNAP = None
 
 
 # ---------------------------------------------------------------- actions

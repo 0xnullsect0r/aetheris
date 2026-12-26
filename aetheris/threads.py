@@ -32,9 +32,26 @@ TITLES = {str(f["key"]): str(f["title"]) for f in (config.get("threads.families"
           if isinstance(f, dict) and f.get("key") and f.get("title")}
 
 
+_ALIASES: list = [0.0, {}]   # [read at, kv 'project_aliases']: canonical() runs thousands of times per app list
+
+
+def aliases() -> dict:
+    """kv 'project_aliases', re-read at most every second (db.kv_set of the key drops it at once). Uncached, every
+    canonical() was a SQL read + JSON parse: the app's thread list did ~73k of them (live 12-26: the brain's event
+    loop at 100% CPU for minutes until the control service's watchdog SIGKILLed it, three times in six minutes)."""
+    now = time.monotonic()
+    if now - _ALIASES[0] > 1.0:
+        _ALIASES[:] = [now, db.kv_get("project_aliases", {}) or {}]
+    return _ALIASES[1]
+
+
+def drop_alias_cache() -> None:
+    _ALIASES[0] = 0.0
+
+
 def canonical(project: str) -> str:
     p = (project or "").strip().lower()
-    al = db.kv_get("project_aliases", {}) or {}
+    al = aliases()
     if p in al:
         return al[p]
     for rx, key in FAMILIES:

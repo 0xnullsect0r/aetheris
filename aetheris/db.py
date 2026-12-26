@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS app_events (
 );  -- the app's persisted events (app_hub.py); pruned after app.retention_days
 CREATE INDEX IF NOT EXISTS ix_app_events_thread ON app_events(thread, id);
 CREATE INDEX IF NOT EXISTS ix_app_events_ts ON app_events(ts);
+CREATE INDEX IF NOT EXISTS ix_app_events_thread_ts ON app_events(thread, ts);  -- last_ts / last_message per thread (the app list)
 CREATE TABLE IF NOT EXISTS groups (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL, updated REAL, archived REAL
 );  -- guest groups (groups.py): the web app's snapshot (agents, rules, members, tokens, permissions); archived =
@@ -150,6 +151,9 @@ def kv_get(k: str, default=None):
 
 
 def kv_set(k: str, v) -> None:
+    if k == "project_aliases":   # threads.aliases() caches it for a second
+        from . import threads
+        threads.drop_alias_cache()
     ex("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, json.dumps(v))
 
 
