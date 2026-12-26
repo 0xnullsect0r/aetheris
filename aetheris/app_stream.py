@@ -156,9 +156,9 @@ def tool_result(thread: str, turn: str | None, call_id: str, output: str, is_err
 
 # ---------------------------------------------------------------- brain
 class BrainTurn:
-    """One brain turn in its app thread. background=True (event briefs, the proactive loop, welcome-back): the
-    input is shown as a system message and the reply is not a message here (what reaches the owner goes through
-    deliver(), which emits it with its urgency)."""
+    """One brain turn in its app thread. background=True (event briefs, the proactive loop, welcome-back): nothing
+    of the turn reaches the app thread (no turn row, tools or "Worked for"); what reaches the owner goes through
+    deliver(), which emits it with its urgency."""
 
     def __init__(self, key: str, thread: str, background: bool):
         self.key, self.thread, self.background = key, thread, background
@@ -173,7 +173,15 @@ class BrainTurn:
         self.said: set[str] = set()
         self.ended = False
         self._gate = DeltaGate()
-        emit(thread, "turn_start", {"actor": "aetheris", "label": config.NAME}, self.turn)
+        self._emit(thread, "turn_start", {"actor": "aetheris", "label": config.NAME}, self.turn)
+
+    def _emit(self, *a, **k) -> None:
+        if not self.background:
+            emit(*a, **k)
+
+    def _tool_result(self, *a, **k) -> None:
+        if not self.background:
+            tool_result(*a, **k)
 
     # raw stream events (llm._call on_event)
     def on_stream(self, ev) -> None:
@@ -184,17 +192,17 @@ class BrainTurn:
         elif t == "content_block_delta":
             d = ev.delta
             if d.type == "thinking_delta":
-                emit(self.thread, "thinking_delta", {"block": self.base + ev.index, "text": d.thinking}, self.turn)
+                self._emit(self.thread, "thinking_delta", {"block": self.base + ev.index, "text": d.thinking}, self.turn)
             elif d.type == "text_delta":
                 if self.background:   # a background draft never streams into the chat (aetheris.hygiene)
                     return
                 out = self._gate.feed(self.base + ev.index, d.text)
                 if out:
-                    emit(self.thread, "text_delta", {"block": self.base + ev.index, "text": out}, self.turn)
+                    self._emit(self.thread, "text_delta", {"block": self.base + ev.index, "text": out}, self.turn)
         elif t == "content_block_stop":
             rest = self._gate.stop(self.base + getattr(ev, "index", 0))
             if rest and not self.background:
-                emit(self.thread, "text_delta", {"block": self.base + getattr(ev, "index", 0), "text": rest},
+                self._emit(self.thread, "text_delta", {"block": self.base + getattr(ev, "index", 0), "text": rest},
                      self.turn)
             t0 = self._think_t0.pop(getattr(ev, "index", -1), None)
             if t0 is not None:
@@ -213,7 +221,7 @@ class BrainTurn:
                 secs = round(self._think_s.get(i, 0.0), 2)
                 self.thinking_s += secs
                 if (b.thinking or "").strip():
-                    emit(self.thread, "thinking", {"block": self.base + i, "text": b.thinking, "seconds": secs},
+                    self._emit(self.thread, "thinking", {"block": self.base + i, "text": b.thinking, "seconds": secs},
                          self.turn)
             elif bt in ("tool_use", "server_tool_use"):
                 inp = dict(getattr(b, "input", None) or {})
@@ -223,11 +231,11 @@ class BrainTurn:
                 else:
                     self.tools += 1
                 data, _ = cut(inp)
-                emit(self.thread, "tool_call", {"call_id": b.id, "name": b.name, "input": data, "kind": kind,
+                self._emit(self.thread, "tool_call", {"call_id": b.id, "name": b.name, "input": data, "kind": kind,
                                                 "summary": _b.describe_tool(b.name, inp), "parent": None}, self.turn)
             elif bt.endswith("_tool_result") and getattr(b, "tool_use_id", None):
                 content = getattr(b, "content", None)
-                tool_result(self.thread, self.turn, b.tool_use_id, _web_results(content),
+                self._tool_result(self.thread, self.turn, b.tool_use_id, _web_results(content),
                             not isinstance(content, list))
         self.base += len(resp.content)
         self._think_t0.clear()
@@ -237,11 +245,11 @@ class BrainTurn:
         if self.background or not (text or "").strip() or text in self.said or is_placeholder(text):
             return
         self.said.add(text)
-        emit(self.thread, "message", {"role": "assistant", "text": text, "source": "aetheris"}, self.turn)
+        self._emit(self.thread, "message", {"role": "assistant", "text": text, "source": "aetheris"}, self.turn)
 
     def results(self, uses, results) -> None:
         for u, r in zip(uses, results):
-            tool_result(self.thread, self.turn, u.id, r, (r or "").startswith("ERROR"))
+            self._tool_result(self.thread, self.turn, u.id, r, (r or "").startswith("ERROR"))
 
     def end(self, status: str, final: str | None = None) -> None:
         if self.ended:
@@ -249,7 +257,7 @@ class BrainTurn:
         self.ended = True
         if final:
             self.message(final)
-        emit(self.thread, "turn_end", {"seconds": round(time.time() - self.t0, 2),
+        self._emit(self.thread, "turn_end", {"seconds": round(time.time() - self.t0, 2),
                                        "thinking_seconds": round(self.thinking_s, 2), "tool_calls": self.tools,
                                        "bash_calls": self.bash, "status": status, "cost_usd": round(self.cost, 6)},
              self.turn)
@@ -264,8 +272,8 @@ def brain_input(key: str, text: str, where: str) -> str | None:
     thread = thread_for_key(key)
     if not thread:
         return None
-    if where.startswith("background"):   # a background turn's input: the activity feed, not the chat
-        emit(thread, "notice", {"text": text, "level": "info", "source": "activity", "kind": "background_turn"})
+    if where.startswith("background") or (text or "").lstrip().startswith("(system:"):
+        pass   # an injected input (worker events, proactive tick, job report): never shown in the app
     elif o not in ("app", "silent"):
         emit(thread, "message", {"role": "user", "text": text, "source": o or "discord"})
     return thread

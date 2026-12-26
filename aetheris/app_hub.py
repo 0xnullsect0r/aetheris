@@ -27,6 +27,71 @@ REPLAY_MAX = 2000            # SSE replay: more than this since the client's id 
 SUB_QUEUE = 2000             # events buffered per subscriber before it is dropped as too slow
 PRUNE_EVERY = 3600           # seconds between retention prunes
 LIVE_KINDS = frozenset({"thinking_delta", "text_delta", "threads_changed"})
+
+# ---- internal turns never render as chat (the owner had to dig through them, 2026-12-26) ----
+# What the brain is fed by itself (worker-event briefs, proactive ticks, background-job reports, the other lane's
+# notes, background turns' activity) is stored with kind "internal:<kind>" and left out of every read and the live
+# stream. Reversible: strip the prefix to show them again.
+INTERNAL_PREFIX = "internal:"
+INTERNAL_RX = re.compile(r"^\s*(?:\(system:|<other-lane>|[-•*\s]*background job finished:|Background job j\w+ done)",
+                         re.I)
+_VISIBLE = f"kind NOT LIKE '{INTERNAL_PREFIX}%'"
+
+
+def is_internal(kind: str, data: dict | None) -> bool:
+    """An injected/system input or a background turn's activity, by its markers."""
+    d = data or {}
+    if kind.startswith(INTERNAL_PREFIX):
+        return True
+    if d.get("internal"):
+        return True
+    if kind == "message" and d.get("role") == "system":
+        return True
+    if kind == "notice" and d.get("kind") == "background_turn":
+        return True
+    text = str(d.get("text") or "")
+    if kind in ("message", "notice") and d.get("role") != "assistant" and INTERNAL_RX.search(text):
+        return True
+    if kind == "notice":   # e.g. "While you were away:\n• background job finished: ...": every item is internal
+        items = [ln for ln in text.splitlines() if ln.strip() and not ln.strip().endswith(":")]
+        return bool(items) and all(INTERNAL_RX.search(ln) for ln in items)
+    return False
+
+
+def hide_internal_history() -> int:
+    """Once per start (idempotent): tag stored internal rows, and the turn events of background turns (a turn whose
+    start follows a background input within 3 s and that has no message of its own), as internal. -> rows tagged."""
+    n = 0
+    try:
+        rows = db.q(f"SELECT id, kind, data FROM app_events WHERE {_VISIBLE} AND kind IN ('message', 'notice') "
+                    "AND (data LIKE '%(system:%' OR data LIKE '%\"role\":\"system\"%' OR data LIKE '%background_turn%' "
+                    "OR data LIKE '%<other-lane>%' OR data LIKE '%ackground job%')")
+        marks = []
+        for r in rows:
+            try:
+                d = json.loads(r["data"] or "{}")
+            except ValueError:
+                continue
+            if is_internal(r["kind"], d):
+                marks.append(r["id"])
+        for i in marks:
+            db.ex(f"UPDATE app_events SET kind='{INTERNAL_PREFIX}' || kind WHERE id=? AND {_VISIBLE}", i)
+        n += len(marks)
+        # background turns: turn_start within 3 s after an internal input, and no message/question in that turn
+        turns = db.q(f"""SELECT DISTINCT t.turn, t.thread FROM app_events t JOIN app_events i
+            ON i.thread = t.thread AND i.kind LIKE '{INTERNAL_PREFIX}%' AND t.ts BETWEEN i.ts AND i.ts + 3
+            WHERE t.kind = 'turn_start' AND t.turn IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM app_events m WHERE m.turn = t.turn AND m.thread = t.thread
+              AND m.kind IN ('message', 'question'))""")
+        for r in turns:
+            db.ex(f"UPDATE app_events SET kind='{INTERNAL_PREFIX}' || kind WHERE thread=? AND turn=? AND {_VISIBLE}",
+                  r["thread"], r["turn"])
+        n += len(turns)
+        if n:
+            log.info("app history: %d internal rows/turns hidden", n)
+    except Exception:
+        log.exception("hiding internal app history failed")
+    return n
 CUT_MARK = "\n…[cut]"
 
 # Who wrote the input that is about to reach a brain turn or a worker: "discord", "voice", "app" (already echoed
@@ -134,6 +199,11 @@ class Hub:
             if guest_view:
                 from . import groups
                 groups.annotate(thread, kind, payload)   # guest-turn tag, addresses a message names (pings)
+            if is_internal(kind, payload):
+                if persist:   # kept for the record, never shown or streamed
+                    db.ex("INSERT INTO app_events(ts,thread,kind,turn,data) VALUES(?,?,?,?,?)", time.time(), thread,
+                          INTERNAL_PREFIX + kind, turn, json.dumps(payload, separators=(",", ":")))
+                return None
             ev: dict = {"ts": time.time(), "thread": thread, "kind": kind}
             if turn:
                 ev["turn"] = turn
@@ -220,10 +290,11 @@ class Hub:
         """The `limit` newest events of a thread with id < before, oldest first, and whether there are more."""
         limit = max(1, min(int(limit), 500))
         if before:
-            rows = db.q("SELECT * FROM app_events WHERE thread=? AND id<? ORDER BY id DESC LIMIT ?", thread,
-                        int(before), limit + 1)
+            rows = db.q(f"SELECT * FROM app_events WHERE thread=? AND id<? AND {_VISIBLE} ORDER BY id DESC LIMIT ?",
+                        thread, int(before), limit + 1)
         else:
-            rows = db.q("SELECT * FROM app_events WHERE thread=? ORDER BY id DESC LIMIT ?", thread, limit + 1)
+            rows = db.q(f"SELECT * FROM app_events WHERE thread=? AND {_VISIBLE} ORDER BY id DESC LIMIT ?", thread,
+                        limit + 1)
         more = len(rows) > limit
         return [self.row(r) for r in reversed(rows[:limit])], more
 
@@ -254,8 +325,8 @@ class Hub:
         return out
 
     def since(self, since: int, limit: int = REPLAY_MAX) -> list[dict]:
-        return [self.row(r) for r in db.q("SELECT * FROM app_events WHERE id>? ORDER BY id LIMIT ?", int(since),
-                                          limit)]
+        return [self.row(r) for r in db.q(f"SELECT * FROM app_events WHERE id>? AND {_VISIBLE} ORDER BY id LIMIT ?",
+                                          int(since), limit)]
 
     def count_since(self, since: int) -> int:
         return db.one("SELECT COUNT(*) n FROM app_events WHERE id>?", int(since))["n"]

@@ -148,15 +148,13 @@ def test_app_off_is_the_plain_call():
     assert "display" not in log[0][1]["thinking"] and evs == [] and live == []
 
 
-def test_background_turn_input_is_an_activity_notice_and_no_reply():
+def test_background_turn_leaves_nothing_in_the_app_thread():
+    # 2026-12-26: background turns (worker events, proactive ticks) buried the owner's chat: no input notice, no
+    # turn row, no tools, no "Worked for" (tests/test_hide_internal.py)
     s = [resp(Blk(type="text", text="NOTHING"))]
     out, log, evs, _ = run("main", "events: the x worker finished", "background: worker events", s=s)
     assert out == "NOTHING"
-    assert [e for e in evs if e["kind"] == "message"] == []    # nothing in the chat (aetheris.hygiene)
-    notes = [e["data"] for e in evs if e["kind"] == "notice"]
-    assert notes == [{"text": "events: the x worker finished", "level": "info", "source": "activity",
-                      "kind": "background_turn"}]
-    assert evs[-1]["kind"] == "turn_end"
+    assert evs == [], evs
 
 
 def test_channel_keys_have_no_app_thread():

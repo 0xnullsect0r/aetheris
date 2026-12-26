@@ -197,6 +197,12 @@ def make_app(bot) -> web.Application:
             asyncio.get_running_loop().create_task(wake_secrets.load_all())
     app.on_startup.append(_wake_secrets)
 
+    async def _hide_internal(_app):
+        # injected/system turns stored before this build never render in the app (app_hub.hide_internal_history)
+        from . import app_hub
+        app_hub.hide_internal_history()
+    app.on_startup.append(_hide_internal)
+
     async def _recover_app(_app):
         # the owner's app messages whose turn died with the previous process (app_api.recover_inflight)
         if bot is not None and config.APP_TOKEN:
