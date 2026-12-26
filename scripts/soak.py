@@ -10,7 +10,7 @@ Last-Event-ID like the app) and P pollers (/app/v1/threads every T s). Report (J
 
   python scripts/soak.py                                   # 60 s, 96 projects / 201 workers, 20 SSE, 10 pollers
   python scripts/soak.py --duration 3600 --workers 400 --sse 50 --pollers 30 --rate 40   # soak
-  python scripts/soak.py --legacy-threads                  # the pre-fix /threads (O(projects x workers)) for a baseline
+  git checkout <before>; python scripts/soak.py > before.json  # baseline: run the same flags on two commits
   python scripts/soak.py --url https://brain:8787 --token $APP --duration 120 --sse 5 --pollers 2
         # read-only clients against a live brain (no emitters, no seeding). Load on production: keep it small.
 
@@ -54,11 +54,9 @@ def server_main(args, port_q, stats_path):
     sys.path.insert(0, str(ROOT / "tests"))
     import _setup  # noqa: F401  throwaway data dir + test config
     from aiohttp import web
-    from aetheris import api, app_api, app_hub, config, db
+    from aetheris import api, app_hub, config, db
 
     config.APP_TOKEN, config.API_TOKEN = args.token or "soak-app-token", "soak-worker-token"
-    if args.legacy_threads:
-        app_api.thread_list = app_api._thread_list     # the unmemoized path, for a before/after baseline
 
     class Bot:
         def busy(self):
@@ -225,7 +223,6 @@ def main():
     ap.add_argument("--sse", type=int, default=20)
     ap.add_argument("--pollers", type=int, default=10)
     ap.add_argument("--poll-every", type=float, default=2.0)
-    ap.add_argument("--legacy-threads", action="store_true")
     ap.add_argument("--url", help="live brain base URL (clients only)")
     ap.add_argument("--token", help="app token (with --url)")
     ap.add_argument("--max-lag-ms", type=float, default=250)
@@ -251,7 +248,7 @@ def main():
     print(f"[soak] {base}: {args.duration:.0f} s, {args.sse} SSE clients, {args.pollers} pollers"
           + ("" if args.url else f", {args.workers_streaming} worker streams at {args.rate}/s, "
              f"{args.projects} projects / {args.workers} workers / {args.events} events seeded"
-             + (" (LEGACY /threads)" if args.legacy_threads else "")), file=sys.stderr)
+             ), file=sys.stderr)
     t_start = time.time()
     try:
         asyncio.run(run_clients(args, base, token, t_start + args.duration, res))
@@ -261,7 +258,8 @@ def main():
             proc.terminate()
             proc.join(5)
     tm = res.pop("threads_ms")
-    out = {"duration_s": round(time.time() - t_start, 1), "legacy_threads": args.legacy_threads,
+    out = {"duration_s": round(time.time() - t_start, 1), "commit": __import__("subprocess").run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                                                     capture_output=True, text=True).stdout.strip(),
            "threads_ms": {"n": len(tm), "p50": round(pct(tm, 50), 1), "p99": round(pct(tm, 99), 1),
                           "max": round(max(tm), 1) if tm else 0,
                           "mean": round(statistics.mean(tm), 1) if tm else 0},

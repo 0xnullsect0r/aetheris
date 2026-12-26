@@ -9,8 +9,6 @@ import json
 import logging
 import os
 import time
-from contextlib import contextmanager
-from contextvars import ContextVar
 
 from aiohttp import web
 
@@ -51,48 +49,12 @@ async def body(req: web.Request) -> dict | None:
 
 
 # ---------------------------------------------------------------- views
-# One snapshot of the workers table per bulk read (thread_list): it used to be re-read and re-folded ~4x per project,
-# O(projects x workers) synchronous SQLite + JSON on the event loop (py-spy on the brain: 97% of loop time in /threads
-# with 96 projects and 201 workers).
-_snap: ContextVar[dict | None] = ContextVar("app_api_snapshot", default=None)
-
-
-@contextmanager
-def _snapshot():
-    tok = _snap.set({}) if _snap.get() is None else None
-    try:
-        with threads.canonical_memo():
-            yield
-    finally:
-        if tok is not None:
-            _snap.reset(tok)
-
-
 def _worker_rows(project: str) -> list:
     key = threads.canonical(project)
-    s = _snap.get()
-    if s is None:
-        return [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
-    if "rows" not in s:
-        by: dict[str, list] = {}
-        for r in db.q("SELECT * FROM workers ORDER BY created"):
-            by.setdefault(threads.canonical(r["project"]), []).append(r)
-        s["rows"] = by
-    return list(s["rows"].get(key, []))
+    return [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
 
 
 def project_worker(project: str):
-    s = _snap.get()
-    if s is None:
-        return _project_worker(project)
-    pw = s.setdefault("pw", {})
-    key = threads.canonical(project)
-    if key not in pw:
-        pw[key] = _project_worker(project)
-    return pw[key]
-
-
-def _project_worker(project: str):
     """The project's worker: one with a turn in flight; else one whose session still runs on the worker host (cut
     off from us by a restart but working, e.g. a builder while the project's canonical record is its suspended
     planner); else its canonical open worker. -> Worker | None."""
@@ -223,11 +185,6 @@ def thread_obj(thread: str, pending: dict | None = None) -> dict:
 
 
 def thread_list() -> list[dict]:
-    with _snapshot():
-        return _thread_list()
-
-
-def _thread_list() -> list[dict]:
     pending = _pending_by_project()
     projects = [thread_obj("project:" + p, pending) for p in known_projects()]
 
