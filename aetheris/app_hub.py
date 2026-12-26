@@ -303,5 +303,23 @@ def enabled() -> bool:
     return hub.enabled()
 
 
+THREADS_CHANGED_DEBOUNCE_S = 1.0
+_tc_pending: list = [None]
+
+
 def threads_changed() -> None:
-    hub.emit("main", "threads_changed", {}, persist=False)
+    """Tell clients to refetch the thread list, at most once per THREADS_CHANGED_DEBOUNCE_S (trailing): every
+    worker state change used to make each connected client rebuild the whole list at once."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        hub.emit("main", "threads_changed", {}, persist=False)
+        return
+    p = _tc_pending[0]
+    if p is not None and p[0] is loop and not p[0].is_closed() and not p[1].cancelled():
+        return                                   # one is already scheduled on this loop
+
+    def fire():
+        _tc_pending[0] = None
+        hub.emit("main", "threads_changed", {}, persist=False)
+    _tc_pending[0] = (loop, loop.call_later(THREADS_CHANGED_DEBOUNCE_S, fire))

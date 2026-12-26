@@ -1,6 +1,7 @@
 """The brain: a capped Claude API tool loop. It routes, remembers and delegates; heavy thinking and building go
 to Claude Code workers on the subscription. Tools for optional features are only offered when enabled in config."""
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -35,6 +36,10 @@ CLAIM_RX = re.compile(
     r"resumed|deployed|fixed|unlocked|resolved|checked|verified|confirmed)\b|\bI'm (?:now )?(?:unlocking|restarting|"
     r"deploying|fixing|sending|resuming|rebooting|installing|merging|pushing)\b[^.!?\n]*\bnow\b", re.I)
 VOICE_SESSION_SUFFIX = ":voice"
+# Worker-event and proactive turns of main run in their own lane: their own lock and their own Claude Code side
+# session (main:bg), so they can never hold up an owner message (brain.background_lane).
+BG_SESSION_SUFFIX = ":bg"
+TURN_KEY: contextvars.ContextVar = contextvars.ContextVar("aetheris_turn_key", default=None)   # lane of this turn
 
 
 def is_voice(where: str) -> bool:
@@ -782,7 +787,32 @@ class Brain:
         self.tool_tasks: dict[str, set] = {}    # key -> the orchestrator's tool calls in flight (background jobs too)
 
     # ---------- context ----------
-    def context_block(self, where: str) -> str:
+    def context_stub(self, where: str) -> str:
+        """What the mirrored history keeps of a turn's <context> (the full block is rebuilt every turn; keeping it
+        in history made every load, save and compaction carry dozens of copies of the memories)."""
+        return f"<context>\nnow: {av.now().strftime('%A %Y-%m-%d %H:%M %Z')}\nwhere: {where}\n</context>"
+
+    def _memory_section(self, mem_lines: list[str], session: str | None, fresh: bool) -> str:
+        """The memories part of <context>. For a Claude Code session (session=sk) the full list goes in only when
+        it changed since this session last got it, on a fresh session, or every brain.context_full_every turns
+        (Claude Code may have compacted it away); otherwise one line says it is unchanged. The session keeps every
+        message it was sent, so resending ~60 memories each turn only grew it (and every prompt) for nothing."""
+        full = "memories:\n" + ("\n".join(mem_lines) or "(none)") + "\n"
+        if not session:
+            return full
+        import hashlib
+        h = hashlib.sha1(full.encode()).hexdigest()
+        sent = self.__dict__.setdefault("_ctx_sent", {})
+        prev = sent.get(session)
+        every = int(config.get("brain.context_full_every") or 10)
+        if fresh or not prev or prev[0] != h or prev[1] + 1 >= every:
+            sent[session] = (h, 0)
+            return full
+        sent[session] = (h, prev[1] + 1)
+        return (f"memories: (unchanged since your last message in this session: {len(mem_lines)} items; "
+                "use them as given there)\n")
+
+    def context_block(self, where: str, session: str | None = None, fresh: bool = False) -> str:
         now = av.now()
         a = av.current()
         mems = av.active_memories()
@@ -802,8 +832,8 @@ class Brain:
                 f"availability: {a.line()}\n"
                 f"{llm.budget_line()}\n"
                 f"{_governor_line()}\n"
-                + (f"{devices.context_line()}\n" if config.get("devices.enabled", True) else "") +
-                "memories:\n" + ("\n".join(mem_lines) or "(none)") + "\n"
+                + (f"{devices.context_line()}\n" if config.get("devices.enabled", True) else "")
+                + self._memory_section(mem_lines, session, fresh) +
                 "workers:\n" + ("\n".join(workers) or "(none)") + "\n"
                 "background jobs:\n" + ("\n".join(job_lines) or "(none)") + "\n"
                 f"open promises (owed to {OWNER}):\n" + ("\n".join(prom) or "(none)") + "\n</context>")
@@ -925,7 +955,21 @@ class Brain:
         self._preempted[key] = why
         t.cancel()
         db.audit("aetheris", "turn_preempted", f"{key} ({'owner' if cur.get('owner') else 'background'} turn): {why}")
+        # A cancelled subscription turn still has to close its Claude Code CLI; if that hangs (a tool call or a
+        # model call in flight), the owner's turn would wait behind it. Kill the CLI if it isn't gone shortly.
+        grace = float(config.get("inbox.preempt_kill_after_s") or 2)
+        try:
+            asyncio.get_running_loop().call_later(grace, self._kill_if_running, key, t)
+        except RuntimeError:
+            pass
         return True
+
+    def _kill_if_running(self, key: str, t) -> None:
+        if t.done():
+            return
+        from . import sub_brain
+        if sub_brain.kill_cli(key):
+            db.audit("aetheris", "preempt_cli_killed", f"{key}: the interrupted turn's CLI didn't stop in time")
 
     async def kill_turn(self, key: str = "main", by: str = "owner", wait: float = 5.0) -> dict:
         """The owner's Stop: a HARD kill of the orchestrator, not a request. The running turn of key (and its voice
@@ -934,7 +978,7 @@ class Brain:
         so nothing more is sent from that turn. Worker agents are not touched. The next owner message starts a
         fresh turn. -> {killed, turns, tools, dropped}"""
         from . import inbox, sub_brain
-        keys = [key, key + VOICE_SESSION_SUFFIX]
+        keys = [key, key + VOICE_SESSION_SUFFIX, key + BG_SESSION_SUFFIX]
         tasks = []
         for k in keys:
             cur = self.turn_tasks.get(k)
@@ -991,8 +1035,17 @@ class Brain:
         app_thread = _app_thread if _owner_batch else app_stream.brain_input(key, text, where)
         if not where.startswith("background") and not (text or "").lstrip().startswith("("):
             av.owner_back(text)   # "I'm back": ends an open-ended unavailability before this turn reads <context>
+        self.start_watchdog()
         if key == "main" and is_voice(where):
             return await self._handle_voice(key, text, where, app_thread, on_progress)
+        if not owner_msg and not _owner_batch and self.background_lane_on(key):
+            return await self._handle_background(key, text, where, app_thread, on_progress)
+        return await self._main_lane(key, text, where, on_progress, on_notice, auto_ack, images, app_thread,
+                                     owner_msg, _owner_batch)
+
+    async def _main_lane(self, key, text, where, on_progress, on_notice, auto_ack, images, app_thread,
+                         owner_msg: bool, _owner_batch: bool) -> str:
+        from . import inbox
         lock = self.locks.setdefault(key, asyncio.Lock())
         reruns = 0
         while True:
@@ -1040,6 +1093,8 @@ class Brain:
         from . import hold
         hold._override.set(False)   # the brain acts as itself: an owner override of the caller never leaks into it
         self.inflight[key] = time.time()
+        self.__dict__.setdefault("_turn_tools", {})[key] = 0
+        TURN_KEY.set(key)
         em = app_stream.BrainTurn(key, app_thread, where.startswith("background")) if app_thread else None
         self.__dict__.setdefault("app_turns", {})[key] = em
         try:
@@ -1061,6 +1116,8 @@ class Brain:
             self.inflight.pop(key, None)
             self.activity.pop(key, None)
             self.__dict__.get("app_turns", {}).pop(key, None)
+            self.__dict__.get("_turn_tools", {}).pop(key, None)
+            self._status_clear(key)
             if self.needs_compact(self._load(key)):
                 self.schedule_compact(key)  # background; never delays this or the next reply
             self.schedule_precompact(key)
@@ -1088,6 +1145,7 @@ class Brain:
             try:
                 from . import governor
                 governor.OWNER.set(True)
+                TURN_KEY.set(sk)
                 child = asyncio.get_running_loop().create_task(
                     sub_brain.turn(self, key, text, where, on_progress, False, session_key=sk, voice=True))
                 self.turn_tasks[sk] = {"task": child, "owner": True, "since": time.time()}
@@ -1127,6 +1185,145 @@ class Brain:
                 self.inflight.pop(sk, None)
                 self.activity.pop(sk, None)
                 self.__dict__.get("app_turns", {}).pop(sk, None)
+                self._status_clear(sk)
+
+    # ---------- background lane ----------
+    def background_lane_on(self, key: str) -> bool:
+        from . import sub_brain
+        return key == "main" and bool(config.get("brain.background_lane", True)) and sub_brain.enabled()
+
+    async def _handle_background(self, key: str, text: str, where: str, app_thread, on_progress) -> str:
+        """A worker-event or proactive turn of main, in its own lane: its own lock and its own Claude Code side
+        session (key + BG_SESSION_SUFFIX), never main's lock, so an owner message is never queued behind it. The
+        exchange is mirrored into main's history, and main's session hears about it at its next turn (lane notes);
+        this lane hears about main's chat the same way. If the subscription can't take it, the old path runs it
+        (main's lock, preemptable by the owner)."""
+        from . import sub_brain
+        sk = key + BG_SESSION_SUFFIX
+        lock = self.locks.setdefault(sk, asyncio.Lock())
+        t0 = time.time()
+        async with lock:
+            self.inflight[sk] = time.time()
+            self.activity[sk] = "thinking (background)"
+            em = app_stream.BrainTurn(key, app_thread, True) if app_thread else None
+            self.__dict__.setdefault("app_turns", {})[sk] = em
+            self.__dict__.setdefault("_turn_tools", {})[sk] = 0
+            try:
+                from . import governor
+                governor.OWNER.set(False)
+                TURN_KEY.set(sk)
+                child = asyncio.get_running_loop().create_task(
+                    sub_brain.turn(self, key, text, where, on_progress, False, session_key=sk))
+                self.turn_tasks[sk] = {"task": child, "owner": False, "since": time.time()}
+                try:
+                    try:
+                        reply = await child
+                    finally:
+                        if self.turn_tasks.get(sk, {}).get("task") is child:
+                            self.turn_tasks.pop(sk, None)
+                except asyncio.CancelledError:
+                    if not self._was_killed(sk, child):
+                        raise
+                    if em:
+                        em.end("interrupted")
+                    return ""                         # Stop: nothing more is said from this turn
+                except sub_brain.Unavailable as e:
+                    db.audit("aetheris", "bg_lane_fallback", f"{e}"[:300])
+                    log.warning("background lane unavailable (%s); main's own lane takes it", e)
+                    self.__dict__.get("app_turns", {}).pop(sk, None)
+                    self.inflight.pop(sk, None)
+                    self.activity.pop(sk, None)
+                    return await self._main_lane(key, text, where, on_progress, None, False, None, app_thread,
+                                                 False, False)
+                except BaseException:
+                    if em:
+                        em.end("interrupted")
+                    raise
+                db.audit("aetheris", "bg_lane_turn", f"{time.time() - t0:.1f} s")
+                try:
+                    proactive.capture_promises(self._last_text.get(sk, ""), key, self._turn_worker.pop(key, None)
+                                               if hasattr(self, "_turn_worker") else None)
+                except Exception:
+                    log.debug("promise capture failed", exc_info=True)
+                return reply
+            finally:
+                self.inflight.pop(sk, None)
+                self.activity.pop(sk, None)
+                self.__dict__.get("app_turns", {}).pop(sk, None)
+                self.__dict__.get("_turn_tools", {}).pop(sk, None)
+                self._status_clear(sk)
+
+    # ---------- turn watchdog (app status, never chat) ----------
+    def start_watchdog(self) -> None:
+        t = self.__dict__.get("_watchdog")
+        if t is not None and not t.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._watchdog = loop.create_task(self._watchdog_loop())
+
+    def status_lines(self, now: float | None = None) -> dict[str, dict]:
+        """key -> {text, elapsed} for every turn running longer than brain.status_after_s: what it is doing now."""
+        now = now or time.time()
+        after = float(config.get("brain.status_after_s") or 10)
+        out = {}
+        for k, cur in list(self.turn_tasks.items()):
+            t = cur.get("task")
+            if t is None or t.done():
+                continue
+            el = now - float(cur.get("since") or now)
+            if el < after:
+                continue
+            what = " ".join((self.activity.get(k) or "thinking").split())[:160]
+            lane = " (background)" if k.endswith(BG_SESSION_SUFFIX) else " (voice)" if k.endswith(
+                VOICE_SESSION_SUFFIX) else ""
+            out[k] = {"text": f"Still working on: {what}{lane} ({int(el)} s)", "elapsed": int(el),
+                      "activity": what, "background": not cur.get("owner")}
+        return out
+
+    def _status_emit(self, key: str, status: dict | None) -> None:
+        try:
+            from . import app_hub
+            app_hub.emit("main", "control", {"status": {"key": key, **status} if status else {"key": key,
+                                                                                               "clear": True}},
+                         persist=False)
+        except Exception:
+            pass
+
+    def _status_clear(self, key: str) -> None:
+        shown = self.__dict__.setdefault("_status_shown", set())
+        if key in shown:
+            shown.discard(key)
+            self._status_emit(key, None)
+
+    async def _watchdog_loop(self) -> None:
+        """Every brain.watchdog_s: a turn running longer than brain.status_after_s is shown in the app's status
+        line as 'Still working on: <what it is doing>' (a control event, never a chat message); a turn longer
+        than brain.slow_turn_s is logged and audited once, with what it was doing."""
+        shown = self.__dict__.setdefault("_status_shown", set())
+        warned: set = set()
+        while True:
+            try:
+                await asyncio.sleep(float(config.get("brain.watchdog_s") or 5))
+                lines = self.status_lines()
+                for k, st in lines.items():
+                    shown.add(k)
+                    self._status_emit(k, st)
+                    if st["elapsed"] >= float(config.get("brain.slow_turn_s") or 120) and \
+                            (k, self.turn_tasks.get(k, {}).get("since")) not in warned:
+                        warned.add((k, self.turn_tasks.get(k, {}).get("since")))
+                        log.warning("slow turn %s: %s", k, st["text"])
+                        db.audit("aetheris", "slow_turn", f"{k}: {st['text']}"[:300])
+                for k in list(shown - set(lines)):
+                    self._status_clear(k)
+                if len(warned) > 200:
+                    warned.clear()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("turn watchdog tick failed", exc_info=True)
 
     def schedule_precompact(self, key: str, idle_s: float = 20.0) -> None:
         """After a turn: if main's Claude Code session is near the size where Claude Code compacts it by itself
@@ -1148,6 +1345,7 @@ class Brain:
                     self.__dict__.setdefault("_precompact_tasks", {})[key] = t
                     try:
                         await t
+                        self.__dict__.get("_ctx_sent", {}).pop(key, None)   # memories in full next turn
                     except asyncio.CancelledError:
                         if not t.cancelled() or (asyncio.current_task() and asyncio.current_task().cancelling()):
                             raise
@@ -1242,7 +1440,8 @@ class Brain:
                 content += blocks
         if len(content) == 1:
             content.append({"type": "text", "text": text or "(empty message)"})
-        msgs.append({"role": "user", "content": content})
+        turn_msg = {"role": "user", "content": content}
+        msgs.append(turn_msg)
         final = ""
         sent: set[str] = set()
         acked = False
@@ -1257,6 +1456,11 @@ class Brain:
         said: list[str] = []              # every text the model wrote this turn (progress lines included)
         answer_nudges = 0
         tool_checked: set[str] = set()    # outgoing texts already sent back once
+        t0 = time.time()
+        deadline = float(config.get("brain.nudge_deadline_s") or 0)
+
+        def no_resend() -> bool:          # the owner waits: no further guard round trips past the deadline
+            return owner_turn and bool(deadline) and time.time() - t0 > deadline
         self.failed[key] = False
         try:
             for _ in range(int(config.get("models.max_tool_rounds") or 14)):
@@ -1310,7 +1514,7 @@ class Brain:
                             db.audit("aetheris", "dm_echo_blocked", f"{key}: reply repeats {who}: {final[:200]!r}")
                             final = ""
                             break
-                    if question and answer_nudges < 2 and not answered(said):
+                    if question and answer_nudges < 2 and not answered(said) and not no_resend():
                         # answer-first, enforced: the owner's question gets a real answer before the turn ends
                         answer_nudges += 1
                         db.audit("aetheris", "answer_guard", f"{key}: unanswered {question!r}, sent back")
@@ -1318,6 +1522,11 @@ class Brain:
                             owner=OWNER, question=question)}]})
                         continue
                     claim = unsupported_claim(final, evidence) if not fact_checked else None
+                    if claim and config.get("behaviour.fact_check", True) and owner_turn and (
+                            no_resend() or not config.get("brain.fact_check_resend_owner", False)):
+                        final += f"\n-# (not verified this turn: {claim[:120]})"   # labelled, no resend
+                        db.audit("aetheris", "fact_check_labelled", f"{key}: {claim!r} (owner turn, no resend)")
+                        break
                     if claim and config.get("behaviour.fact_check", True):
                         # fact-check, enforced: a status claim with no tool check behind it this turn goes back
                         fact_checked = True
@@ -1378,6 +1587,9 @@ class Brain:
                 msgs.pop()
             if msgs and msgs[-1]["role"] == "user":
                 msgs.pop()
+        # history keeps a short stub of this turn's <context> (the full block is rebuilt every turn; dozens of
+        # stale copies of the memories made every later turn, load, save and compaction bigger)
+        turn_msg["content"] = [{"type": "text", "text": self.context_stub(where)}] + list(turn_msg["content"][1:])
         self._save(key, msgs)
         if em:
             em.end("error" if self.failed.get(key) else "done", final or ("" if sent else "Done."))
@@ -1396,14 +1608,26 @@ class Brain:
                 log.exception("tool %s failed", name)
                 return f"ERROR: {type(e).__name__}: {e}"
         after = float(config.get("tools.background_after_s") or 0)
-        never = set(config.get("tools.never_background") or []) | SELF_JOBBED
+        force = bool(config.get("tools.force_background", True))
+        never = set() if force else set(config.get("tools.never_background") or []) | SELF_JOBBED
+        # a turn that already ran max_inline_per_turn tool calls runs the rest in the background at once
+        counts = self.__dict__.setdefault("_turn_tools", {})
+        turn_key = self._tool_turn_key(key)
+        n = counts.get(turn_key, 0) + 1
+        if turn_key in counts:
+            counts[turn_key] = n
+        cap = int(config.get("tools.max_inline_per_turn") or 0)
+        over = bool(cap and after > 0 and n > cap)
         # every call is its own task, tracked so the owner's Stop can abort it (kill_turn), wherever it runs
         task = asyncio.ensure_future(go())
         live = self.__dict__.setdefault("tool_tasks", {}).setdefault(key, set())
         live.add(task)
         task.add_done_callback(live.discard)
-        if after <= 0 or name in never or (name == "workers" and (inp or {}).get("action") in ("list", "hold", "stop", "stop_all", "answer")):
+        if after <= 0 or name in never or (not force and name == "workers" and (inp or {}).get("action") in (
+                "list", "hold", "stop", "stop_all", "answer")):
             return await task
+        if over:
+            after = 0.05   # a fast call still answers inline; anything slower is a job straight away
         # a call still running after `after` seconds goes on as a background job: the chat is never blocked for
         # minutes (the owner can be answered meanwhile; the result is reported when it finishes)
         try:
@@ -1413,7 +1637,16 @@ class Brain:
             raise
         if done:
             return task.result()
-        return jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key, after=after)
+        out = jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key, after=after)
+        if over:
+            out += (f"\n(system: this turn already ran {cap} tool calls in the foreground; further calls run in "
+                    f"the background. Answer {OWNER} now with what you have; results are reported when done.)")
+        return out
+
+    def _tool_turn_key(self, key: str) -> str:
+        """The running turn a tool call belongs to: the background lane's or voice's side turn when only that one
+        runs for key (their tool calls carry main's key)."""
+        return TURN_KEY.get() or key
 
     async def _tool(self, name: str, inp: dict, key: str) -> str:
         db.audit("brain", f"tool:{name}", json.dumps(inp)[:1000])

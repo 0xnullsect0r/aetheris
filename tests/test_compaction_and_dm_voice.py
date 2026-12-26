@@ -130,7 +130,7 @@ def _turn(script, text):
     b = brain_mod.Brain.__new__(brain_mod.Brain)
     brain_mod.Brain.__init__(b)
     b._load, b._save = (lambda key: []), (lambda key, msgs: None)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, **k: "<context/>"
     try:
         return asyncio.run(b._turn("main", text, "events", None)), n[0]
     finally:

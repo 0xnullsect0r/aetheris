@@ -57,6 +57,12 @@ class Turns:
 
 @pytest.fixture
 def env(monkeypatch):
+    # these tests cover the queue mode (an owner message waits for the running owner reply); the default since
+    # fix/responsiveness preempts it (tested in test_preempt_owner_turns_option_rereads_together and
+    # test_responsiveness.py)
+    inb = dict(config.C.get("inbox") or {})
+    inb["preempt_owner_turns"] = False
+    monkeypatch.setitem(config.C, "inbox", inb)
     for d in (inbox._pending, inbox._drainers, inbox._owner_turn, inbox._idle):
         d.clear()
     emitted: list[tuple] = []
@@ -297,8 +303,9 @@ def test_owner_waiting_and_wait_idle(env):
         await t
         await asyncio.wait_for(idle, 2)
         assert not inbox.owner_waiting("main")
-        controls = [d for (_, k, d) in emitted if k == "control"]
+        controls = [d for (_, k, d) in emitted if k == "control" and "inbox" in d]
         assert controls and controls[-1] == {"inbox": {"pending": 0, "busy": False}}
+        assert any(d.get("status", {}).get("ack") for (_, k, d) in emitted if k == "control")   # ack in status too
         assert any(c["inbox"]["busy"] for c in controls)
     run(go())
 

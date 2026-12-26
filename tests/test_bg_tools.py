@@ -114,26 +114,93 @@ def test_cancelled_background_job_is_not_notified(env):
     assert not env["notified"]
 
 
+@pytest.fixture
+def legacy(env, monkeypatch):
+    """tools.force_background off: the old exemptions (never_background, SELF_JOBBED, workers control actions)."""
+    monkeypatch.setitem(config.C["tools"], "force_background", False)
+    return env
+
+
+@pytest.mark.parametrize("name", ["memory", "notify", "job_status", "run_shell", "ssh"])
+def test_force_background_has_no_exemptions(env, name):
+    env["make"](0.4, "late result")
+
+    async def go():
+        out = await Brain()._run_tool(name, {}, "dm")
+        await asyncio.sleep(0.4)
+        return out
+    assert run(go()).startswith("BACKGROUND JOB")
+
+
+def test_force_background_covers_workers_control(env):
+    env["make"](0.4, "late result")
+
+    async def go():
+        out = await Brain()._run_tool("workers", {"action": "list"}, "dm")
+        await asyncio.sleep(0.4)
+        return out
+    assert run(go()).startswith("BACKGROUND JOB")
+
+
+def test_fast_exempt_tool_still_inline(env):
+    env["make"](0.0, "quick")
+    assert run(Brain()._run_tool("memory", {}, "dm")) == "quick"
+
+
+def test_inline_cap_per_turn_backgrounds_the_rest(env, monkeypatch):
+    """After tools.max_inline_per_turn calls in one turn, the next slow call is a job at once (not after 5 s)."""
+    from aetheris.brain import TURN_KEY
+    monkeypatch.setitem(config.C["tools"], "background_after_s", 5)
+    monkeypatch.setitem(config.C["tools"], "max_inline_per_turn", 2)
+    env["make"](0.3, "slowish")
+
+    async def go():
+        b = Brain()
+        TURN_KEY.set("main")
+        b._turn_tools = {"main": 0}
+        outs = [await b._run_tool("web_fetch", {}, "main") for _ in range(3)]
+        await asyncio.sleep(0.4)
+        return outs, b._turn_tools["main"]
+    outs, n = run(go())
+    assert outs[0] == outs[1] == "slowish"
+    assert outs[2].startswith("BACKGROUND JOB") and "already ran 2 tool calls" in outs[2]
+    assert n == 3
+
+
+def test_inline_cap_not_counted_outside_a_turn(env, monkeypatch):
+    monkeypatch.setitem(config.C["tools"], "max_inline_per_turn", 1)
+    env["make"](0.0, "quick")
+
+    async def go():
+        b = Brain()
+        return [await b._run_tool("web_fetch", {}, "x") for _ in range(3)]
+    assert run(go()) == ["quick"] * 3
+
+
 @pytest.mark.parametrize("name", ["memory", "notify", "job_status"])
-def test_never_background_tools_run_inline(env, name):
+def test_never_background_tools_run_inline(legacy, name):
+    env = legacy
     env["make"](0.3, "inline result")
     assert run(Brain()._run_tool(name, {}, "dm")) == "inline result"
 
 
-def test_never_background_from_config_is_honoured(env, monkeypatch):
+def test_never_background_from_config_is_honoured(legacy, monkeypatch):
+    env = legacy
     monkeypatch.setitem(config.C["tools"], "never_background", ["web_fetch"])
     env["make"](0.3, "inline result")
     assert run(Brain()._run_tool("web_fetch", {}, "dm")) == "inline result"
 
 
 @pytest.mark.parametrize("name", sorted(SELF_JOBBED))
-def test_self_jobbed_tools_run_inline(env, name):
+def test_self_jobbed_tools_run_inline(legacy, name):
+    env = legacy
     env["make"](0.3, "inline result")
     assert run(Brain()._run_tool(name, {}, "dm")) == "inline result"
 
 
 @pytest.mark.parametrize("action", ["list", "hold", "stop", "stop_all", "answer"])
-def test_workers_control_actions_run_inline(env, action):
+def test_workers_control_actions_run_inline(legacy, action):
+    env = legacy
     env["make"](0.3, "inline result")
     assert run(Brain()._run_tool("workers", {"action": action}, "dm")) == "inline result"
 

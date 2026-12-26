@@ -67,7 +67,18 @@ DEFAULTS: dict = {
               "fallback_to_api": True,   # subscription unavailable (usage limit, auth) -> the API, within its cap
               "subscription_model": "", "claude_cli": "",
               "subscription_host": "",   # run the brain's Claude Code on this ssh host (its subscription login)
-              "voice_model": "", "voice_session_tokens": 50000, "precompact_tokens": 120000},
+              "voice_model": "", "voice_session_tokens": 50000, "precompact_tokens": 120000,
+              # worker-event/proactive turns in their own lane + side session (never queue an owner message)
+              "background_lane": True,
+              # turn watchdog: app status 'Still working on: X' after status_after_s (checked every watchdog_s);
+              # a turn longer than slow_turn_s is logged/audited once
+              "status_after_s": 10, "watchdog_s": 5, "slow_turn_s": 120,
+              # the full memories block goes into a Claude Code session only when it changed, on a fresh session,
+              # and at least every context_full_every turns (otherwise a one-line 'unchanged' stub)
+              "context_full_every": 10,
+              # owner turns: no guard resend (fact-check/answer nudge) once the turn has run this long; the
+              # fact-check labels the claim instead of resending owner turns (fact_check_resend_owner)
+              "nudge_deadline_s": 45, "fact_check_resend_owner": False},
     "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},
     # Worker briefs: every task given to a worker carries a "Time budget: N min" line (aetheris/prompts.py). The
     # orchestrator picks N by size (small file/doc/fix 10-20, feature 30-60, big build up to max_minutes);
@@ -192,9 +203,16 @@ DEFAULTS: dict = {
     # the owner's messages (aetheris.inbox): every message gets an instant ack from code; messages that arrive
     # while a reply is being written are queued and answered together in one reply (or at once with Read now);
     # preempt_background = an owner message interrupts a background turn (worker events, the proactive loop)
-    "inbox": {"enabled": True, "ack": True, "preempt_background": True, "preempt_owner_turns": False},
+    # The owner's newest message preempts everything (preempt_owner_turns): the running reply is interrupted and
+    # re-read together with the new message; a cancelled turn's CLI is killed after preempt_kill_after_s.
+    "inbox": {"enabled": True, "ack": True, "preempt_background": True, "preempt_owner_turns": True,
+              "preempt_kill_after_s": 2},
     # brain tool calls that take longer than background_after_s go on as a background job (the reply goes on)
-    "tools": {"background_after_s": 5, "never_background": ["memory", "notify", "job_status"]},
+    # force_background: no exemptions, every call still running after background_after_s becomes a job (the
+    # never_background list only applies with force_background off). max_inline_per_turn: after this many tool
+    # calls in one turn, further calls go to the background at once (a turn can't run 30 calls in the foreground).
+    "tools": {"background_after_s": 5, "never_background": ["memory", "notify", "job_status"],
+              "force_background": True, "max_inline_per_turn": 8},
     # plain-language events to the owner when agents exit unexpectedly or a host fails over, batched
     "events": {"enabled": True, "batch_seconds": 45, "max_per_hour": 12},
     # stall detector (aetheris.stall), every audit tick: a working agent silent this long is diagnosed and handled

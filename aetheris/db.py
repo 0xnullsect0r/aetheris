@@ -151,6 +151,13 @@ def ex(sql: str, *args) -> int:
     return cur.lastrowid
 
 
+def gen() -> tuple:
+    """This process's write generation: changes whenever this connection wrote a row (sqlite total_changes). Read
+    caches keyed on it stay exact for our own writes (the brain is the only writer of what they cache)."""
+    c = conn()
+    return (c, c.total_changes)   # the connection itself (not id(): a new one can reuse a freed id)
+
+
 def kv_get(k: str, default=None):
     r = one("SELECT v FROM kv WHERE k=?", k)
     return json.loads(r["v"]) if r else default
