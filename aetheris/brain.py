@@ -845,6 +845,20 @@ def _governor_line() -> str:
         return "subscription usage: unknown"
 
 
+AUTH_MARKERS = ("authentication_error", "oauth token has expired", "invalid x-api-key", "invalid api key",
+                "error code: 401", "please run /login", "not logged in")
+
+
+def failure_text(e: BaseException) -> str:
+    """What the owner reads when a turn fails. An expired/invalid login says what to do instead of a stack-trace
+    fragment (chaos test: an expired token showed "RuntimeError: Error code: 401 - ...")."""
+    raw = f"{type(e).__name__}: {str(e)[:300]}"
+    if any(m in str(e).lower() for m in AUTH_MARKERS):
+        return (f"I can't think right now: my Claude login was refused (expired or invalid token). "
+                f"Log the brain in again (`claude login` on the brain host, or a new API key). Detail: {raw}")
+    return f"Something went wrong on my side: {raw}"
+
+
 class Brain:
     def __init__(self):
         self.bot = None  # set by bot.py
@@ -1179,9 +1193,15 @@ class Brain:
                 reply = await self._dispatch_turn(key, text, where, on_progress, auto_ack, images)
                 if not self.failed.get(key) and db.kv_get("safe_mode_notified"):
                     db.kv_set("safe_mode_notified", None)   # the brain thinks again: a new episode may notify
-            except BaseException:
+            except BaseException as e:
                 if em:
-                    em.end("interrupted")
+                    if isinstance(e, Exception) and not em.background:
+                        # an error that escaped the turn (not Stop/preemption): say so, never a silent "interrupted"
+                        # after the "Got it" ack
+                        log.exception("turn of %s failed", key)
+                        em.end("error", failure_text(e) + " Your message wasn't answered: send it again.")
+                    else:
+                        em.end("interrupted")
                 raise
             try:
                 proactive.capture_promises(self._last_text.get(key, ""), key,
@@ -1645,7 +1665,7 @@ class Brain:
         except Exception as e:
             log.exception("brain failure")
             self.failed[key] = True
-            final = f"Something went wrong on my side: {type(e).__name__}: {str(e)[:300]}"
+            final = failure_text(e)
             msgs = msgs[:-1] if msgs and msgs[-1]["role"] == "user" else msgs
             # drop a dangling unanswered tool_use to keep history valid
             while msgs and msgs[-1]["role"] == "assistant" and any(

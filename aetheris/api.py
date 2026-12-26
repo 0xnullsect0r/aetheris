@@ -197,6 +197,13 @@ def make_app(bot) -> web.Application:
             asyncio.get_running_loop().create_task(wake_secrets.load_all())
     app.on_startup.append(_wake_secrets)
 
+    async def _recover_app(_app):
+        # the owner's app messages whose turn died with the previous process (app_api.recover_inflight)
+        if bot is not None and config.APP_TOKEN:
+            from . import app_api
+            asyncio.get_running_loop().create_task(app_api.recover_inflight(bot))
+    app.on_startup.append(_recover_app)
+
     async def ask(req: web.Request):
         d = await req.json()
         qid = "q" + secrets.token_hex(3)
