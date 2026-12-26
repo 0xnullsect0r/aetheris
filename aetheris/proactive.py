@@ -1118,6 +1118,15 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         except Exception as e:
             log.warning("pass health check failed: %r", e)
 
+    # ---- worker hosts' Claude login (aetheris.worker_hosts): a missing/expired login is loud (urgent event)
+    if bookkeeping and config.get("workers.login_check", True):
+        try:
+            from . import worker_hosts
+            for line in await worker_hosts.audit():
+                (a.actions if "login back" in line else a.alerts).append(line)
+        except Exception as e:
+            log.warning("worker login check failed: %r", e)
+
     # ---- promises: reviewed when due/stale (backoff), or at once when their project changed; escalated when
     # nagged repeatedly. Each line carries the linked project's LIVE state, so the brain checks instead of guessing.
     if acting():

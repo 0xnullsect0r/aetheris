@@ -131,16 +131,34 @@ def _backend_value(v) -> str | None:
 
 
 def backend(project: str | None = None) -> str:
-    """workers.backend: cli (claude -p, the default) | sdk (the Agent SDK, aetheris.worker_sdk). A project named in
-    workers.backend_overrides ({project: cli|sdk}) uses its own (read at each start: a canary needs no global
-    flip). Anything else -> cli."""
-    if project:
-        ov = config.get("workers.backend_overrides") or {}
-        if isinstance(ov, dict) and project in ov:
-            b = _backend_value(ov.get(project))
-            if b:
-                return b
-    return _backend_value(config.get("workers.backend")) or "cli"
+    """Workers always run on the Claude Agent SDK (aetheris.worker_sdk) inside the detached runtime. The Claude Code
+    CLI backend (`claude -p`) is gone: a config still saying workers.backend: cli (or a cli override) is logged and
+    ignored, never honoured."""
+    vals = [config.get("workers.backend")]
+    ov = config.get("workers.backend_overrides") or {}
+    if project and isinstance(ov, dict):
+        vals.append(ov.get(project))
+    if any(_backend_value(v) == "cli" for v in vals):
+        log.warning("workers.backend cli is no longer supported; %s runs on the Agent SDK", project or "workers")
+    return "sdk"
+
+
+class CLIBackendRemoved(RuntimeError):
+    """Something tried to start a worker through the Claude Code CLI (`claude -p`): that backend is gone."""
+
+
+def assert_no_cli(argv) -> None:
+    """The guard on every worker spawn: no `claude -p` / `--print` (the SDK drives Claude Code over stream-json,
+    never in print mode). Raises CLIBackendRemoved."""
+    a = [str(x) for x in (argv or [])]
+    joined = " ".join(a)
+    for i, x in enumerate(a):
+        base = x.rsplit("/", 1)[-1]
+        if base == "claude" and any(y in ("-p", "--print") for y in a[i + 1:]):
+            raise CLIBackendRemoved(f"refusing to start a worker with the Claude Code CLI: {joined[:200]}")
+    if re.search(r"(^|[\s/'\"])claude\s+(-p|--print)(\s|$)", joined):
+        raise CLIBackendRemoved(f"refusing to start a worker with the Claude Code CLI: {joined[:200]}")
+
 
 SDK_START_S = 200   # the detached SDK start: the runner allows the session 150 s to come up, plus the ssh link
 
@@ -331,35 +349,6 @@ class Worker:
             return f"/tmp/aetheris-{self.id}-mcp.json"  # written remotely in ensure_running
         return str(p)
 
-    def _cmd(self) -> list[str]:
-        if self.kind == "planner":
-            plan_path = str(Path(self.cwd) / "PLAN.md")
-            sysp = prompts.planner_prompt(plan_path)
-        else:
-            sysp = prompts.builder_prompt()
-        claude = "claude" if self.wh()[0] else config.CLAUDE_BIN
-        from . import governor
-        model = governor.builder_model(self.kind, self.project) or config.WORKER_MODEL   # cheaper when over pace
-        mcp = self._mcp_config()
-        cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-               "--verbose", "--model", model, "--permission-mode", "bypassPermissions",
-               "--mcp-config", mcp, "--append-system-prompt", sysp,
-               "-n", f"{config.NAME.lower()}-{self.project}-{self.kind}"]
-        if config.get("groups.replay", True):
-            # the envelope of a group room message comes back when Claude Code takes it from stdin: that turn, and
-            # only that one, answers the room (groups.on_replay)
-            cmd.append("--replay-user-messages")
-        if config.get("groups.hook", True):
-            # the guest-turn policy (scripts/hooks/guest_policy.py): blocks edits, pushes, deploys, ssh, images and
-            # Pass during a turn that answers a group guest, unless allowed or approved (docs/groups.md)
-            cmd += ["--settings", json.dumps(self.hook_settings(mcp), separators=(",", ":"))]
-        cmd += ["--resume", self.session_id] if self.started_once else ["--session-id", self.session_id]
-        if app_hub.enabled():
-            cmd.append("--include-partial-messages")   # token deltas for the app (stream_event lines)
-        for d in self.extra_dirs:
-            cmd += ["--add-dir", d]
-        return cmd
-
     def stop_relay(self) -> None:
         """End the session-log relay of this worker (it was orphaned; now we run it ourselves again). Left running,
         the tail repeats every event the new process prints: every message showed twice."""
@@ -391,7 +380,15 @@ class Worker:
     def detached(self) -> bool:
         """This worker runs under the detached runtime (aetheris.agent_runner): its process outlives our link. On
         either backend: an SDK session runs inside the runner on the worker host (aetheris.worker_sdk.host_serve)."""
-        return bool(config.get("workers.detached", True))
+        return True   # always: SDK sessions run inside the detached runtime (they outlive our restarts)
+
+    def _host_id(self) -> str:
+        """This agent's worker host id (aetheris.placement; "" = the default host)."""
+        try:
+            from . import placement
+            return "" if placement.on_default(self) else placement.host_id(self)
+        except Exception:
+            return ""
 
     def _runner_py(self) -> tuple[str, str]:
         if self.wh()[0]:
@@ -438,7 +435,7 @@ class Worker:
             tail += ["--reap", self.session_id, "--sdk", json.dumps(sdk, separators=(",", ":")), "--",
                      "claude" if self.wh()[0] else str(config.CLAUDE_BIN)]
         elif not attach_only:
-            tail += ["--reap", self.session_id, "--"] + self._cmd()
+            raise CLIBackendRemoved("workers start only on the Agent SDK (no claude CLI argv)")
         if self.wh()[0]:
             from . import failover, placement
             q = shlex.quote(self.cwd)
@@ -446,7 +443,7 @@ class Worker:
                   if failover.on_standby() and placement.on_default(self) else f"mkdir -p {q}")
             pre = "" if attach_only else f"{mk} && cd {q} && "   # the MCP config is written first (_write_mcp_cfg)
             remote = (pre + f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
-                      f"AETHERIS_AGENT_LIMITS={shlex.quote(agent_limits_json())} "
+                      f"AETHERIS_AGENT_LIMITS={shlex.quote(agent_limits_json(self._host_id()))} "
                       f"AETHERIS_WORKER_ID={shlex.quote(self.id)} PYTHONPATH={shlex.quote(root)} exec "
                       + " ".join(shlex.quote(c) for c in tail))
             ka = int(config.get("workers.ssh_keepalive_s") or 15)
@@ -455,7 +452,7 @@ class Worker:
                      "-o", "ConnectTimeout=30", "-o", "TCPKeepAlive=yes", self.wh()[0], remote], None)
         Path(self.cwd).mkdir(parents=True, exist_ok=True)
         env["PYTHONPATH"] = root
-        env["AETHERIS_AGENT_LIMITS"] = agent_limits_json()
+        env["AETHERIS_AGENT_LIMITS"] = agent_limits_json(self._host_id())
         return tail, self.cwd
 
     def mcp_cfg_path(self) -> str:
@@ -485,6 +482,7 @@ class Worker:
                                f"{(err or b'').decode(errors='replace')[:200]}")
 
     async def _spawn(self, argv: list[str], cwd: str | None, env: dict) -> None:
+        assert_no_cli(argv)   # the guard: a worker never starts through `claude -p` again
         self.proc = await asyncio.create_subprocess_exec(
             *argv, cwd=cwd, env=env, limit=64 * 1024 * 1024,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -652,68 +650,14 @@ class Worker:
                         raise RepoMissing(f"{self.project}'s repo ({config.tilde(self.cwd)}) isn't on the standby host "
                                           f"(missing or empty there), so its agent can't run until "
                                           f"{config.WORKSTATION} is back (the work there is untouched)")
-            if backend(self.project) == "sdk" and await self._start_sdk_detached(env):
-                return
-            await self._write_mcp_cfg()
-            argv, cwd = self._attach_argv(env)
-            await self._spawn(argv, cwd, env)
-            self._via_runner = True
-            self._expect_header = True
-            self.backend = "cli"
-            self.started_once = True
-            self.started_at = time.time()
-            self._reader = asyncio.create_task(self._read_loop())
-            self.set_status("idle")
-            log.info("worker %s started detached pid=%s", self.id, self.proc.pid)
+            await self._start_sdk_detached(env)   # raises when it can't start: no CLI fallback
             return
-        if backend(self.project) == "sdk" and await self._start_sdk():
-            return
-        self.backend = "cli"
-        if self.wh()[0]:
-            # A Aetheris restart kills the ssh link but not the remote claude, which keeps working orphaned (its
-            # output goes nowhere). Resuming next to it gave two workers on one session/repo, so kill any
-            # survivor holding this session first.
-            from . import failover, placement
-            on_sb = failover.on_standby() and placement.on_default(self)
-            if on_sb:
-                # a repo that isn't on the standby (or is an empty directory there) can't run here: say so plainly
-                # instead of starting a process that exits rc=3 with nobody told
-                q = shlex.quote(self.cwd)
-                rc_, out_ = await failover.ssh(self.wh()[0], f"test -d {q} && [ -n \"$(ls -A {q} 2>/dev/null)\" ] "
-                                                                    "&& echo present || echo missing", 30)
-                if "missing" in (out_ or ""):
-                    db.audit("aetheris", "worker_repo_missing", f"{self.id} ({self.project}): {self.cwd}")
-                    raise RepoMissing(f"{self.project}'s repo ({config.tilde(self.cwd)}) isn't on the standby host "
-                                      f"(missing or empty there), so its agent can't run until "
-                                      f"{config.WORKSTATION} is back (the work there is untouched)")
-            # on the standby a missing directory means the repo was not copied there whole: never start a session
-            # in an empty directory (it would look like the work is gone)
-            mk = (f"{{ test -d {shlex.quote(self.cwd)} || {{ echo 'aetheris: this repo is not on the standby host' "
-                  f">&2; exit 3; }}; }}" if on_sb else f"mkdir -p {shlex.quote(self.cwd)}")
-            remote = (f"{reap_cmd(self.session_id)}; "
-                      f"{mk} && cd {shlex.quote(self.cwd)} && "
-                      f"PATH=$HOME/.local/bin:$PATH MCP_TOOL_TIMEOUT={env['MCP_TOOL_TIMEOUT']} "
-                      f"AETHERIS_WORKER_ID={shlex.quote(self.id)} exec "
-                      + " ".join(shlex.quote(c) for c in self._cmd()))
-            argv, run_cwd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", self.wh()[0], remote], None
-        else:
-            Path(self.cwd).mkdir(parents=True, exist_ok=True)
-            argv, run_cwd = self._cmd(), self.cwd
-        await self._write_mcp_cfg()
-        await self._spawn(argv, run_cwd, env)
-        self._via_runner = False
-        self._expect_header = False
-        self.started_once = True
-        self.started_at = time.time()
-        self._reader = asyncio.create_task(self._read_loop())
-        self.set_status("idle")
-        log.info("worker %s started pid=%s", self.id, self.proc.pid)
 
     async def _start_sdk_detached(self, env: dict) -> bool:
         """workers.backend: sdk under the detached runtime: the runner on the worker host runs the SDK session
         (worker_sdk.host_serve), so it outlives our link and our restarts like a CLI agent. The runner's header is
-        read here: an SDK that can't start there (not installed, the session failed) -> audit worker_sdk_fallback,
-        False (the caller starts the CLI agent instead)."""
+        read here: an SDK that can't start there (not installed, the session failed) -> audit worker_sdk_start_failed
+        and raise (there is no CLI fallback any more)."""
         from . import governor, worker_sdk
         h: dict = {}
         try:
@@ -740,7 +684,7 @@ class Worker:
             try:
                 h = await asyncio.wait_for(header(), SDK_START_S)
             except asyncio.TimeoutError:
-                await self.runner("stop", 40)   # it may still be coming up: never leave it beside the CLI agent
+                await self.runner("stop", 40)   # it may still be coming up: never leave a half-started runner
                 raise RuntimeError(f"the runner gave no answer in {SDK_START_S}s")
             if not h.get("alive"):
                 err = h.get("error") or ""
@@ -758,9 +702,12 @@ class Worker:
                 except ProcessLookupError:
                     pass
             self.proc = None
-            db.audit("aetheris", "worker_sdk_fallback", f"{self.id}: {type(e).__name__}: {e}"[:300])
-            log.warning("worker %s: detached Agent SDK start failed (%s); using the CLI", self.id, e)
-            return False
+            db.audit("aetheris", "worker_sdk_start_failed", f"{self.id}: {type(e).__name__}: {e}"[:300])
+            log.error("worker %s: Agent SDK start failed: %s", self.id, e)
+            if isinstance(e, (RepoMissing, CLIBackendRemoved)):
+                raise
+            raise RuntimeError(f"{self.project}'s agent ({self.id}) could not start on the Agent SDK: "
+                               f"{type(e).__name__}: {e}"[:400]) from e
         self._via_runner = True
         self._expect_header = False
         self.backend = "sdk"
@@ -818,9 +765,8 @@ class Worker:
         except RepoMissing:
             raise   # not an SDK problem: the CLI would hit the same missing repo, so no fallback
         except Exception as e:
-            db.audit("aetheris", "worker_sdk_fallback", f"{self.id}: {type(e).__name__}: {e}"[:300])
-            log.warning("worker %s: Agent SDK start failed (%s); using the CLI", self.id, e)
-            return False
+            db.audit("aetheris", "worker_sdk_start_failed", f"{self.id}: {type(e).__name__}: {e}"[:300])
+            raise RuntimeError(f"{self.id} could not start on the Agent SDK: {type(e).__name__}: {e}"[:400]) from e
         self.backend = "sdk"
         self._via_runner = False
         self._expect_header = False
@@ -1416,11 +1362,17 @@ def _reap_local(session_id: str, wid: str = "") -> None:
     subprocess.run(["bash", "-c", reap_cmd(session_id, wid=wid)], capture_output=True, timeout=15)
 
 
-def agent_limits_json() -> str:
+def agent_limits_json(host_id: str | None = None) -> str:
     """workers.limits as the JSON the host's agent_runner reads (AETHERIS_AGENT_LIMITS): the agents' slice and
-    per-unit limits (deploy/aetheris-agents.slice)."""
+    per-unit limits (deploy/aetheris-agents.slice). host_id: a workers.hosts entry's own `limits` override these (a
+    shared server gets e.g. memory_max 4G so agents can't squeeze its VMs)."""
     lim = config.get("workers.limits")
-    return json.dumps(lim if isinstance(lim, dict) else {}, separators=(",", ":"))
+    lim = dict(lim) if isinstance(lim, dict) else {}
+    if host_id:
+        h = (config.get("workers.hosts") or {}).get(host_id)
+        if isinstance(h, dict) and isinstance(h.get("limits"), dict):
+            lim.update(h["limits"])
+    return json.dumps(lim, separators=(",", ":"))
 
 
 def reconcile_archived() -> list[str]:

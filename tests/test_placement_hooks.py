@@ -37,18 +37,23 @@ def env(monkeypatch, tmp_path):
 
 
 def mk(host_id=None, cwd="/users/u/Projects/app"):
-    w = manager.create("PlaceProj", cwd, "builder", None, "t", host=host_id)
-    w._cmd = lambda: ["claude", "-p"]
-    return w
+    return manager.create("PlaceProj", cwd, "builder", None, "t", host=host_id)
+
+
+def spec(w):
+    """The Agent SDK session spec the detached start passes to _attach_argv (workers have no CLI argv)."""
+    from aetheris import worker_sdk
+    return worker_sdk.spec_for(w, "m", "", w.mcp_cfg_path(), None, w.started_once, False)
 
 
 def test_create_assigns_and_the_agent_runs_on_its_host(env):
     w = mk("gpu")
     assert placement.host_id(w) == "gpu" and w.wh() == ("u@gpu", "/users/u/aetheris")
-    argv, cwd = w._attach_argv(w._env())
+    argv, cwd = w._attach_argv(w._env(), sdk=spec(w))
     assert cwd is None and argv[0] == "ssh" and argv[-2] == "u@gpu"
     remote = argv[-1]
     assert "/users/u/aetheris/.venv/bin/python -m aetheris.agent_runner attach" in remote
+    assert " --sdk " in remote and remote.endswith(" -- claude")            # the SDK session, claude on that host
     assert "mkdir -p" in remote and "not on the standby host" not in remote   # the standby gate is the default's
     assert w._runner_py() == ("/users/u/aetheris/.venv/bin/python", "/users/u/aetheris")
     assert w._mcp_cfg_dict()["mcpServers"]
@@ -57,7 +62,7 @@ def test_create_assigns_and_the_agent_runs_on_its_host(env):
 def test_default_agent_is_unchanged(env):
     w = mk(None, cwd="/users/you/Projects/app")
     assert placement.on_default(w) and w.wh() == ("box", "/users/you/aetheris") and w._on() == {}
-    remote = w._attach_argv(w._env())[0][-1]
+    remote = w._attach_argv(w._env(), sdk=spec(w))[0][-1]
     assert "not on the standby host" in remote                               # still gated while failed over
     asyncio.run(w.runner("status"))
     assert env[-1][1] == {}                                                  # host.sh called exactly as before

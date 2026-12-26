@@ -1,6 +1,8 @@
 """Shared test environment: a throwaway data dir and a generic test config (never the real one).
 Import it first: `import _setup  # noqa: F401` (tests/ is on sys.path when run as a script or under pytest)."""
 import os
+# tests never load this host's real worker login (agent_runner.worker_env): it must not reach a test or a log
+os.environ["AETHERIS_WORKER_ENV"] = "/nonexistent/aetheris-worker.env"
 import sys
 import tempfile
 from pathlib import Path
@@ -39,7 +41,7 @@ _pin_checkout()
 CONFIG = """
 assistant: {name: Aetheris}
 owner: {name: Alex, timezone: America/Los_Angeles}
-workers: {host_label: the workstation, backend: cli}   # tests drive the CLI path unless they opt in
+workers: {host_label: the workstation, backend: sdk}   # workers run only on the Agent SDK
 discord: {bridged_channels: [4242]}
 ssh:
   enabled: true

@@ -1,8 +1,10 @@
 # Workers: planners, builders and keeping them running
 
-The brain doesn't write code itself. It hands work to **Claude Code workers**: long-lived `claude -p
---input-format stream-json` sessions on the worker host, on your Claude subscription (the brain's API key is removed
-from their environment). Each worker belongs to a project (a directory, usually a git repo) and keeps its session, so
+The brain doesn't write code itself. It hands work to **Claude Code workers**: long-lived sessions on the worker
+host run through the **Claude Agent SDK** inside the detached runtime (`aetheris/agent_runner.py` owns the SDK
+client, `aetheris/worker_sdk.py`), on your Claude subscription (the brain's API key is removed from their
+environment). The Claude Code CLI backend (`claude -p`) is removed: a start that can't run on the SDK fails loudly
+(audit `worker_sdk_start_failed`), and a guard refuses any worker spawn in CLI print mode. Each worker belongs to a project (a directory, usually a git repo) and keeps its session, so
 it can be resumed at any time.
 
 ## Planner → builder
@@ -22,7 +24,7 @@ it can be resumed at any time.
 - You can talk to any worker directly: in the app, open the project's thread and write (start with "Aetheris, ..." to
   reach the brain instead). Archived projects stay off until you write to them or restore them.
 
-Why the CLI and not the Agent SDK for workers: [worker-sdk-evaluation.md](worker-sdk-evaluation.md).
+How the SDK backend works, and why it replaced the CLI: [worker-sdk-evaluation.md](worker-sdk-evaluation.md).
 
 ## Proactive loop
 
@@ -84,7 +86,7 @@ holds open, its output a file. The orchestrator's ssh only attaches, reading fro
 (kept in kv `runner_pos`). A dropped ssh link, a host blip or an orchestrator restart no longer ends agents: the
 link is re-attached (for `workers.reattach_minutes`) and, after a restart, every agent still running is attached
 again at startup. Stopping, suspending or interrupting an agent ends it on the host (`agent_runner stop`).
-`workers.backend: sdk` (the Agent SDK) is not detached.
+Every worker is an Agent SDK session inside this detached runtime: it survives orchestrator restarts the same way.
 
 New agent processes start only while there is room: at most `workers.max_agents` live (`max_agents_standby`
 on the failover standby), in waves of `wave_size` per `wave_seconds`, and never while the host's load per CPU or
@@ -93,3 +95,23 @@ memory use is above `max_load_per_cpu` / `max_mem_percent`; a start waits up to 
 Never `pkill -f claude` on a worker host: it ends every agent and the brain's own session. The brain refuses such
 commands (`aetheris/safe_kill.py`); `python -m aetheris.safe_kill PATTERN` kills matches but never itself, the
 orchestrator or an agent/brain session.
+
+## Worker hosts
+
+Agents can run on more than one machine (`workers.hosts`, `aetheris/placement.py`). To add one:
+
+1. On the brain host: `bash scripts/provision-worker-host.sh <admin ssh target> [--user aetheris]`. It is idempotent:
+   it creates the unprivileged user (lingering, with the brain host's ssh keys), installs uv and the `claude` binary
+   the Agent SDK drives, copies the brain's checkout to `~/aetheris` with a `.venv` holding `claude-agent-sdk`, and
+   writes `~/.config/aetheris/worker.env` (mode 600) with the long-lived `CLAUDE_CODE_OAUTH_TOKEN` from the brain's
+   env file (`claude setup-token`; it needs one browser sign-in, once). The token goes over stdin, never on a
+   command line. `agent_runner` loads it into every agent's environment.
+2. Add the host to `workers.hosts` (`target`, `remote_dir`, `label`, `max_agents`, and `limits` such as
+   `{memory_max: 4G}` for a server shared with VMs; they override `workers.limits` for agents there) and deploy.
+   Self-deploy keeps its checkout and `.venv` current from then on.
+3. With `workers.placement.mode: classify` and `light_host` set to it, light work (research, docs, web, servers)
+   starts there and heavy work (Android, emulators, Unreal/blender, GPU, desktop) stays on the default host.
+
+The proactive audit checks every worker host's Claude login (`claude auth status`, no usage) every
+`workers.login_check_minutes`; a missing or expired login is an urgent event for the owner
+(`aetheris/worker_hosts.py`).

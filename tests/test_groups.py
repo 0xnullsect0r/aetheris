@@ -602,7 +602,7 @@ def test_hook_blocks_a_guest_turn_git_push_and_an_approval_lets_it_run_once():
     with_client(go)
 
 
-def test_hook_decision_function_and_worker_settings():
+def test_hook_decision_function_and_worker_settings(monkeypatch):
     d = guest_policy.decide
     g = {"origin": "guest:3@testproject", "permissions": {"edit": "allow", "push": "ask"}, "grants": []}
     assert d(["edit"], g)[0] == "allow"
@@ -618,10 +618,19 @@ def test_hook_decision_function_and_worker_settings():
     assert c("mcp__aetheris__ask_human", {}) == []
     fresh()
     w = add_worker()
-    cmd = Worker._cmd(w)
-    s = json.loads(cmd[cmd.index("--settings") + 1])
+    w.cwd = "/tmp/aetheris-groups-hook"             # the local attach creates the repo dir: never in the real home
+    import _sdkstart                                # the real detached Agent SDK start, nothing spawned
+    spawned = []
+    _sdkstart.patch(monkeypatch, type(w), spawned)
+
+    async def start():
+        await Worker._start_sdk_detached(w, w._env())
+        w._reader.cancel()
+    asyncio.run(start())
+    spec, _ = _sdkstart.sdk_spec(spawned[0])
+    s = json.loads(spec["settings"])
     hook = s["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert "scripts/hooks/guest_policy.py" in hook and "--mcp-config" in hook and WRK not in " ".join(cmd)
+    assert "scripts/hooks/guest_policy.py" in hook and "--mcp-config" in hook and WRK not in " ".join(spawned[0])
 
 
 def test_only_the_turn_that_takes_the_envelope_answers_the_guest():

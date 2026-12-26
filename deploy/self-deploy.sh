@@ -62,6 +62,9 @@ R 'rm -rf ~/aetheris.bak && cp -a ~/aetheris ~/aetheris.bak && { [ -f ~/.config/
 
 if [ -n "$WORKER_COPY" ] && [ "$(realpath -m "$WORKER_COPY")" != "$(realpath -m "$SRC")" ]; then
   rsync -a $EX "$SRC"/ "$WORKER_COPY/"
+  # its .venv runs the agents (the Agent SDK lives there): it follows every deploy, or no worker can start here
+  (cd "$WORKER_COPY" && { command -v uv >/dev/null && uv sync -q || ~/.local/bin/uv sync -q; }) \
+    || { echo "[self-deploy] uv sync of the worker copy failed (agents need claude-agent-sdk there)"; exit 2; }
 fi
 if [ -n "$VM" ]; then
   rsync -a $EX "$SRC"/ "$VM:aetheris/" || { echo "[self-deploy] rsync to $VM failed"; exit 2; }

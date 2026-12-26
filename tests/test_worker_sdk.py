@@ -2,7 +2,7 @@
 appended to Claude Code's, MCP servers, hook settings, replay, name, resume vs new session id), the CLI always
 started without ANTHROPIC_API_KEY (subscription only; remote hosts over ssh with the same reap/repo prefix), the
 process-shaped adapter (stdin lines -> SDK writes, raw messages -> stdout lines, interrupt keeps the process), and
-the fallback to the CLI backend when the SDK can't start. (Live checks: send, interrupt without restart, resume by
+an SDK that can't start raising (audit worker_sdk_start_failed), never falling back to a CLI process. (Live checks: send, interrupt without restart, resume by
 session id, and CLI<->SDK resume of one session were run against real Claude Code.)"""
 import asyncio
 import json
@@ -151,11 +151,10 @@ def test_known_exit_status_is_kept():
     assert asyncio.run(go()) == 137
 
 
-def test_worker_uses_the_sdk_and_falls_back_to_the_cli(monkeypatch):
+def test_worker_uses_the_sdk_and_a_failed_start_raises_without_a_cli(monkeypatch):
+    import pytest
     w = mkworker("wsd2")
-    config.C.setdefault("workers", {})["backend"] = "sdk"
-    old_detached = config.C["workers"].get("detached")
-    config.C["workers"]["detached"] = False   # the in-process SDKProcess (the detached path: test_worker_backend)
+    config.C.setdefault("workers", {})["backend"] = "cli"     # a stale config: ignored, logged
     old_host = config.WORKER_HOST
     config.WORKER_HOST = ""
     started = []
@@ -168,42 +167,32 @@ def test_worker_uses_the_sdk_and_falls_back_to_the_cli(monkeypatch):
         started.append(opts)
         return FakeProc()
     monkeypatch.setattr(worker_sdk.SDKProcess, "start", staticmethod(ok_start))
-    monkeypatch.setattr(workers, "is_archived", lambda p: False)
+    monkeypatch.setattr(worker_sdk, "available", lambda: True)
 
-    async def room(w=None):
-        return None   # capacity is not under test: no wave wait (earlier tests' starts) and no load probe
-    monkeypatch.setattr(workers.manager, "capacity_reason", room)
-    monkeypatch.setattr(workers.manager, "_starts", [])
+    async def no_exec(*argv, **kw):
+        raise AssertionError(f"a process was spawned: {argv[:3]}")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_exec)
     try:
-        asyncio.run(_ensure(w))
+        assert workers.backend() == "sdk"
+        asyncio.run(_start_sdk(w))                               # the in-process SDKProcess start
         assert w.backend == "sdk" and started and started[0].cli_path.endswith("wsd2-claude")
 
         async def bad_start(opts):
             raise RuntimeError("no sdk")
         monkeypatch.setattr(worker_sdk.SDKProcess, "start", staticmethod(bad_start))
-        cli = []
-
-        async def fake_exec(*argv, **kw):
-            cli.append(argv)
-            return FakeProc()
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         w2 = mkworker("wsd3")
-        asyncio.run(_ensure(w2))
-        assert w2.backend == "cli" and cli and "--input-format" in cli[0]
-        assert db.one("SELECT 1 FROM audit WHERE action='worker_sdk_fallback'")
-        config.C["workers"]["backend"] = "cli"
-        assert workers.backend() == "cli"
+        with pytest.raises(RuntimeError, match="no sdk"):
+            asyncio.run(_start_sdk(w2))
+        assert w2.proc is None and not w2.started_once
+        assert db.one("SELECT 1 FROM audit WHERE action='worker_sdk_start_failed' AND detail LIKE 'wsd3%'")
+        assert not db.one("SELECT 1 FROM audit WHERE action='worker_sdk_fallback' AND detail LIKE 'wsd3%'")
     finally:
         config.WORKER_HOST = old_host
-        config.C["workers"]["backend"] = "cli"
-        if old_detached is None:
-            config.C["workers"].pop("detached", None)
-        else:
-            config.C["workers"]["detached"] = old_detached
+        config.C["workers"]["backend"] = "sdk"
 
 
-async def _ensure(w):
-    await w.ensure_running()
+async def _start_sdk(w):
+    await w._start_sdk()
     w._reader.cancel()
 
 

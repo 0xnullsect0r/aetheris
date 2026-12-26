@@ -1,8 +1,8 @@
-"""Offline: workers.backend() (cli default, sdk opt-in, anything else -> cli; workers.backend_overrides per
-project), Worker.detached() (follows workers.detached on both backends), ensure_running on the sdk backend: detached
-(the runner on the worker host runs the SDK session: attach argv with --sdk and the session spec, the runner's
-header read at start, fallback to the CLI agent with audit worker_sdk_fallback when the runner can't start it,
-reattach keeps the backend) and not detached (SDKProcess in-process, fallback to the plain CLI), and interrupt()
+"""Offline: workers.backend() (always sdk: workers.backend: cli and cli overrides are logged and ignored),
+Worker.detached() (always True), ensure_running (the runner on the worker host runs the SDK session: attach argv
+with --sdk and the session spec, the runner's header read at start; a runner that can't start it -> audit
+worker_sdk_start_failed and raise, never a CLI agent; reattach keeps the backend), the legacy in-process _start_sdk
+(SDKProcess; raises instead of falling back to the CLI), and interrupt()
 (a detached SDK session gets the interrupt control line and keeps its process; proc.interrupt() keeps an in-process
 SDK process; a failing SDK interrupt or a CLI process ends the process and suspends)."""
 import asyncio
@@ -81,64 +81,53 @@ class FakeSDKProc(FakeCLIProc):
 
 # ------------------------------------------------------------------ backend()
 
-def test_backend_default_is_cli():
+def test_backend_is_always_sdk(caplog):
+    for v in (None, "", "sdk", "SDK", " sdk ", True, "api", "agent-sdk", "subscription"):
+        config.C["workers"]["backend"] = v
+        assert workers.backend() == "sdk"
     config.C["workers"].pop("backend", None)
-    assert workers.backend() == "cli"
-    config.C["workers"]["backend"] = None
-    assert workers.backend() == "cli"
-    config.C["workers"]["backend"] = ""
-    assert workers.backend() == "cli"
+    assert workers.backend() == "sdk"
+    assert config.DEFAULTS["workers"]["backend"] == "sdk"
 
 
-def test_backend_sdk_and_unknown_values():
+def test_backend_cli_is_ignored_with_a_warning(caplog):
+    for v in ("cli", " CLI "):
+        config.C["workers"]["backend"] = v
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="aetheris.workers"):
+            assert workers.backend() == "sdk"
+        assert any("no longer supported" in r.getMessage() for r in caplog.records)
     config.C["workers"]["backend"] = "sdk"
-    assert workers.backend() == "sdk"
-    config.C["workers"]["backend"] = "SDK"
-    assert workers.backend() == "sdk"
-    config.C["workers"]["backend"] = "cli"
-    assert workers.backend() == "cli"
-    for junk in ("api", "agent-sdk", "subscription"):
-        config.C["workers"]["backend"] = junk
-        assert workers.backend() == "cli"
-
-
-def test_backend_tolerates_odd_yaml_values():
-    config.C["workers"]["backend"] = " sdk "
-    assert workers.backend() == "sdk"
-    config.C["workers"]["backend"] = True
-    assert workers.backend() == "cli"
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="aetheris.workers"):
+        assert workers.backend() == "sdk"
+    assert not any("no longer supported" in r.getMessage() for r in caplog.records)
 
 
 # ------------------------------------------------------------------ detached()
 
-def test_detached_follows_the_flag_on_both_backends():
+def test_detached_is_always_true():
     w = mkworker("wbk1")
     for b in ("cli", "sdk"):
         config.C["workers"]["backend"] = b
-        config.C["workers"].pop("detached", None)
-        assert w.detached() is True                  # detached is the default: the SDK runs inside the runner
-        config.C["workers"]["detached"] = False
-        assert w.detached() is False
-        config.C["workers"]["detached"] = True
-        assert w.detached() is True
+        for d in (None, False, True):
+            config.C["workers"]["detached"] = d
+            assert w.detached() is True                  # SDK sessions always run inside the runner
 
 
-# ------------------------------------------------------------------ backend_overrides
+# ------------------------------------------------------------------ backend_overrides (removed)
 
-def test_backend_overrides_per_project():
-    config.C["workers"]["backend"] = "cli"
-    config.C["workers"]["backend_overrides"] = {"sdkcanary": "sdk", "legacy": " CLI ", "junk": "api", "none": None}
-    assert workers.backend("sdkcanary") == "sdk"
-    assert workers.backend("other") == "cli" and workers.backend() == "cli"
+def test_backend_overrides_are_gone_and_a_cli_override_is_ignored(caplog):
+    assert "backend_overrides" not in config.DEFAULTS["workers"]
     config.C["workers"]["backend"] = "sdk"
-    assert workers.backend("legacy") == "cli"        # a project can opt out of a global sdk too
-    assert workers.backend("junk") == "sdk" and workers.backend("none") == "sdk"   # bad values: the global one
-    config.C["workers"]["backend_overrides"] = ["sdkcanary"]     # not a mapping: ignored
-    config.C["workers"]["backend"] = "cli"
-    assert workers.backend("sdkcanary") == "cli"
+    config.C["workers"]["backend_overrides"] = {"legacy": " CLI ", "junk": "api", "none": None}
+    with caplog.at_level("WARNING", logger="aetheris.workers"):
+        assert workers.backend("legacy") == "sdk"
+    assert any("no longer supported" in r.getMessage() and "legacy" in r.getMessage() for r in caplog.records)
+    assert workers.backend("junk") == "sdk" and workers.backend("none") == "sdk" and workers.backend() == "sdk"
+    config.C["workers"]["backend_overrides"] = ["legacy"]       # not a mapping: ignored
+    assert workers.backend("legacy") == "sdk"
     config.C["workers"].pop("backend_overrides", None)
-    assert workers.backend("sdkcanary") == "cli"
-    assert config.DEFAULTS["workers"]["backend_overrides"] == {}
 
 
 # ------------------------------------------------------------------ ensure_running on sdk
@@ -164,9 +153,19 @@ async def _ensure(w):
         w._reader.cancel()
 
 
-def test_sdk_backend_starts_through_sdkprocess_without_runner(monkeypatch):
-    config.C["workers"]["backend"] = "sdk"
-    config.C["workers"]["detached"] = False
+def _no_exec(monkeypatch):
+    async def no_exec(*a, **k):
+        raise AssertionError(f"a process was spawned: {a[:3]}")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_exec)
+
+
+async def _start_sdk(w):
+    await w._start_sdk()
+    if w._reader:
+        w._reader.cancel()
+
+
+def test_legacy_in_process_sdk_start_uses_sdkprocess_without_runner(monkeypatch):
     calls = _no_runner(monkeypatch)
     started = []
 
@@ -175,57 +174,40 @@ def test_sdk_backend_starts_through_sdkprocess_without_runner(monkeypatch):
         return FakeSDKProc()
     monkeypatch.setattr(worker_sdk, "available", lambda: True)
     monkeypatch.setattr(worker_sdk.SDKProcess, "start", staticmethod(start))
-
-    async def no_exec(*a, **k):
-        raise AssertionError("CLI spawned although the SDK started")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_exec)
+    _no_exec(monkeypatch)
     w = mkworker("wbk2")
-    asyncio.run(_ensure(w))
+    asyncio.run(_start_sdk(w))
     assert calls == [] and len(started) == 1
     assert w.backend == "sdk" and isinstance(w.proc, FakeSDKProc)
     assert w._via_runner is False and w._expect_header is False and w.started_once
-    assert status("wbk2") == "idle" and not audits("worker_sdk_fallback", "wbk2")
+    assert status("wbk2") == "idle" and not audits("worker_sdk_start_failed", "wbk2")
 
 
-def test_sdk_unavailable_falls_back_to_plain_cli(monkeypatch):
-    config.C["workers"]["backend"] = "sdk"
-    config.C["workers"]["detached"] = False
+def test_legacy_in_process_sdk_unavailable_raises_and_never_spawns_a_cli(monkeypatch):
     calls = _no_runner(monkeypatch)
     monkeypatch.setattr(worker_sdk, "available", lambda: False)
 
     async def start(opts):
         raise AssertionError("SDKProcess.start called although the SDK is unavailable")
     monkeypatch.setattr(worker_sdk.SDKProcess, "start", staticmethod(start))
-    cli = []
-
-    async def fake_exec(*argv, **kw):
-        cli.append(argv)
-        return FakeCLIProc()
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    _no_exec(monkeypatch)
     w = mkworker("wbk3")
-    asyncio.run(_ensure(w))
-    assert calls == []                                   # still not detached: the fallback is the plain CLI
-    assert w.backend == "cli" and cli and "--input-format" in cli[0] and w._via_runner is False
-    a = audits("worker_sdk_fallback", "wbk3")
+    with pytest.raises(RuntimeError, match="not installed"):
+        asyncio.run(_start_sdk(w))
+    assert calls == [] and w.proc is None and not w.started_once
+    a = audits("worker_sdk_start_failed", "wbk3")
     assert a and "not installed" in a[0]["detail"]
+    assert not audits("worker_sdk_fallback", "wbk3")
 
 
-def test_cli_backend_never_touches_the_sdk(monkeypatch):
-    config.C["workers"]["backend"] = "cli"
-    config.C["workers"]["detached"] = False
-
-    async def start(opts):
-        raise AssertionError("SDK used on the cli backend")
-    monkeypatch.setattr(worker_sdk.SDKProcess, "start", staticmethod(start))
-    cli = []
-
-    async def fake_exec(*argv, **kw):
-        cli.append(argv)
-        return FakeCLIProc()
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    w = mkworker("wbk4")
+def test_cli_config_still_starts_the_sdk_in_the_runner(monkeypatch):
+    config.C["workers"]["backend"] = "cli"                       # a stale config: ignored
+    config.C["workers"]["detached"] = False                      # ignored too
+    w, spawned, _ = _detached_sdk(monkeypatch, [FakeAttach([_hdr()])], "wbk4")
     asyncio.run(_ensure(w))
-    assert w.backend == "cli" and cli and not audits("worker_sdk_fallback", "wbk4")
+    assert len(spawned) == 1 and "--sdk" in spawned[0] and "-p" not in spawned[0]
+    assert "--input-format" not in spawned[0]
+    assert w.backend == "sdk" and w._via_runner and not audits("worker_sdk_start_failed", "wbk4")
 
 
 # ------------------------------------------------------------------ interrupt()
@@ -274,14 +256,14 @@ def test_interrupt_dead_sdk_process_is_not_interrupted(monkeypatch):
     assert p.interrupts == 0 and p.terminated == 0 and status("wbk7") == "suspended" and not w.busy
 
 
-def test_interrupt_cli_process_terminates(monkeypatch):
-    config.C["workers"]["backend"] = "cli"
-    config.C["workers"]["detached"] = False
+def test_interrupt_process_without_sdk_control_is_ended(monkeypatch):
+    config.C["workers"]["detached"] = False                      # ignored: always detached, so the runner is stopped
     runner_calls = _no_end_detached(monkeypatch)
     w = mkworker("wbk8")
     w.proc, w.busy, w._via_runner = FakeCLIProc(), True, False
     asyncio.run(w.interrupt())
-    assert w.proc.terminated == 1 and runner_calls == [] and status("wbk8") == "suspended" and not w.busy
+    assert w.proc.terminated == 1 and status("wbk8") == "suspended" and not w.busy
+    assert runner_calls and runner_calls[0][0] == "stop"
 
 
 def test_interrupt_detached_cli_stops_runner(monkeypatch):
@@ -342,7 +324,7 @@ def test_sdk_on_standby_repo_missing_raises_without_fallback(monkeypatch):
 def test_sdk_on_standby_never_creates_the_repo_dir(monkeypatch):
     w, started, prefixes, sshs = _sdk_on_standby(monkeypatch, "wbk10", "present")
     monkeypatch.setattr(workers.Worker, "_write_mcp_cfg", lambda self: asyncio.sleep(0))
-    asyncio.run(_ensure(w))
+    asyncio.run(_start_sdk(w))                                   # the legacy in-process start (its wrapper prefix)
     assert len(started) == 1 and w.backend == "sdk"
     assert sshs and "ls -A" in sshs[0]
     assert "mkdir -p" not in prefixes[0] and "test -d" in prefixes[0] and "exit 3" in prefixes[0]
@@ -465,47 +447,53 @@ def test_detached_sdk_resume_uses_the_session_id(monkeypatch):
     assert spec["resume"] == w.session_id and "session_id" not in spec
 
 
-def test_detached_sdk_that_cannot_start_falls_back_to_the_cli_agent(monkeypatch):
+def _failed_start(w, wid):
+    with pytest.raises(RuntimeError) as ei:
+        asyncio.run(_ensure(w))
+    assert not isinstance(ei.value, workers.RepoMissing)
+    assert w.proc is None and not w.started_once and w._reader is None
+    assert not audits("worker_sdk_fallback", wid)
+    return str(ei.value), audits("worker_sdk_start_failed", wid)
+
+
+def test_detached_sdk_that_cannot_start_raises_and_never_starts_a_cli(monkeypatch):
     config.C["workers"]["backend"] = "sdk"
     bad = FakeAttach([_hdr(alive=False, started=False, error="claude-agent-sdk is not installed for /x/python")])
-    cli = FakeAttach([])
-    w, spawned, runner_calls = _detached_sdk(monkeypatch, [bad, cli], "wbk13")
-    asyncio.run(_ensure(w))
-    assert len(spawned) == 2 and "--sdk" in spawned[0] and "--sdk" not in spawned[1]
-    assert "--input-format" in spawned[1]                        # the CLI agent, still detached
-    assert w.proc is cli and w.backend == "cli" and w._via_runner and w._expect_header
-    a = audits("worker_sdk_fallback", "wbk13")
+    w, spawned, runner_calls = _detached_sdk(monkeypatch, [bad], "wbk13")
+    msg, a = _failed_start(w, "wbk13")
+    assert len(spawned) == 1 and "--sdk" in spawned[0]           # one attempt, on the SDK: no CLI agent after it
+    assert bad.killed == 1 and "not installed" in msg and "Agent SDK" in msg
     assert a and "not installed" in a[0]["detail"]
 
 
-def test_detached_sdk_no_header_falls_back_with_the_stderr(monkeypatch):
+def test_detached_sdk_no_header_raises_with_the_stderr(monkeypatch):
     config.C["workers"]["backend"] = "sdk"
     dead = FakeAttach([], stderr=b"ssh: connect to host x: Connection refused")
     dead.stdout = FakeLines([b""])                               # EOF at once: no header
-    w, spawned, _ = _detached_sdk(monkeypatch, [dead, FakeAttach([])], "wbk14")
-    asyncio.run(_ensure(w))
-    assert w.backend == "cli" and len(spawned) == 2
-    assert "Connection refused" in audits("worker_sdk_fallback", "wbk14")[0]["detail"]
+    w, spawned, _ = _detached_sdk(monkeypatch, [dead], "wbk14")
+    msg, a = _failed_start(w, "wbk14")
+    assert len(spawned) == 1 and "Connection refused" in msg
+    assert "Connection refused" in a[0]["detail"]
 
 
-def test_detached_sdk_timeout_stops_the_runner_before_the_cli(monkeypatch):
+def test_detached_sdk_timeout_stops_the_runner_and_raises(monkeypatch):
     config.C["workers"]["backend"] = "sdk"
     monkeypatch.setattr(workers, "SDK_START_S", 0.2)
-    w, spawned, runner_calls = _detached_sdk(monkeypatch, [FakeAttach([]), FakeAttach([])], "wbk15")
-    asyncio.run(_ensure(w))
-    assert runner_calls == ["stop"] and w.backend == "cli" and len(spawned) == 2
-    assert "no answer" in audits("worker_sdk_fallback", "wbk15")[0]["detail"]
+    w, spawned, runner_calls = _detached_sdk(monkeypatch, [FakeAttach([])], "wbk15")
+    msg, a = _failed_start(w, "wbk15")
+    assert runner_calls == ["stop"] and len(spawned) == 1
+    assert "no answer" in msg and "no answer" in a[0]["detail"]
 
 
-def test_backend_override_starts_the_canary_on_sdk_only(monkeypatch):
-    config.C["workers"]["backend"] = "cli"
-    config.C["workers"]["backend_overrides"] = {"sdkcanary": "sdk"}
-    w, spawned, _ = _detached_sdk(monkeypatch, [FakeAttach([_hdr()]), FakeAttach([])], "wbk16", "sdkcanary")
+def test_a_cli_override_project_still_starts_on_the_sdk(monkeypatch):
+    config.C["workers"]["backend"] = "sdk"
+    config.C["workers"]["backend_overrides"] = {"legacy": "cli"}
+    w, spawned, _ = _detached_sdk(monkeypatch, [FakeAttach([_hdr()]), FakeAttach([_hdr()])], "wbk16", "legacy")
     asyncio.run(_ensure(w))
     assert "--sdk" in spawned[0] and w.backend == "sdk"
-    w2 = mkworker("wbk17")                                       # another project: the global cli
+    w2 = mkworker("wbk17")                                       # another project: the same
     asyncio.run(_ensure(w2))
-    assert "--sdk" not in spawned[1] and "--input-format" in spawned[1]
+    assert "--sdk" in spawned[1] and "--input-format" not in spawned[1] and w2.backend == "sdk"
 
 
 def test_detached_sdk_open_turn_on_start_is_running(monkeypatch):

@@ -201,12 +201,26 @@ def test_exit_mid_turn_ends_the_turn_with_a_notice():
     assert ("exit", 1) in sink.calls
 
 
-def test_partial_messages_flag_only_with_the_app():
+def test_partial_messages_flag_only_with_the_app(monkeypatch):
     config.APP_TOKEN = "tok"
     w = manager.create("TestProject", "/tmp/tp", "builder", None, "x")
-    assert "--include-partial-messages" in w._cmd()
+    assert _started_spec(w, monkeypatch)["partial"] is True        # the Agent SDK's include_partial_messages
     config.APP_TOKEN = ""
-    assert "--include-partial-messages" not in w._cmd()
+    assert _started_spec(w, monkeypatch)["partial"] is False
+
+
+def _started_spec(w, monkeypatch):
+    """The session spec the real detached Agent SDK start passes to the runner (nothing spawned)."""
+    import _sdkstart
+    spawned = []
+    _sdkstart.patch(monkeypatch, type(w), spawned)
+
+    async def go():
+        await w._start_sdk_detached(w._env())
+        w._reader.cancel()
+    asyncio.run(go())
+    w.proc = None
+    return _sdkstart.sdk_spec(spawned[0])[0]
 
 
 def test_flatten():

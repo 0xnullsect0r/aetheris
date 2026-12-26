@@ -102,10 +102,12 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   max_load_per_cpu: 0.85           # ...and none while the host's load per CPU or memory use is above these
   max_mem_percent: 85
   capacity_wait_minutes: 20        # a start waits this long for room, then fails with the reason
-  backend: cli                     # cli (claude -p) | sdk (Claude Agent SDK, run inside the detached runtime on the
-                                   # worker host, which needs claude-agent-sdk in its checkout's .venv; falls back to
-                                   # cli, audit worker_sdk_fallback)
-  backend_overrides: {}            # per project, read at each start: {project: sdk|cli} (e.g. {sdkcanary: sdk})
+  backend: sdk                     # always sdk: the Claude Agent SDK inside the detached runtime on the worker host
+                                   # (its checkout's .venv needs claude-agent-sdk; self-deploy syncs it). The Claude
+                                   # Code CLI backend (claude -p) is removed; a start that can't run fails loudly
+  login_check: true                # every worker host's Claude login, from the proactive audit (aetheris/worker_hosts.py)
+  login_check_minutes: 30          # `claude auth status` there (no usage); missing or expired = an urgent event...
+  login_alert_hours: 6             # ...repeated at most this often per host
   limits:                          # per-agent limits on the worker host, so a swarm can't overload it
     enabled: true                  # every agent unit runs in the user slice aetheris-agents.slice (written to
                                    # ~/.config/systemd/user/ by aetheris/agent_runner.py; see deploy/)

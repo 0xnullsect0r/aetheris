@@ -1,5 +1,5 @@
 """Offline: worker detached mode (aetheris.agent_runner). The attach argv (ssh keepalive, attach <id> <gen> <offset>
---reap <sid> -- <claude cmd>), the stream reader (runner header -> generation/offset persisted in kv runner_pos, byte
+--reap <sid> --sdk <session spec> -- <claude path>; no spec -> CLIBackendRemoved), the stream reader (runner header -> generation/offset persisted in kv runner_pos, byte
 counting, exit line = the agent's real rc), re-linking when the stream ends without an exit line, runner('stop') on
 stop/suspend/halt, reattach() after our restart (busy while a turn is open) and Manager.reattach_detached().
 asyncio.create_subprocess_exec and host.sh are faked: nothing is started, nothing reaches a network."""
@@ -16,7 +16,12 @@ import pytest  # noqa: E402
 from aetheris import config, db, events, failover, host, workers  # noqa: E402
 from aetheris.workers import KV_RUNNER_POS, Sink, Worker, manager  # noqa: E402
 
-CMD = ["claude", "-p", "--output-format", "stream-json"]
+
+
+def spec(w) -> dict:
+    """The Agent SDK session spec the detached start passes to _attach_argv (workers have no CLI argv)."""
+    from aetheris import worker_sdk
+    return worker_sdk.spec_for(w, "m", "sys", w.mcp_cfg_path(), None, w.started_once, False)
 _real_sleep = asyncio.sleep
 
 
@@ -118,7 +123,7 @@ def env(monkeypatch, tmp_path):
     """A clean detached-mode setup: fake create_subprocess_exec (pops prepared procs), fake host.sh (records
     runner ops), fast sleeps, no events, no worker host."""
     wcfg = dict(config.C.get("workers") or {})
-    wcfg.update(detached=True, backend="cli", reattach_minutes=1)
+    wcfg.update(detached=True, backend="sdk", reattach_minutes=1)
     monkeypatch.setitem(config.C, "workers", wcfg)
     monkeypatch.setattr(config, "WORKER_HOST", "")
     monkeypatch.setattr(config, "APP_TOKEN", "", raising=False)
@@ -160,7 +165,6 @@ def env(monkeypatch, tmp_path):
 
 def mk(st, status=None) -> Worker:
     w = manager.create("TestProject", st["cwd"], "builder", None, "build it")
-    w._cmd = lambda: list(CMD)
     if status:
         w.set_status(status)
     return w
@@ -175,10 +179,14 @@ def pos(wid):
 def test_attach_argv_local_full_and_attach_only(env):
     w = mk(env)
     e = w._env()
-    argv, cwd = w._attach_argv(e)
+    sp = spec(w)
+    argv, cwd = w._attach_argv(e, sdk=sp)
     py, root = w._runner_py()
-    assert argv == [py, "-m", "aetheris.agent_runner", "attach", w.id, "-", "0", "--reap", w.session_id, "--"] + CMD
+    assert argv == [py, "-m", "aetheris.agent_runner", "attach", w.id, "-", "0", "--reap", w.session_id,
+                    "--sdk", json.dumps(sp, separators=(",", ":")), "--", str(config.CLAUDE_BIN)]
     assert cwd == env["cwd"] and os.path.isdir(cwd) and e["PYTHONPATH"] == root
+    with pytest.raises(workers.CLIBackendRemoved):   # no session spec: there is no CLI argv to start any more
+        w._attach_argv(w._env())
     # a known position (from the kv after a restart) is passed through; attach_only never carries a command
     db.kv_set(KV_RUNNER_POS, {w.id: ["gen7", 1234]})
     argv, _ = w._attach_argv(w._env(), attach_only=True)
@@ -194,18 +202,19 @@ def test_attach_argv_ssh_keepalive(env, monkeypatch):
     monkeypatch.setitem(config.C["workers"], "ssh_keepalive_s", 7)
     monkeypatch.setitem(config.C["workers"], "ssh_keepalive_count", 3)
     w = mk(env)
-    argv, cwd = w._attach_argv(w._env())
+    argv, cwd = w._attach_argv(w._env(), sdk=spec(w))
     assert cwd is None and argv[0] == "ssh" and argv[-2] == "box"
     assert "ServerAliveInterval=7" in argv and "ServerAliveCountMax=3" in argv and "BatchMode=yes" in argv
     remote = argv[-1]
-    assert f"-m aetheris.agent_runner attach {w.id} - 0 --reap {w.session_id} -- claude -p" in remote
+    assert f"-m aetheris.agent_runner attach {w.id} - 0 --reap {w.session_id} --sdk " in remote
+    assert remote.endswith(" -- claude") and "claude -p" not in remote
     assert "printf" not in remote and "mkdir -p" in remote and " exec " in remote   # the MCP config is never on argv
     # attach only: no mcp file write, no cd, no command
     argv, _ = w._attach_argv(w._env(), attach_only=True)
     assert "--reap" not in argv[-1] and "printf" not in argv[-1] and argv[-1].endswith(f"attach {w.id} - 0")
     # default keepalive is 15 s
     monkeypatch.setitem(config.C["workers"], "ssh_keepalive_s", None)
-    argv, _ = w._attach_argv(w._env())
+    argv, _ = w._attach_argv(w._env(), sdk=spec(w))
     assert "ServerAliveInterval=15" in argv
 
 
@@ -481,6 +490,7 @@ def test_the_mcp_config_never_goes_on_a_command_line(monkeypatch, tmp_path):
     monkeypatch.setattr(W.Worker, "wh", lambda self: ("user@host", "/home/user/aetheris"))
     monkeypatch.setattr(W.Worker, "_runner_pos", lambda self: ("", 0), raising=False)
     monkeypatch.setattr(W.Worker, "_runner_py", lambda self: ("python3", "/home/user/aetheris"), raising=False)
-    monkeypatch.setattr(W.Worker, "_cmd", lambda self: ["claude", "--mcp-config", "/tmp/aetheris-wsec-mcp.json"])
-    argv, _ = w._attach_argv({"MCP_TOOL_TIMEOUT": "60"})
+    w.extra_dirs = []
+    argv, _ = w._attach_argv({"MCP_TOOL_TIMEOUT": "60"}, sdk=spec(w))
+    assert w.mcp_cfg_path() in argv[-1]                              # the spec names the file, never its content
     assert marker not in " ".join(argv) and "printf" not in argv[-1]

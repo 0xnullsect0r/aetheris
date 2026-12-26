@@ -343,10 +343,16 @@ def _row(**kw):
 
 def test_restarted_worker_with_zero_turns_resumes():
     """Root cause of w8f48/w24b1/w6690 (rc=1 at 22:52): a worker launched before a Aetheris restart but with no
-    finished turn was relaunched with --session-id (session already exists) instead of --resume."""
-    assert not workers.Worker(_row()).started_once                   # brand new: --session-id
+    finished turn was relaunched with --session-id (session already exists) instead of --resume. The Agent SDK
+    session spec the start sends carries the same choice: resume (not session_id)."""
+    from aetheris import worker_sdk
+
+    def spec(w):
+        return worker_sdk.spec_for(w, "m", "", w.mcp_cfg_path(), None, w.started_once, False)
+    new = workers.Worker(_row())
+    assert not new.started_once and "resume" not in spec(new)       # brand new: session_id
     w = workers.Worker(_row(status="running"))                       # launched before restart, 0 turns
-    assert w.started_once and "--resume" in w._cmd()
+    assert w.started_once and spec(w)["resume"] == w.session_id and "session_id" not in spec(w)
     assert workers.Worker(_row(turns=3, status="idle")).started_once
 
 

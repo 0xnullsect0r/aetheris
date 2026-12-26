@@ -98,7 +98,10 @@ DEFAULTS: dict = {
         # wave_seconds, and none while the host's load per CPU or memory use is over these limits
         "max_agents": 20, "max_agents_standby": 8, "wave_size": 4, "wave_seconds": 60,
         "max_load_per_cpu": 0.85, "max_mem_percent": 85, "capacity_wait_minutes": 20,
-        "backend": "cli",              # cli | sdk (Agent SDK, aetheris.worker_sdk; falls back to cli)
+        "backend": "sdk",              # sdk only: the Claude Agent SDK in the detached runtime (the claude -p CLI is gone)
+        # every worker host's Claude login (aetheris.worker_hosts, run by the proactive audit): checked every
+        # login_check_minutes with `claude auth status`; missing/expired = an urgent event, at most every login_alert_hours
+        "login_check": True, "login_check_minutes": 30, "login_alert_hours": 6,
         # per-agent limits on the worker host (aetheris.agent_runner, deploy/aetheris-agents.slice): every agent unit
         # runs in the user slice aetheris-agents.slice (all agents together: slice_*; RAM shares, a CPUWeight below
         # the desktop's 100, CPUQuota = slice_cpu_quota_percent x cores) with its own MemoryMax/TasksMax/CPUWeight
@@ -108,7 +111,6 @@ DEFAULTS: dict = {
         # the agent hosts are scanned for the processes that really run (aetheris.procscan): Stop all, and the
         # records resync at startup and every resync_s (live units adopted, orphans killed, dead records closed)
         "scan_timeout_s": 10, "resync_s": 300,
-        "backend_overrides": {},       # project -> cli | sdk, read at each start (e.g. one sdk canary project)
         # more worker hosts (aetheris.placement): id -> {target: ssh target, remote_dir: Aetheris checkout there
         # (with .venv), home: worker user's home (default: parent of an absolute remote_dir), label, max_agents,
         # auto: eligible for automatic placement, enabled}. Never the failover standby (the mirror overwrites it).

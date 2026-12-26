@@ -362,13 +362,15 @@ def test_attach_argv_carries_the_agent_limits(monkeypatch, tmp_path):
                                                               "limits": {"memory_max": "9G", "tasks_max": 77}}})
     w = add("wl1", "Lim")
     w.cwd = str(tmp_path / "Lim")                    # the local path creates the repo dir: never in the real home
-    w._cmd = lambda: ["claude", "-p"]
+    from aetheris import worker_sdk
+    spec = worker_sdk.spec_for(w, "m", "sys", w.mcp_cfg_path(), None, False, False)
     env = w._env()
-    argv, cwd = w._attach_argv(env)
+    argv, cwd = w._attach_argv(env, sdk=spec)
     assert json.loads(env["AETHERIS_AGENT_LIMITS"]) == {"memory_max": "9G", "tasks_max": 77}
+    assert "--sdk" in argv and "-p" not in argv
     monkeypatch.setattr(workers.Worker, "wh", lambda self: ("ws", "/r"))
     monkeypatch.setattr(workers.Worker, "_mcp_cfg_dict", lambda self: {})
-    argv, _ = w._attach_argv(w._env())
+    argv, _ = w._attach_argv(w._env(), sdk=spec)
     assert "AETHERIS_AGENT_LIMITS='{\"memory_max\":\"9G\",\"tasks_max\":77}'" in argv[-1]
 
 
@@ -547,16 +549,29 @@ def test_app_square_stop_and_interrupt_kill_only_that_agent():
 
 
 class StartW(FW):
-    """ensure_running's start replaced: records the argv it would run (the real _cmd) and gives a pipe."""
-    def detached(self):
+    """ensure_running's real detached Agent SDK start, with nothing spawned: records the session spec it would run
+    and gives a pipe (the attach process gives the runner's header)."""
+    async def reattach(self):
         return False
 
-    async def _start(self):
-        CALLS.append(("start", self.id, self._cmd()))
-        self.proc = FakeProc()
-        self.proc.stdin = type("S", (), {"write": lambda s_, b_: CALLS.append(("stdin", b_)),
-                                          "drain": lambda s_: asyncio.sleep(0)})()
-        self.set_status("idle")
+    async def _write_mcp_cfg(self):
+        return None
+
+    def _attach_argv(self, env, attach_only=False, sdk=None):
+        real = self.cwd
+        self.cwd = f"/tmp/aetheris-startw-{self.id}"   # the local path creates the repo dir: never in the real home
+        try:
+            argv, cwd = Worker._attach_argv(self, env, attach_only, sdk)
+        finally:
+            self.cwd = real
+        CALLS.append(("start", self.id, sdk, argv))
+        return argv, cwd
+
+    async def _spawn(self, argv, cwd, env):
+        from aetheris import workers
+        import _sdkstart
+        workers.assert_no_cli(argv)
+        self.proc = _sdkstart.AttachProc(on_write=lambda b_: CALLS.append(("stdin", b_)))
 
 
 def test_next_owner_message_resumes_the_same_session(monkeypatch):
@@ -575,8 +590,9 @@ def test_next_owner_message_resumes_the_same_session(monkeypatch):
     assert run(app_api.to_project(FakeBot(), "TestProject", "carry on", "agent")) == "sent"
     start = [x for x in CALLS if x[0] == "start"]
     assert start and start[-1][1] == "wa"
-    argv = start[-1][2]
-    assert argv[argv.index("--resume") + 1] == SESS and "--session-id" not in argv   # the SAME session, resumed
+    spec = start[-1][2]
+    assert spec["resume"] == SESS and "session_id" not in spec   # the SAME session, resumed (Agent SDK)
+    assert "--sdk" in start[-1][3]
     assert w2.status == "running" and w2.busy
     assert "wa" not in (db.kv_get("owner_stopped") or {})       # the hold of the stop ends with that message
     assert any(x[0] == "stdin" and b"carry on" in x[1] for x in CALLS)

@@ -124,7 +124,9 @@ def test_resume_after_restart_reopens_the_stopped_worker_and_resumes_its_session
     sent = []
 
     async def fake_send(self, text):
-        sent.append((self.id, self.session_id, text, "--resume" in self._cmd()))
+        from aetheris import worker_sdk   # the Agent SDK session spec its start would run: resume, not a new id
+        spec = worker_sdk.spec_for(self, "m", "", self.mcp_cfg_path(), None, self.started_once, False)
+        sent.append((self.id, self.session_id, text, spec.get("resume") == self.session_id))
         self.set_status("running")
     orig = Worker.send
     Worker.send = fake_send

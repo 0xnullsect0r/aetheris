@@ -124,10 +124,32 @@ def unit_limit_args(lim: dict) -> list[str]:
     return out
 
 
+WORKER_ENV_KEYS = ("CLAUDE_CODE_OAUTH_TOKEN",)
+
+
+def worker_env_path() -> Path:
+    return Path(os.environ.get("AETHERIS_WORKER_ENV") or Path.home() / ".config/aetheris/worker.env")
+
+
+def worker_env() -> dict:
+    """KEY=VALUE lines of this host's worker env file (mode 600, written by scripts/provision-worker-host.sh): the
+    long-lived Claude login every agent here uses. Only WORKER_ENV_KEYS are taken; a missing file = {}."""
+    out = {}
+    try:
+        for line in worker_env_path().read_text().splitlines():
+            k, sep, v = line.strip().partition("=")
+            if sep and k in WORKER_ENV_KEYS and v:
+                out[k] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
 def agent_env(env: dict, pp: str) -> dict:
     """The agent's environment: PATH starts with the lanes shim (aetheris.lanes.install_shim, in BASE/bin), so the
     agent's own `systemd-run --user` jobs stay in aetheris-agents.slice or their heavy-process lane, tagged with
     its AETHERIS_WORKER_ID (Stop all and the lanes enforcer see them). Without the shim the env is unchanged."""
+    env = {**env, **worker_env()}   # the host's long-lived login (CLAUDE_CODE_OAUTH_TOKEN), never on a command line
     try:
         from aetheris import lanes
         shim = lanes.install_shim(sys.executable, pp, BASE / "bin")
@@ -230,7 +252,19 @@ def systemd_run_argv(unit: str, pp: str, cwd: str, me: list[str], limit_args: li
             f"--working-directory={cwd}", *me]
 
 
+def cli_print_mode(argv) -> bool:
+    """argv runs the Claude Code CLI in print mode (`claude -p` / `--print`): the removed worker backend."""
+    a = [str(x) for x in (argv or [])]
+    for i, x in enumerate(a):
+        if x.rsplit("/", 1)[-1] == "claude" and any(y in ("-p", "--print") for y in a[i + 1:]):
+            return True
+    return False
+
+
 def start(wid: str, argv: list[str], cwd: str, sdk: dict | None = None) -> str:
+    if sdk is None and cli_print_mode(argv):
+        # workers run only on the Agent SDK now: an old brain (or anything else) asking for `claude -p` fails loudly
+        raise RuntimeError("the Claude Code CLI worker backend (claude -p) is removed: start workers with --sdk")
     d = _dir(wid)
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(d, 0o700)

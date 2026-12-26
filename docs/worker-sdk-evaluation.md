@@ -1,5 +1,12 @@
 # Workers on the Claude Agent SDK instead of the headless CLI: verdict
 
+> **Update 2026-12-26: the Agent SDK is the only worker backend.** `workers.backend` defaults to `sdk` and any other
+> value is ignored with a warning; `workers.backend_overrides` is removed. `Worker._cmd()` (the `claude -p` argv) is
+> deleted, there is no CLI fallback (a failed SDK start raises, audit `worker_sdk_start_failed`), and two guards refuse
+> a worker in CLI print mode: `workers.assert_no_cli()` on every spawn and `agent_runner.start()` on the host.
+> `tests/test_no_cli_workers.py` keeps it that way. Self-deploy syncs every worker checkout's `.venv` (the SDK lives
+> there). The sections below are the history of how it got here.
+
 > **Update 2026-12-24 (later): the SDK backend is detached and has a per-project canary switch; it has still not
 > run live.** `workers.backend: sdk` (global) or `workers.backend_overrides: {<project>: sdk}` (per project, read at
 > each start; default `{}`) starts a worker through the Claude Agent SDK. Where it stands:
