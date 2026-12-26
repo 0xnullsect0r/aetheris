@@ -156,15 +156,17 @@ def _client_factory(options):
     return ClaudeSDKClient(options=options)
 
 
-async def quick(prompt: str, system: str = "", model: str | None = None, timeout: float = 300) -> str:
+async def quick(prompt: str, system: str = "", model: str | None = None, timeout: float = 300,
+                web: bool = False) -> str:
     """One-shot text answer on the subscription (no tools, no session kept): llm.quick's subscription path."""
     try:
         from claude_agent_sdk import ClaudeAgentOptions
     except ImportError as e:
         raise Unavailable(f"claude-agent-sdk not installed: {e}")
-    opts = ClaudeAgentOptions(system_prompt=system or "Answer exactly as asked.", tools=[], allowed_tools=[],
+    wt = ["WebSearch", "WebFetch"] if web else []   # web: only the brain's background `web` job (enforce)
+    opts = ClaudeAgentOptions(system_prompt=system or "Answer exactly as asked.", tools=wt, allowed_tools=wt,
                               permission_mode="bypassPermissions", model=model or config.SMALL_MODEL,
-                              setting_sources=[], cwd=str(config.DATA / "sub-brain"), max_turns=1,
+                              setting_sources=[], cwd=str(config.DATA / "sub-brain"), max_turns=8 if web else 1,
                               cli_path=_cli_wrapper())
     out = ""
 
@@ -226,11 +228,18 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
     checked: set[str] = set()
     tools_used = [0]
 
+    from . import enforce
+    turn_state = enforce.current()   # the SDK runs tool handlers in its own tasks: they act under this turn
+
     def make(t):
         async def handler(args):
             u = types.SimpleNamespace(name=t["name"], input=dict(args or {}), id=f"sub{time.time_ns()}")
             brain.activity[sk] = B.describe_tool(u.name, u.input)[:200]
-            out = await brain._checked_tool(u, key, evidence, checked)
+            tok = enforce._TURN.set(turn_state)
+            try:
+                out = await brain._checked_tool(u, key, evidence, checked)
+            finally:
+                enforce._TURN.reset(tok)
             tools_used[0] += 1
             if not out.startswith("ERROR: not sent. (system fact-check"):
                 evidence.append(out)
@@ -246,8 +255,11 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
     sid = _sessions().get(sk)
     model = (config.get("brain.voice_model") if voice else None) or config.get("brain.subscription_model") or config.BRAIN_MODEL
     opts = ClaudeAgentOptions(
-        system_prompt=B.SYSTEM, mcp_servers={"aetheris": server}, tools=["WebSearch", "WebFetch"],
-        allowed_tools=["WebSearch", "WebFetch"] + [f"mcp__aetheris__{t['name']}" for t in B.TOOLS if "input_schema" in t],
+        # no built-in tools at all: web goes through Aetheris's own `web` tool (a background job, enforce), so
+        # nothing in the turn can run in the foreground outside Brain._run_tool's cap
+        system_prompt=B.SYSTEM, mcp_servers={"aetheris": server}, tools=[],
+        allowed_tools=[f"mcp__aetheris__{t['name']}" for t in B.TOOLS if "input_schema" in t],
+        disallowed_tools=["WebSearch", "WebFetch", "Bash", "Task", "Agent"],
         permission_mode="bypassPermissions", model=model,
         resume=sid, setting_sources=[], cwd=str(config.DATA / "sub-brain"),
         max_turns=int(config.get("models.max_tool_rounds") or 14) * 2, cli_path=_cli_wrapper())
@@ -297,8 +309,10 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                         sent.add(last)
                         if em:
                             em.message(last)
+                        shown = enforce.presend(last, evidence, where=f"{key}:progress")
                         try:
-                            await on_progress(last)
+                            if shown:
+                                await on_progress(shown)
                         except Exception:
                             log.exception("progress send failed")
             elif n == "ResultMessage":
@@ -341,14 +355,7 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                 db.audit("aetheris", "answer_guard", f"{key}: unanswered {question!r}, sent back (subscription)")
                 await run(client, B.ANSWER_NUDGE.format(owner=config.OWNER, question=question))
                 continue
-            if config.get("behaviour.fact_check", True) and nudges["fact"] < 1:
-                claim = B.unsupported_claim(final, evidence)
-                if claim:
-                    nudges["fact"] += 1
-                    db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back (subscription)")
-                    await run(client, B.FACT_CHECK_NUDGE.format(claim=claim))
-                    continue
-            break
+            break   # unsupported claims: enforce.presend fixes/drops them below (no rewrite round trip)
 
     try:
         async with _client_factory(opts) as client:
@@ -368,6 +375,8 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
     if key == "main" and not owner_turn and final and B.worker_echo(final):
         db.audit("aetheris", "dm_echo_blocked", f"{key}: reply repeats a worker (subscription)")
         final = ""
+    if final and final not in sent:
+        final = enforce.presend(final, evidence, where=f"{key}:reply")   # fixed or dropped, never "Done."
     # mirror the exchange into Aetheris's own history (transcripts, recall, API fallback context)
     msgs = brain._load(key)
     msgs.append({"role": "user", "content": [{"type": "text", "text": brain.context_block(where)},
@@ -387,7 +396,8 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         em.end("done", final)   # ended with no reply and no turn_end; nothing to say = no reply (not "Done.")
     if final and final in sent:
         return ""
-    return final or "Done."
+    return final
+
 
 
 def _note_context(sk: str, msg) -> None:

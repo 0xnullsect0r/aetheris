@@ -177,7 +177,7 @@ def test_the_brains_tools_run_through_checked_tool():
     async def call_tool(options):
         server = options.mcp_servers["aetheris"]
         checks.append(server["type"] == "sdk" and server["name"] == "aetheris")
-        checks.append("mcp__aetheris__job_status" in options.allowed_tools and options.tools == ["WebSearch", "WebFetch"])
+        checks.append("mcp__aetheris__job_status" in options.allowed_tools and options.tools == [] and "WebFetch" in options.disallowed_tools)
         checks.append(options.setting_sources == [] and options.permission_mode == "bypassPermissions")
         res = await sub_brain._last_tools["job_status"].handler({"action": "list", "job_id": None})   # the model's call
         checks.append(res["content"][0]["text"] == "no jobs")
