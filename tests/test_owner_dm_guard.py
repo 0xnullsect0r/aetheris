@@ -42,7 +42,7 @@ def test_non_main_paths_never_write_to_the_owner_dm():
     w.kind, w.turns = "builder", 1
     add_question("qg1", "Which region should the server go in?", ["eu", "us"])
     add_question("qg2", "Old question still waiting", [], created=1, pings=1, last_ping=1)
-    b, p = setup_bot(w, {900: th}, owner)
+    b, p = setup_bot(w, {900: th}, owner, reply="Which region should the server go in, eu or us? ({q})")
     b._wacks = {}
     b.audit_post = lambda t: asyncio.sleep(0)
 
@@ -163,7 +163,8 @@ DM_ALLOWED = {
     "recover_unanswered": "reads DM history only",
 }
 DELIVER_CALLERS = {"_main_reports", "_tick", "tick", "_tool",  # main-conversation output only, plus:
-                   "retry_undelivered"}  # the owner asked: agents' notes the brain could not report (safe mode)
+                   "retry_undelivered",
+                   "deliver_background", "flush_held_summaries"}  # background output through aetheris.hygiene  # the owner asked: agents' notes the brain could not report (safe mode)
 #                                          are relayed without it, clearly labelled as such, never in its voice
 
 

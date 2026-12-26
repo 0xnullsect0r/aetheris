@@ -419,7 +419,8 @@ Never say a worker is running, restarted or that something was sent unless a too
 ("verified: process alive", a Discord message id). Your reply text is the ONE DM {owner} gets from this: write it
 the way you'd naturally check in after looking things over yourself, in your own words: a sentence or two, no
 digest, list, header, footer, emoji or voice/join prompt, only what changed or needs them (completions, blockers,
-decisions, questions). Do not also call notify. Routine restarts are NOT news. Don't repeat what they already got
+decisions, questions), standing alone (they have not been following). Never start with their name and never
+correct an earlier message here. Do not also call notify. Routine restarts, archives and progress are NOT news. Don't repeat what they already got
 (recent deliveries below). If nothing is worth their attention, reply exactly NOTHING."""
 
 
@@ -433,8 +434,11 @@ action=list shows open questions; action=answer answers one if your memory clear
 {owner} only if it matters). Your reply text is the ONE DM {owner} gets about all of this: write it in your own
 words, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bullet lists or
 templates, never paste the worker's text. Ask each open question once, plainly, with your recommendation woven in
-(the choices also appear as buttons). Do not call notify for these. If nothing needs {owner}, reply exactly NOTHING
-(never when a question is still open).
+(the choices also appear as buttons). Do not call notify for these. Write only when there is a decision or question
+for {owner}, or a finished result they asked for; the message must stand alone (say which project and what
+happened: they have not been following). Progress, "still running", restarts, archives and corrections of your own
+earlier words are not news: never write them. Never start with their name. If nothing needs {owner}, reply exactly
+NOTHING (never when a question is still open).
 
 {events}"""
 

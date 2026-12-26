@@ -265,6 +265,8 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                      {"type": "text", "text": attachments.note(metas, "; shown below")}] + blocks
     question = B.asks_question(text) if config.get("behaviour.answer_questions", True) and not voice else None
     owner_turn = not (text or "").lstrip().startswith("(")
+    from . import hygiene
+    background = hygiene.is_background(where)
     said: list[str] = []
     sent: set[str] = set()
     final = ""
@@ -361,9 +363,11 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                 if claim:
                     nudges["fact"] += 1
                     db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back (subscription)")
-                    await run(client, B.FACT_CHECK_NUDGE.format(claim=claim))
+                    await run(client, B.fact_check_nudge(claim, background))
                     continue
             break
+        if nudges["fact"]:   # never a visible correction; a background reply still unsupported is dropped
+            final = B.after_fact_check(final, evidence, background, key)
 
     try:
         async with _client_factory(opts) as client:

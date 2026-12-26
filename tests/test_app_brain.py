@@ -148,12 +148,14 @@ def test_app_off_is_the_plain_call():
     assert "display" not in log[0][1]["thinking"] and evs == [] and live == []
 
 
-def test_background_turn_input_is_a_system_message_and_no_reply():
+def test_background_turn_input_is_an_activity_notice_and_no_reply():
     s = [resp(Blk(type="text", text="NOTHING"))]
     out, log, evs, _ = run("main", "events: the x worker finished", "background: worker events", s=s)
     assert out == "NOTHING"
-    msgs = [e["data"] for e in evs if e["kind"] == "message"]
-    assert msgs == [{"role": "system", "text": "events: the x worker finished", "source": "events"}]
+    assert [e for e in evs if e["kind"] == "message"] == []    # nothing in the chat (aetheris.hygiene)
+    notes = [e["data"] for e in evs if e["kind"] == "notice"]
+    assert notes == [{"text": "events: the x worker finished", "level": "info", "source": "activity",
+                      "kind": "background_turn"}]
     assert evs[-1]["kind"] == "turn_end"
 
 

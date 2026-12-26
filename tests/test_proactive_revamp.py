@@ -74,6 +74,7 @@ def test_archive_tells_the_owner_once_in_the_app(monkeypatch):
     monkeypatch.setattr(app_hub, "emit", lambda thread, kind, data=None, **k: sent.append((thread, kind, data)))
     proactive.mark_project("proj", "done", "limbo rule: done verified (head abc; CI completed/success)", by="rule")
     assert len(sent) == 1 and sent[0][0] == "main" and "Archived **proj**" in sent[0][2]["text"]
+    assert sent[0][1] == "notice" and sent[0][2]["source"] == "activity"    # the activity feed, not the chat
     assert "the check passed" in sent[0][2]["text"]
     assert "proj" not in (db.kv_get("done_notices") or {})            # told: no "nobody told the owner" alert
     proactive.mark_project("other", "done", "archived from the app", by="app")

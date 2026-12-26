@@ -26,8 +26,10 @@ def mkbot():
     b.dm_send = dm_send
     b.app_deliver = lambda *a, **k: None
 
+    b.audits = []
+
     async def audit_post(t):
-        pass
+        b.audits.append(t)
     b.audit_post = audit_post
     return b, out
 
@@ -110,8 +112,9 @@ def test_still_down_after_three_tries_relays_without_the_brain():
     finally:
         av.route = orig
     assert "relayed 1" in r and db.kv_get("undelivered_events") == []
-    assert len(out) == 1 and "brain, which could not run" in out[0]
-    assert "pushed to GitLab" in out[0]
+    # raw agent notes are system notices: the activity feed (no app: the audit channel), never the owner's chat
+    assert out == [] and "brain, which could not run" in b.audits[-1]
+    assert "pushed to GitLab" in b.audits[-1]
     assert db.one("SELECT 1 FROM audit WHERE action='event_relayed'")
 
 
@@ -125,4 +128,4 @@ def test_old_events_are_relayed_after_the_wait_even_with_few_tries():
         r = run_with(FakeBrain(False), b.retry_undelivered)
     finally:
         av.route = orig
-    assert "relayed 1" in r and "an old note" in out[0]
+    assert "relayed 1" in r and out == [] and "an old note" in b.audits[0]

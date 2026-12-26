@@ -93,7 +93,8 @@ def test_headless_boot_message_and_delivery():
                 if any(e["data"].get("urgency") for e in hub.page("main")[0] if e["kind"] == "message"):
                     break
             msgs = [e["data"] for e in hub.page("main")[0] if e["kind"] == "message"]
-            assert msgs[-2]["role"] == "system" and msgs[-2]["source"] == "events"
+            notes = [e["data"] for e in hub.page("main")[0] if e["kind"] == "notice"]
+            assert notes[-1]["source"] == "activity" and notes[-1]["kind"] == "background_turn"   # not chat
             assert msgs[-1] == {"role": "assistant", "text": "The TestProject builder finished; tests pass.",
                                 "source": "aetheris", "urgency": "normal"}
             sent = await b.deliver("Quick note", "normal")

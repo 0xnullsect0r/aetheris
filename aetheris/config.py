@@ -185,6 +185,7 @@ DEFAULTS: dict = {
         "act_first": True,             # hard rule: fix/do it and report after; ask only for money or the irreversible
         "fact_check": True,            # hard rule in the prompt + code: unchecked status claims are sent back to verify
         "fact_check_rule": "",         # optional replacement text for that rule (empty = the built-in one)
+        "background_dm_window_minutes": 30,   # chat hygiene: at most one background summary per window (aetheris.hygiene)
         "ack_first": True,             # the first line of a reply says what is about to happen
         "auto_ack_tools": True,        # code: a slow tool call with no text from the model gets an automatic line
         "slow_tools": ["ssh", "run_shell", "pass", "proxmox", "workers", "self_evolve", "web_search"],

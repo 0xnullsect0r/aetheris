@@ -15,7 +15,7 @@ from pathlib import Path
 from . import app_stream
 from . import availability as av
 from . import share as share_mod
-from . import config, db, devices, home, host, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
+from . import config, db, devices, home, host, hygiene, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
 
 log = logging.getLogger("aetheris.brain")
@@ -50,7 +50,37 @@ def is_voice(where: str) -> bool:
 FACT_CHECK_NUDGE = ("(system fact-check, not from the owner) Your reply states as fact: \"{claim}\", but you ran no "
                     "tool this turn, so it is not checked. Verify it now with your tools (workers action=list, "
                     "job_status, run_shell, ssh...) and answer from what they return, or rewrite the reply to say "
-                    "plainly what you have not verified. Never state unchecked status as fact.")
+                    "plainly what you have not verified. Never state unchecked status as fact. The owner has not "
+                    "seen your draft: just give the reply, never call it a correction or mention this check.")
+
+
+# In a background turn (worker events, the proactive loop) the owner asked nothing: a retry is silent. The model
+# verifies and restates, or says NOTHING; a reply still unsupported afterwards is dropped (aetheris.hygiene).
+FACT_CHECK_BG_NUDGE = ("(system fact-check, not from the owner) Your reply states as fact: \"{claim}\", but nothing "
+                       "you checked this turn shows it. The owner is not watching and did not ask. Verify it with "
+                       "your tools and write the reply again from what they return, or reply exactly NOTHING. Never "
+                       "write a correction, never mention this check or a previous message: the owner has not seen "
+                       "your draft.")
+
+
+def fact_check_nudge(claim: str, background: bool) -> str:
+    return (FACT_CHECK_BG_NUDGE if background else FACT_CHECK_NUDGE).format(claim=claim)
+
+
+def after_fact_check(final: str, evidence: list[str], background: bool, key: str) -> str:
+    """The reply after a fact-check retry. Never a visible correction about the check: meta sentences ("I've
+    rewritten my last message...") are removed; in a background turn a reply that is still unsupported or reads
+    as a correction is dropped (the owner never saw the draft, so there is nothing to correct)."""
+    if not final:
+        return final
+    if background:
+        left = unsupported_claim(final, evidence)
+        if left or hygiene.is_correction(final):
+            db.audit("aetheris", "fact_check_dropped",
+                     f"{key}: background reply dropped ({'still unsupported: ' + left if left else 'a correction'}): "
+                     f"{' '.join(final.split())[:250]}")
+            return ""
+    return hygiene.strip_meta(final) or ("" if background else final)
 
 
 def unverified_claim(text: str) -> str | None:
@@ -1373,6 +1403,7 @@ class Brain:
         from . import governor, sub_brain
         # a turn the owner started (not a system/worker event): what it asks for is the owner's explicit request
         governor.OWNER.set(not (text or "").lstrip().startswith("("))
+        hygiene.BACKGROUND.set(hygiene.is_background(where))   # notify from it goes through hygiene.gate
         if sub_brain.enabled():
             self.failed[key] = False
             try:
@@ -1452,6 +1483,7 @@ class Brain:
         evidence: list[str] = []          # this turn's tool results: what claims may rest on
         question = asks_question(text) if config.get("behaviour.answer_questions", True) else None
         owner_turn = not (text or "").lstrip().startswith("(")   # events/proactive input starts with '(system'
+        background = hygiene.is_background(where) or hygiene.BACKGROUND.get()
         echo_nudges = 0
         said: list[str] = []              # every text the model wrote this turn (progress lines included)
         answer_nudges = 0
@@ -1531,11 +1563,13 @@ class Brain:
                         # fact-check, enforced: a status claim with no tool check behind it this turn goes back
                         fact_checked = True
                         db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back")
-                        msgs.append({"role": "user", "content": [{"type": "text", "text": FACT_CHECK_NUDGE.format(
-                            claim=claim)}]})
+                        msgs.append({"role": "user", "content": [{"type": "text", "text": fact_check_nudge(
+                            claim, background)}]})
                         continue
-                    if fact_checked and config.get("behaviour.fact_check", True) and selfcheck.level(
-                            "unchecked_claim") >= 2:
+                    if fact_checked:
+                        final = after_fact_check(final, evidence, background, key)
+                    if fact_checked and final and not background and config.get("behaviour.fact_check", True) \
+                            and selfcheck.level("unchecked_claim") >= 2:
                         left = unsupported_claim(final, evidence)
                         if left:   # escalated: a claim still unsupported after the nudge is labelled, not hidden
                             final += f"\n-# (not verified this turn: {left[:120]})"
@@ -1964,6 +1998,15 @@ class Brain:
                                               + (f" (with the image {img}: notify image_path)" if img else ""),
                                               inp["urgency"])
                 return "handed to the main conversation (it tells the owner in its own words)"
+            if hygiene.BACKGROUND.get() and not img:
+                # a background turn writes to the owner only through the chat-hygiene gate (one standalone message
+                # with a decision or a finished result, one summary per window)
+                sent = await self.bot.deliver_background(inp["text"], inp["urgency"], "notify (background turn)")
+                if not sent:
+                    return ("not sent: the owner is not watching and this carries no decision, question or finished "
+                            "result (or one summary already went out this window; it is held and bundled). Do not "
+                            "retry; reply NOTHING unless something needs them.")
+                return "delivered"
             atts = None
             if img:
                 try:
