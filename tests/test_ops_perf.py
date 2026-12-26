@@ -1,8 +1,6 @@
 """Offline: hot spots profiled on the brain VM (HANDOFF-ops.md) stay fixed.
-1. The thread list's per-thread lookups (last message, last event time) use an index, not a scan of the thread.
-   (Its O(projects x workers) worker-row folding is fixed on fix/responsiveness; tests/test_ops_integration.py bounds
-   the whole call on the merged tree.)
-2. recall._matrix builds the vector matrix streamed into one array (no fetchall + join copies) and matches the old
+(The /threads hot spot is fixed on fix/responsiveness + fix/connection; tests/test_ops_integration.py checks it on
+the merged tree.) recall._matrix builds the vector matrix streamed into one array (no fetchall + join copies) and matches the old
    result row for row, skips malformed vectors, and rebuilds on a new generation."""
 import os
 import sys
@@ -15,17 +13,6 @@ import _setup  # noqa: E402,F401
 import numpy as np  # noqa: E402
 
 from aetheris import db, recall  # noqa: E402
-
-
-def test_thread_list_lookups_use_the_indexes():
-    c = db.conn()
-    plan = " ".join(str(r[-1]) for r in c.execute(
-        "EXPLAIN QUERY PLAN SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY ts DESC, id DESC LIMIT 1",
-        ("main",)))
-    assert "ix_app_events_thread_kind_ts" in plan and "TEMP B-TREE" not in plan, plan
-    plan = " ".join(str(r[-1]) for r in c.execute("EXPLAIN QUERY PLAN SELECT MAX(ts) ts FROM app_events WHERE thread=?",
-                                                   ("main",)))
-    assert "ix_app_events_thread_ts" in plan or "ix_app_events_thread_kind_ts" in plan, plan
 
 
 def _old_matrix(c):

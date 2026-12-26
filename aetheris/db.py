@@ -63,10 +63,6 @@ CREATE TABLE IF NOT EXISTS app_events (
 );  -- the app's persisted events (app_hub.py); pruned after app.retention_days
 CREATE INDEX IF NOT EXISTS ix_app_events_thread ON app_events(thread, id);
 CREATE INDEX IF NOT EXISTS ix_app_events_ts ON app_events(ts);
--- the thread list reads each thread's newest message and newest event time (app_hub.last_message / last_ts): without
--- these each was a scan of the thread's rows, ~50% of /app/v1/threads (scripts/soak.py)
-CREATE INDEX IF NOT EXISTS ix_app_events_thread_kind_ts ON app_events(thread, kind, ts, id);
-CREATE INDEX IF NOT EXISTS ix_app_events_thread_ts ON app_events(thread, ts);
 CREATE TABLE IF NOT EXISTS groups (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL, updated REAL, archived REAL
 );  -- guest groups (groups.py): the web app's snapshot (agents, rules, members, tokens, permissions); archived =

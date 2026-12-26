@@ -145,6 +145,12 @@ def test_five_fixes_together():
     # ---- 1a. /threads is linear: a handful of reads per project, not per project x worker
     app_api.thread_list()                                       # warm any cache
     db.ex("UPDATE workers SET turns=turns+1 WHERE id='i0000'")  # and invalidate a write-generation cache
+    c = db.conn()
+    plan = " ".join(str(r[-1]) for r in c.execute(
+        "EXPLAIN QUERY PLAN SELECT * FROM app_events WHERE thread=? AND kind='message' ORDER BY ts DESC, id DESC "
+        "LIMIT 1", ("main",)))
+    need("TEMP B-TREE" not in plan,
+         f"last_message scans the thread (no (thread, kind, ts) index): {plan}")
     lst, reads = count_reads(app_api.thread_list)
     assert len(lst) == N_PROJ + 1, len(lst)
     need(reads < N_PROJ * 15, f"/threads did {reads} SQLite reads for {N_PROJ} projects (O(projects x workers))")
