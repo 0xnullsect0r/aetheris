@@ -58,6 +58,7 @@ HEALTH_PROBES, HEALTH_SPAN = 3, 6.0
 BRAIN_STOP_AGENTS_TIMEOUT = 3.0
 SWEEP_TIMEOUT = 4.5                # the app waits ~8 s in all: past this the sweep finishes in the background
 RESTART_COOLDOWN = 30.0
+HOLD_DB_BUDGET = 8.0               # the hold's DB write (a busy brain can hold SQLite's write lock for seconds)
 SUB_BRAIN_REMOTE_DIR = "~/.cache/aetheris-sub-brain"   # where sub_brain's ssh wrapper runs the CLI
 
 
@@ -169,7 +170,7 @@ class Control:
             return False
 
     def db(self) -> sqlite3.Connection:
-        c = sqlite3.connect(self.db_path, timeout=3, isolation_level=None)
+        c = sqlite3.connect(self.db_path, timeout=HOLD_DB_BUDGET, isolation_level=None)
         c.row_factory = sqlite3.Row
         return c
 
@@ -202,11 +203,43 @@ class Control:
             c.close()
         return {"active": True, "since": v["since"], "by": by, "reason": v["reason"], "source": "flag"}
 
-    async def set_hold(self, by: str, reason: str) -> tuple[dict | None, str]:
+    def _hold_sync(self) -> dict:
+        c = self.db()
         try:
-            return await asyncio.wait_for(asyncio.to_thread(self._set_hold_sync, by, reason), 4), ""
+            r = c.execute("SELECT v FROM kv WHERE k=?", (KV_HOLD,)).fetchone()
+        finally:
+            c.close()
+        try:
+            v = json.loads(r["v"]) if r else {}
+        except (TypeError, ValueError):
+            v = {}
+        return v if isinstance(v, dict) else {}
+
+    async def set_hold(self, by: str, reason: str) -> tuple[dict | None, str]:
+        """Set the hold in the DB. A busy brain can hold SQLite's write lock for seconds (Dec 26: the write took
+        longer than 4 s, landed anyway, and Stop said "Couldn't set the hold"): try for up to HOLD_DB_BUDGET, then
+        read the flag back, so the answer says what is really in the DB."""
+        t0 = self.now()
+        job = asyncio.ensure_future(asyncio.to_thread(self._set_hold_sync, by, reason))
+        err = ""
+        try:
+            return await asyncio.wait_for(asyncio.shield(job), HOLD_DB_BUDGET), ""
+        except asyncio.TimeoutError:
+            err = f"the database was busy for {HOLD_DB_BUDGET:.0f} s"
         except Exception as e:
-            return None, f"{type(e).__name__}: {e}"
+            err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        try:
+            v = await asyncio.wait_for(asyncio.to_thread(self._hold_sync), 2)
+        except Exception:
+            v = {}
+        if v.get("active") and float(v.get("since") or 0) >= t0 - 1:
+            return {"active": True, "since": v.get("since"), "by": v.get("by", by), "reason": v.get("reason", ""),
+                    "source": "flag"}, ""
+        if not job.done():   # still waiting on the lock: it lands when the lock frees; the app is told so
+            self.bg.add(job)
+            job.add_done_callback(self.bg.discard)
+            return None, err + "; the write is still queued and lands when the database frees up"
+        return None, err
 
     def _clear_hold_sync(self, by: str) -> None:
         c = self.db()
@@ -404,7 +437,7 @@ class Control:
         One at a time; a second request within RESTART_COOLDOWN is the same restart."""
         async with self._restart_lock:
             if self.now() - self.last_restart < RESTART_COOLDOWN:
-                return True, "already restarted moments ago"
+                return True, f"already restarted {self.now() - self.last_restart:.0f} s ago"
             rc1, o1 = await self.run(["systemctl", "--user", "kill", "-s", "KILL", UNIT], 10)
             rc2, o2 = await self.run(["systemctl", "--user", "start", "--no-block", UNIT], 10)
             ok = rc2 == 0
@@ -505,7 +538,8 @@ class Control:
         else:
             bits.append(f"Couldn't set the hold in the database ({hold_err}).")
         if not alive:
-            bits.append("The brain was unresponsive, so it was restarted hard." if restarted else
+            bits.append(("The brain was unresponsive, so it was restarted hard." if rnote == "restarted" else
+                         f"The brain was unresponsive; it was {rnote} and is starting up again.") if restarted else
                         f"The brain is unresponsive and restarting it failed: {rnote}.")
         bits.append("Agents keep running.")
         text = " ".join(bits)
@@ -524,6 +558,27 @@ class Control:
             return {"ok": False, "path": "forced", "error": f"The brain didn't answer and the hold couldn't be cleared: {e}"}
         return {"ok": True, "path": "forced", "hold": {"active": False, "since": None, "by": "", "reason": "", "source": ""},
                 "text": "Resumed (the brain didn't answer; the hold was cleared in the database)."}
+
+    async def control_state(self) -> dict:
+        """GET control for the app: the brain's own answer when it gives one in 2.5 s, else what this service knows
+        (the hold from the DB, the watchdog's view): the app keeps showing Stop while the brain is wedged."""
+        st, d = await self.http("GET", PREFIX + "/control", timeout=2.5)
+        if st == 200 and isinstance(d, dict) and d:
+            return {**d, "control_service": True}
+        try:
+            v = await asyncio.wait_for(asyncio.to_thread(self._hold_sync), 3)
+        except Exception:
+            v = {}
+        live = await self._db_call(self._live_workers_sync, default=[]) or []
+        hold = ({"active": True, "since": v.get("since"), "by": v.get("by", ""), "reason": v.get("reason", ""),
+                 "source": "flag"} if v.get("active") else
+                {"active": False, "since": None, "by": "", "reason": "", "source": ""})
+        return {"hold": hold, "main": {"busy": False, "pending": 0, "activity": ""},
+                "agents": {"live": sum(1 for r in live if r.get("status") in ("running", "idle", "new")), "cap": 0},
+                "control_service": True, "brain_unreachable": True,
+                "brain": {k: self.wd.get(k) for k in ("healthy", "fails", "cpu", "restarts")},
+                "text": "The brain isn't answering; Stop and Stop all agents still work (the control service acts "
+                        "on the processes directly)."}
 
     # ------------------------------------------------------------------ Stop all agents
     async def kill_everywhere(self) -> list[dict]:
@@ -738,13 +793,16 @@ def make_app(ctl: Control) -> web.Application:
         status, r = await ctl.stop_agents(d.get("confirm") is True)
         return web.json_response(r, status=status)
 
+    async def state(_req: web.Request):
+        return web.json_response(await ctl.control_state())
+
     async def health(_req: web.Request):
         return web.json_response({"ok": True, "service": "control", "pid": os.getpid(),
                                   "brain": {**ctl.wd, "last_restart": ctl.last_restart or None,
                                             "watchdog": ctl.watchdog_on}})
 
     app.add_routes([web.post(PREFIX + "/control/hold", hold), web.post(PREFIX + "/control/stop-agents", stop_agents),
-                    web.get(PREFIX + "/control/health", health)])
+                    web.get(PREFIX + "/control/health", health), web.get(PREFIX + "/control", state)])
     return app
 
 
@@ -779,9 +837,61 @@ async def serve(ctl: Control | None = None) -> None:
     await ctl.close()
 
 
+CLI_USAGE = """usage: python -m aetheris.control_service [serve | stop | stop-agents [--yes] | resume | status]
+
+The out-of-band Stop: run on the brain's machine (over ssh) when the app can't reach anything. It acts directly
+(the same code as the control service's routes, in this process: no brain, no control service, no HTTP needed):
+  stop          Stop Aetheris: ask the brain (3 s), else kill its CLI, set the hold in the DB, restart it if wedged
+  stop-agents   Stop all agents: kill agent processes on every host, mark the records stopped (--yes past 2 agents)
+  resume        clear the hold
+  status        what the brain's unit, health and hold look like
+Prints the result as JSON (with a plain "text") and exits 0 when it did what was asked, 1 when not."""
+
+
+async def cli(argv: list[str], ctl: Control | None = None) -> tuple[int, dict]:
+    cmd = argv[0] if argv else "serve"
+    ctl = ctl or Control()
+    try:
+        if cmd == "stop":
+            r = await ctl.stop_aetheris("Stop from the command line (out of band)", by="owner")
+            return (0 if r.get("ok") else 1), r
+        if cmd == "stop-agents":
+            st, r = await ctl.stop_agents("--yes" in argv or "-y" in argv)
+            if st == 409:
+                r = {**r, "text": r.get("error", "") + " Run again with --yes."}
+            if ctl.bg:   # a sweep still finishing on a slow host: let it finish before the process exits
+                await asyncio.wait(set(ctl.bg), timeout=20)
+            return (0 if st == 200 and r.get("ok") else 1), r
+        if cmd == "resume":
+            r = await ctl.resume()
+            return (0 if r.get("ok") else 1), r
+        if cmd == "status":
+            u = await ctl.unit()
+            ok = await ctl.healthy(timeout=3)
+            try:
+                h = await asyncio.wait_for(asyncio.to_thread(ctl._hold_sync), 5)
+            except Exception as e:
+                h = {"error": str(e)}
+            r = {"ok": True, "unit": u, "brain_healthy": ok, "hold": h,
+                 "text": f"brain unit {u['state'] or '?'} (pid {u['pid']}), "
+                         f"{'answering' if ok else 'NOT answering'}; hold {'on' if h.get('active') else 'off'}"}
+            return 0, r
+        return 2, {"ok": False, "text": CLI_USAGE}
+    finally:
+        await ctl.close()
+
+
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout if sys.argv[1:2] in ([], ["serve"]) else sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if sys.argv[1:2] not in ([], ["serve"]):
+        rc, r = asyncio.run(cli(sys.argv[1:]))
+        if rc == 2:
+            print(r["text"], file=sys.stderr)
+        else:
+            print(r.get("text", ""), file=sys.stderr)
+            print(json.dumps(r, default=str))
+        sys.exit(rc)
     _set_name()
     if config.API_HOST not in ("127.0.0.1", "localhost") and not config.APP_TOKEN:
         sys.exit("AETHERIS_APP_TOKEN is required when api.host is not loopback")

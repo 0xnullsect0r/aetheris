@@ -38,6 +38,11 @@ with it. Three layers keep the owner in control:
   restarts the brain after 4 failed health checks 15 s apart (sooner when the brain spins a CPU) and posts a notice
   once the brain is back. The web app sends its control calls here first (`AETHERIS_CONTROL_URL`, default
   `AETHERIS_API_URL` on port 8788) and falls back to the brain's own routes.
+  It also answers `GET /app/v1/control` (the brain's answer, or the hold from the database while the brain is wedged),
+  so the app keeps its Stop buttons. **Out of band** (the app can't reach anything): `scripts/stop-aetheris` from the
+  workstation (ssh to the VM, retries every 5 s), or on the VM `cd ~/aetheris && .venv/bin/python -m
+  aetheris.control_service stop` (also `stop-agents --yes`, `resume`, `status`): the same stop code, in its own
+  process, needing neither the brain nor the control service.
 - **systemd watchdog** (`deploy/aetheris.service`): `WatchdogSec=90`; the brain pings from its event loop
   (`aetheris/sd_notify.py`), so a loop starved for 90 s is aborted (stack traces in the journal) and restarted. The
   unit also sets `RestartSec=5`, `MemoryHigh=60%` / `MemoryMax=75%` / `TasksMax=4096` (override with

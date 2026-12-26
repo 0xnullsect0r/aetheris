@@ -1,0 +1,30 @@
+#!/bin/sh
+# Out-of-band Stop, for when the app can't reach anything. Runs the control service's own stop code on the brain's
+# machine over ssh (no brain, no control service, no web app needed) and retries on its own until it gets through.
+#
+#   scripts/stop-aetheris                 Stop Aetheris (kill its turn/CLI, hold on, hard restart if wedged)
+#   scripts/stop-aetheris stop-agents --yes   Stop all agents on every host
+#   scripts/stop-aetheris status | resume
+#
+# AETHERIS_BRAIN_SSH: the ssh target of the brain VM (default `aetheris`, an ssh alias);
+# AETHERIS_STOP_TRIES: how many attempts, 5 s apart (default 12, about a minute).
+set -u
+target=${AETHERIS_BRAIN_SSH:-aetheris}
+tries=${AETHERIS_STOP_TRIES:-12}
+[ $# -eq 0 ] && set -- stop
+args=""
+for a in "$@"; do
+  case "$a" in stop|stop-agents|resume|status|--yes|-y) args="$args $a" ;;
+    *) echo "unknown argument: $a" >&2; exit 2 ;; esac
+done
+n=1
+while :; do
+  ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$target" \
+    "cd ~/aetheris && exec .venv/bin/python -m aetheris.control_service$args"
+  rc=$?
+  # 255 = ssh itself failed (can't reach the VM); anything else is the stop's own answer
+  [ $rc -ne 255 ] && exit $rc
+  [ "$n" -ge "$tries" ] && { echo "Couldn't reach $target after $n tries: nothing was stopped." >&2; exit 255; }
+  echo "Can't reach $target (try $n of $tries); trying again in 5 s..." >&2
+  n=$((n + 1)); sleep 5
+done
