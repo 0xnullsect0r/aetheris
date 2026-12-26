@@ -103,6 +103,12 @@ class Control:
         self.cpu_limit = float(config.get("control.watchdog_cpu_percent", 90) or 90)
         self.warmup = float(config.get("control.startup_grace_seconds", 120) or 120)
         self.watchdog_on = bool(config.get("control.watchdog", True))
+        # restart-loop backoff: each watchdog restart in the last loop_window doubles the warmup and the failures
+        # needed; after loop_max of them the watchdog only reports (live 12-26: SIGKILLed at 01:10, 01:13, 01:16 for
+        # the same startup stall, each kill cutting every worker's link and re-running the whole startup)
+        self.loop_window = float(config.get("control.watchdog_loop_window_seconds", 1800) or 1800)
+        self.loop_max = int(config.get("control.watchdog_loop_max", 3) or 3)
+        self.wd_restarts: list[float] = []
         self._session: ClientSession | None = None
         self._restart_lock = asyncio.Lock()
         self.last_restart = 0.0
@@ -618,7 +624,7 @@ class Control:
 
     # ------------------------------------------------------------------ watchdog
     async def watch_once(self) -> str:
-        """One watchdog step. -> what it did: ok | warmup | inactive | fail | restart"""
+        """One watchdog step. -> what it did: ok | warmup | inactive | fail | restart | suppressed (restart loop)"""
         u = await self.unit()
         self.wd["state"] = u["state"]
         self.wd["last_check"] = self.now()
@@ -638,15 +644,29 @@ class Control:
             self.wd["fails"] = 0
             await self.flush_notices()
             return "ok"
+        now = self.now()
+        self.wd_restarts = [t for t in self.wd_restarts if now - t < self.loop_window]
+        k = len(self.wd_restarts)
+        self.wd["backoff"] = k
         age = self.age(u["pid"])
-        if age is not None and age < self.warmup:
+        if age is not None and age < self.warmup * (2 ** k):
             return "warmup"
         self.wd["fails"] += 1
         n = self.wd["fails"]
         hot = cpu is not None and cpu > self.cpu_limit
         log.warning("brain health check failed (%d in a row, cpu %s%%)", n, self.wd["cpu"])
-        if n >= self.fail_limit or (hot and n >= 2):
+        if n >= self.fail_limit * (2 ** k) or (hot and n >= 2 * (2 ** k)):
             why = (f"watchdog: /health failed {n} times in a row" + (f", the brain at {cpu:.0f}% CPU" if hot else ""))
+            if k >= self.loop_max:
+                if n == self.fail_limit * (2 ** k) or (hot and n == 2 * (2 ** k)):   # once per stall
+                    log.error("%s; NOT restarting: %d watchdog restarts in %d min already (a restart loop)",
+                              why, k, int(self.loop_window / 60))
+                    await self.audit("watchdog", "brain_restart_suppressed", f"{why}; {k} restarts in the window")
+                    self.notices.append({"text": f"{config.NAME} was unresponsive again ({why[10:]}) but the watchdog "
+                                                 f"left it running: it already restarted it {k} times in "
+                                                 f"{int(self.loop_window / 60)} min.", "level": "warn"})
+                return "suppressed"
+            self.wd_restarts.append(now)
             ok2, note = await self.restart_brain(why, "watchdog")
             self.wd["fails"] = 0
             self.notices.append({"text": f"{config.NAME} was unresponsive ({why[10:]}) and was restarted by the "

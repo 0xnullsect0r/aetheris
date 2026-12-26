@@ -14,7 +14,7 @@ import os
 import re
 import time
 
-from . import config
+from . import config, db
 
 log = logging.getLogger("aetheris.bgprobe")
 
@@ -68,6 +68,8 @@ def parse_ps(text: str) -> dict[str, list[str]]:
         sid = next((toks[j + 1] for j, t in enumerate(toks[:-1]) if t in ("--resume", "--session-id", "-r")
                     and _UUID.match(toks[j + 1])), None)
         if not sid:
+            sid = _runner_wid(pid, procs)   # an Agent SDK session: no flag; keyed "wid:<id>" (probe_once maps it)
+        if not sid:
             continue
         names = []
         for c in sorted(kids.get(pid, [])):
@@ -76,6 +78,39 @@ def parse_ps(text: str) -> dict[str, list[str]]:
             gk = sorted(kids.get(c, []))
             names.append(short_name(procs[gk[0]][1]) if gk else "shell")
         out[sid] = names
+    return out
+
+
+_RUNNER = re.compile(r"aetheris\.agent_runner\s+serve\s+(w[0-9a-z]+)\b")
+
+
+def _runner_wid(pid: int, procs: dict) -> str | None:
+    """'wid:<id>' when an ancestor of this claude process is the detached runner (agent_runner serve <wid> ...)."""
+    seen = set()
+    while pid in procs and pid not in seen:
+        seen.add(pid)
+        pid = procs[pid][0]
+        if pid in procs:
+            m = _RUNNER.search(procs[pid][1])
+            if m:
+                return "wid:" + m.group(1)
+    return None
+
+
+def by_session(found: dict, workers) -> dict:
+    """Map the 'wid:<id>' keys of parse_ps to those workers' session ids (unknown workers are dropped)."""
+    sids = {w.id: w.session_id for w in workers if getattr(w, "session_id", None)}
+    out = {}
+    for k, v in found.items():
+        if k.startswith("wid:"):
+            sid = sids.get(k[4:])
+            if not sid:
+                r = db.one("SELECT session_id FROM workers WHERE id=?", k[4:])
+                sid = r["session_id"] if r else None
+            if sid:
+                out.setdefault(sid, v)
+        else:
+            out[k] = v
     return out
 
 
@@ -134,7 +169,8 @@ async def probe_once(manager) -> None:
     text = await run_ps()
     if text is None:
         return
-    for w in apply(list(manager.workers.values()), parse_ps(text)):
+    ws = list(manager.workers.values())
+    for w in apply(ws, by_session(parse_ps(text), ws)):
         w._app_state()
 
 

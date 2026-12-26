@@ -97,6 +97,7 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   reattach_minutes: 30             # keep re-attaching a dropped detached agent this long
   max_agents: 20                   # live agent processes at most (on the standby: max_agents_standby)
   max_agents_standby: 8
+  reattach_parallel: 4             # code: after a restart, re-attach this many surviving agents at once
   wave_size: 4                     # new agents start in waves: at most wave_size per wave_seconds...
   wave_seconds: 60
   max_load_per_cpu: 0.85           # ...and none while the host's load per CPU or memory use is above these
@@ -216,6 +217,8 @@ control:                           # the control service's watchdog over the bra
   watchdog_fails: 4                # restart the brain hard after this many failures in a row
   watchdog_cpu_percent: 90         # ... or after 2 when the brain process uses more CPU than this
   startup_grace_seconds: 120       # a brain younger than this is left alone
+  watchdog_loop_window_seconds: 1800  # each watchdog restart in this window doubles the grace and failures needed...
+  watchdog_loop_max: 3             # ...and after this many it only reports (no restart loop)
 
 app:                               # the Aetheris app (Android + web): /app/v1/* on the API above, on only when
                                    #   AETHERIS_APP_TOKEN is set in .env (the app's web server holds the same token)
@@ -262,6 +265,12 @@ proactive:                         # the audit loop: runs every tick without bei
   mass_stop_min: 3                 # this many workers stopping in one tick = a mass stop (root-caused + resumed)
   resume_max: 3                    # auto-resumes per worker per window before it is left for you
   resume_window_hours: 6
+  resume:                          # code: what the loop may restart on its own (the owner's word always may)
+    max_concurrent: 6              # no automatic resume while this many agents are live (your budget)
+    wave_size: 2                   # automatic resumes per tick; the rest wait for the next tick
+    backoff_minutes: 10            # per project: each automatic resume pushes the next out, doubling...
+    backoff_max_minutes: 360       # ...up to this; it starts over after resume_window_hours without one
+    only_projects: []              # focus mode from config ("only these agents"); the brain's 'focus' overrides
   digest_repeat_hours: 6           # an unchanged digest is not repeated sooner than this
   load_alert_factor: 2.0           # alert when worker-host load > factor x cpus
   command_timeout_seconds: 25      # host probes: TCP connect first, then a trivial command this long (retried once)

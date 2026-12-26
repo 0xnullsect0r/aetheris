@@ -434,8 +434,25 @@ def _lead(rows):
 
 # ---------------------------------------------------------------- probes
 LIVE_CMD = ("cat /proc/loadavg; nproc; echo ---; ps -eo pcpu,comm --sort=-pcpu | sed -n 2,4p; echo ---; "
-            "for p in $(pgrep -x claude); do tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null; echo; done")
+            "for p in $(pgrep -x claude); do tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null; "
+            "tr '\\0' '\\n' < /proc/$p/environ 2>/dev/null | grep -m1 '^AETHERIS_WORKER_ID='; echo; done")
 SID_RX = re.compile(r"(?:--resume|--session-id) ([0-9a-fA-F-]{36})")
+# Agent SDK sessions run the claude CLI with neither flag on a fresh session (live 12-26: none of 12 running agents
+# had one), so they were never in `sessions` and every agent we weren't attached to (e.g. right after a restart,
+# while the serial re-attach ran) was listed "suspended". The runner exports AETHERIS_WORKER_ID: matched by worker.
+WID_RX = re.compile(r"AETHERIS_WORKER_ID=(w[0-9a-z]+)")
+
+
+def sessions_in(procs: str) -> set:
+    """claude session ids running, per the probe output: from the CLI flags, and via the worker id the detached
+    runner exports (its record's session id)."""
+    out = set(SID_RX.findall(procs))
+    wids = sorted(set(WID_RX.findall(procs)))
+    if wids:
+        qs = ",".join("?" * len(wids))
+        out |= {r["session_id"] for r in db.q(f"SELECT session_id FROM workers WHERE id IN ({qs})", *wids)
+                if r["session_id"]}
+    return out
 
 
 TCP_TIMEOUT = 5
@@ -496,7 +513,7 @@ async def probe_worker_host() -> dict:
             load, cpus = float(lines[0]), int(lines[5])
         except Exception:
             load, cpus = 0.0, 1
-        res.update(load=load, cpus=cpus, top=" ".join(top.split())[:160], sessions=set(SID_RX.findall(procs)))
+        res.update(load=load, cpus=cpus, top=" ".join(top.split())[:160], sessions=sessions_in(procs))
         return True
     state = await _two_stage(config.WORKER_HOST or None, cmd)
     if state == "up":
@@ -593,6 +610,7 @@ class Audit:
         self.nag_ids: list[int] = []   # promises in self.review: nag counters bump only once the brain judged them
         self.promise_sigs: dict = {}
         self.started: list = []        # workers (re)started this audit, verified alive at the end
+        self.held: dict = {}           # worker id -> why resume_policy held its auto-resume (explained, not idle)
         self.deferred = False
         self.open_projects: list[str] = []
 
@@ -641,6 +659,13 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
             a.alerts.append(f"{w.project}: worker {w.id} keeps stopping ({why}); auto-restarted {RESUME_MAX}x in "
                             f"{RESUME_WINDOW // 3600}h, leaving it for a look")
         return False
+    from . import resume_policy   # focus mode, paused, per-project backoff, auto-resume cap, waves
+    held = resume_policy.check(w, manager, len(a.started))
+    if held:
+        a.info.append(f"{threads.title(w.project)}: {w.id} not restarted ({why}): {held}")
+        a.held[w.id] = held
+        db.audit("aetheris", "auto_resume_held", f"{w.id} ({w.project}): {held}"[:400])
+        return False
     # spawn guard at resume: DB + live state (a turn in flight here, or a session still running on the host)
     guard = manager.spawn_guard(w.cwd, sessions, exclude=w) if hasattr(manager, "spawn_guard") else (
         "busy" if [x for x in manager.busy_in(w.cwd) if x is not w] else None)
@@ -668,6 +693,7 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
         db.audit("aetheris", "auto_resume_failed", f"{w.id} ({w.project}): {type(e).__name__}: {e}"[:400])
         return False
     _note_resume(w.id)
+    resume_policy.note(w.project)
     interrupted = db.kv_get("interrupted_workers", {}) or {}
     if interrupted.pop(w.id, None) is not None:
         db.kv_set("interrupted_workers", interrupted)
@@ -764,7 +790,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             for wid in dropped:
                 w = manager.get(wid)
                 if w and w.status != "stopped" and not _alive(w, sessions):
-                    await _resume(w, "mass stop: " + cause[:120], a, manager, sessions=sessions)
+                    if not await _resume(w, "mass stop: " + cause[:120], a, manager, sessions=sessions) \
+                            and w.id in a.held:
+                        # held (wave, cap, backoff): remembered as interrupted, so a later tick resumes it
+                        it = db.kv_get("interrupted_workers", {}) or {}
+                        it.setdefault(w.id, now)
+                        db.kv_set("interrupted_workers", it)
     if bookkeeping:
         db.kv_set("proactive_snapshot", {"ts": now, "working": working_now})
 
@@ -830,6 +861,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             continue
         if st.get("state") == "paused":   # paused by the owner: never resumed, nudged or reviewed by the loop
             a.info.append(f"{threads.title(key)}: paused (resumes when the owner writes in its thread)")
+            continue
+        from . import resume_policy
+        if st.get("state") != "done" and not resume_policy.in_focus(key):
+            # focus mode ("only these agents"): the loop leaves every other project alone (no resume, nudge, review)
+            a.info.append(f"{threads.title(key)}: outside the owner's focus (only "
+                          f"{', '.join(sorted(resume_policy.focus() or ()))})")
             continue
         sig = row_sig(latest)
         if st.get("state") == "done":
@@ -1237,7 +1274,8 @@ def closing_invariant(open_keys: dict, busy_keys: set, explained: dict, manager,
     fixed = []
     for key, latest in open_keys.items():
         w = manager.get(latest["id"]) if manager is not None else None
-        if key in busy_keys or key in explained or (w is not None and w.busy) or disposition(key, now, latest):
+        if key in busy_keys or key in explained or (w is not None and w.busy) or disposition(key, now, latest) \
+                or latest["id"] in getattr(a, "held", {}):   # its resume waits on the policy: not idle
             continue
         res = " ".join((latest["last_result"] or "").split())
         tail = res[-500:] or "(no result yet)"

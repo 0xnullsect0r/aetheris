@@ -1145,7 +1145,10 @@ async def dispatch(bot, rid: int) -> str:
     images = json.loads(r["attachments"] or "[]")
     st = app_api.project_state(p)
     if st in ("paused", "done"):
-        if perms.get("new_work") != "allow":
+        from . import resume_policy
+        # focus mode ("only these agents"): even new_work=allow needs the owner's approval to wake another agent
+        # (live 12-26 01:41: a guest's message woke cei while the owner had asked for only six fixer agents)
+        if perms.get("new_work") != "allow" or not resume_policy.in_focus(p):
             if r["status"] != "approval":
                 _set(rid, status="approval")
                 what = "archived" if st == "done" else "paused"

@@ -519,6 +519,27 @@ def test_paused_project_waits_for_the_owners_approval_before_a_guest_wakes_it():
     assert any(e["data"]["text"].startswith("Waiting for Alex's approval") for e in view())   # the guest sees it
 
 
+def test_focus_mode_makes_even_new_work_allow_wait_for_the_owner():
+    """live 12-26 01:41: a guest's message woke a paused project while the owner had asked for only six agents."""
+    from aetheris import resume_policy
+    fresh()
+    add_worker()
+    put("3", permissions={"default": {"edit": "ask", "new_work": "allow"}, "agents": {}, "tokens": {"7": {}}})
+    db.kv_set("project_state", {"testproject": {"state": "paused"}})
+    resume_policy.set_focus(["something-else"])
+
+    async def go(c, b):
+        await c.post("/app/v1/guest/threads/testproject/messages", json={"text": "wake up please"},
+                     headers=actor_h(GUEST))
+        assert await until(lambda: db.q("SELECT 1 FROM questions WHERE by_guest=1"))
+        assert not [x for x in b.calls if x[0] == "resume"]
+        return b
+    try:
+        with_client(go)
+    finally:
+        resume_policy.set_focus(None)
+
+
 def test_a_revoked_grant_cancels_a_queued_message():
     fresh()
     w = add_worker()
