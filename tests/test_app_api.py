@@ -305,7 +305,7 @@ async def read_frames(resp, n, timeout=3.0):
     while len(frames) < n and time.time() < end:
         line = (await asyncio.wait_for(resp.content.readline(), timeout)).decode()
         if line == "\n":
-            if cur and cur != {"comment": "connected"}:   # the stream's opening bytes
+            if cur and cur.get("comment") != "connected":   # the stream's opening bytes (+ its retry: hint)
                 frames.append(cur)
             cur = {}
             continue
@@ -339,6 +339,57 @@ def test_sse_replay_then_live():
     with_client(go)
 
 
+def test_sse_opens_with_a_fast_retry_hint():
+    """The stream tells EventSource to reconnect after RETRY_MS (browser default: 3-5 s of 'reconnecting')."""
+    fresh()
+
+    async def go(c, _b):
+        from aetheris import app_api
+        r = await c.get("/app/v1/stream", headers=H)
+        lines = [await asyncio.wait_for(r.content.readline(), 2) for _ in range(3)]
+        assert lines == [b": connected\n", b"retry: %d\n" % app_api.RETRY_MS, b"\n"]
+        r.close()
+    with_client(go)
+
+
+def test_thread_list_reads_the_workers_table_once_and_canonical_stays_cheap(monkeypatch):
+    """The thread list ran on the event loop with O(projects x workers) kv reads (threads.canonical per worker row,
+    the workers table re-read per project): 2.5 s per /threads call on the live DB, blocking the SSE stream. Now
+    one workers read per list and canonical() reads kv only when it changed."""
+    from aetheris import app_api, threads
+    fresh()
+    for i in range(30):
+        db.ex("INSERT INTO workers(id,project,cwd,kind,session_id,thread_id,status,created,task,turns) "
+              "VALUES(?,?,?,?,?,?,?,?,?,?)", f"w{i:04d}", f"Proj{i % 10}", "/tmp", "builder", "", None, "suspended",
+              time.time() + i, "t", 1)
+    for i in range(10):
+        app_hub.emit(f"project:proj{i}", "message", {"role": "assistant", "text": f"hi {i}", "source": "worker"})
+    calls = {"workers": 0, "aliases": 0}
+    real_q, real_kv = db.q, db.kv_get
+
+    def q(sql, *a):
+        if "FROM workers" in sql and "ORDER BY created" in sql:
+            calls["workers"] += 1
+        return real_q(sql, *a)
+
+    def kv_get(k, default=None):
+        if k == "project_aliases":
+            calls["aliases"] += 1
+        return real_kv(k, default)
+    monkeypatch.setattr(db, "q", q)
+    monkeypatch.setattr(db, "kv_get", kv_get)
+    threads._aliases_cache["ver"] = -1
+    ts = app_api.thread_list()
+    assert [t["id"] for t in ts][0] == "main" and len(ts) == 11
+    assert {t["last"]["preview"] for t in ts[1:]} == {f"hi {i}" for i in range(10)}
+    assert calls["workers"] == 1 and calls["aliases"] <= 1
+    # an alias written in this process takes effect at once (the cache is invalidated by the kv write)
+    db.kv_set("project_aliases", {"proj1": "proj0"})
+    assert threads.canonical("Proj1") == "proj0"
+    db.kv_set("project_aliases", {})
+    assert threads.canonical("Proj1") == "proj1"
+
+
 def test_sse_reset_when_too_far_behind_and_ping():
     fresh()
     now = time.time()
@@ -355,6 +406,10 @@ def test_sse_reset_when_too_far_behind_and_ping():
             f = await read_frames(r, 2)
             assert f[0]["event"] == "reset" and int(f[0]["id"]) == top
             assert f[1] == {"comment": "ping"}
+            r.close()
+            r = await c.get(f"/app/v1/stream?since={top}&ping=1", headers=H)
+            f = await read_frames(r, 1)
+            assert f[0] == {"event": "ping", "data": "{}"}                       # ping=1: a frame EventSource sees
             r.close()
             r = await c.get(f"/app/v1/stream?since={top - 5}", headers=H)
             assert len(await read_frames(r, 5)) == 5                              # within the limit: replayed

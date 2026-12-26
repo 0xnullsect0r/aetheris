@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS app_events (
 );  -- the app's persisted events (app_hub.py); pruned after app.retention_days
 CREATE INDEX IF NOT EXISTS ix_app_events_thread ON app_events(thread, id);
 CREATE INDEX IF NOT EXISTS ix_app_events_ts ON app_events(ts);
+CREATE INDEX IF NOT EXISTS ix_app_events_thread_ts ON app_events(thread, ts);   -- last_ts(_all), threads_with_events
+CREATE INDEX IF NOT EXISTS ix_app_events_msg ON app_events(thread, kind, ts);   -- last_message (the thread list)
 CREATE TABLE IF NOT EXISTS groups (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL, updated REAL, archived REAL
 );  -- guest groups (groups.py): the web app's snapshot (agents, rules, members, tokens, permissions); archived =
@@ -139,7 +141,12 @@ def one(sql: str, *args) -> sqlite3.Row | None:
     return conn().execute(sql, args).fetchone()
 
 
+KV_VERSION = [0]   # bumped by every write to kv in this process: in-process kv caches (threads.aliases) check it
+
+
 def ex(sql: str, *args) -> int:
+    if " kv" in sql:
+        KV_VERSION[0] += 1
     cur = conn().execute(sql, args)
     return cur.lastrowid
 

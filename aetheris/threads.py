@@ -32,9 +32,25 @@ TITLES = {str(f["key"]): str(f["title"]) for f in (config.get("threads.families"
           if isinstance(f, dict) and f.get("key") and f.get("title")}
 
 
+ALIASES_TTL = 2.0   # seconds an alias map read from kv is reused (another process's kv write shows within this)
+_aliases_cache: dict = {"at": -1e9, "ver": -1, "v": {}}
+
+
+def aliases() -> dict:
+    """kv 'project_aliases', cached: canonical() runs for every worker row in loops on the event loop (the app's
+    thread list called it ~65k times per request, a kv read + JSON parse each: 2.5 s of a blocked loop). A kv_set in
+    this process invalidates at once; a write from another process shows within ALIASES_TTL."""
+    c = _aliases_cache
+    now = time.monotonic()
+    if c["ver"] != db.KV_VERSION[0] or now - c["at"] > ALIASES_TTL:
+        c["v"] = db.kv_get("project_aliases", {}) or {}
+        c["at"], c["ver"] = now, db.KV_VERSION[0]
+    return c["v"]
+
+
 def canonical(project: str) -> str:
     p = (project or "").strip().lower()
-    al = db.kv_get("project_aliases", {}) or {}
+    al = aliases()
     if p in al:
         return al[p]
     for rx, key in FAMILIES:
