@@ -492,6 +492,23 @@ def _wait(fn, t=10.0):
     return fn()
 
 
+def _fake_sleeper(path: Path) -> Path:
+    """A sleeping program whose own name is `path` (argv[0] = it, argv[1] = seconds). A renamed copy of sleep, unless
+    sleep is a multicall binary that goes by its name (uutils coreutils, e.g. on Ubuntu 26.04): then a tiny C one."""
+    shutil.copy("/usr/bin/sleep" if os.path.exists("/usr/bin/sleep") else shutil.which("sleep"), path)
+    if subprocess.run([str(path), "0"], capture_output=True, timeout=10).returncode == 0:
+        return path
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        pytest.skip("sleep is a multicall binary and no C compiler is available for a fake emulator")
+    src = path.with_suffix(".c")
+    src.write_text("#include <stdlib.h>\n#include <unistd.h>\nint main(int c, char **v) "
+                   "{ sleep(c > 1 ? atoi(v[1]) : 1); return 0; }\n")
+    path.unlink()
+    subprocess.run([cc, "-O1", "-o", str(path), str(src)], check=True, capture_output=True, timeout=60)
+    return path
+
+
 def _lanes_capable() -> bool:
     """A user systemd whose manager has the cpu and memory controllers delegated (lane slices need them). CI runners
     often have a user systemd without delegation: the moves can't happen there."""
@@ -511,8 +528,7 @@ def test_real_shim_lane_move_queue_resume_bind_and_stop_all(tmp_path, monkeypatc
     from aetheris import procscan
     import asyncio
     n = os.getpid()
-    fake = tmp_path / "zzfake-emulator"
-    shutil.copy("/usr/bin/sleep" if os.path.exists("/usr/bin/sleep") else shutil.which("sleep"), fake)
+    fake = _fake_sleeper(tmp_path / "zzfake-emulator")
     over = tmp_path / "lanes.json"
     test_lane = {"cap": 1, "match": ["zzfake-emulator"], "memory_max": "256M", "cpu_weight": 5}
     over.write_text(json.dumps({"lanes": {"zzemu": test_lane}}))
