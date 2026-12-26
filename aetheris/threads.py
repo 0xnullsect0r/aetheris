@@ -32,9 +32,14 @@ TITLES = {str(f["key"]): str(f["title"]) for f in (config.get("threads.families"
           if isinstance(f, dict) and f.get("key") and f.get("title")}
 
 
-def canonical(project: str) -> str:
+def aliases() -> dict:
+    """kv 'project_aliases' {label: key}: read it once and pass it to canonical() when folding many labels."""
+    return db.kv_get("project_aliases", {}) or {}
+
+
+def canonical(project: str, al: dict | None = None) -> str:
     p = (project or "").strip().lower()
-    al = db.kv_get("project_aliases", {}) or {}
+    al = aliases() if al is None else al
     if p in al:
         return al[p]
     for rx, key in FAMILIES:

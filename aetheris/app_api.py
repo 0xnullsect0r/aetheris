@@ -49,9 +49,23 @@ async def body(req: web.Request) -> dict | None:
 
 
 # ---------------------------------------------------------------- views
+# thread_list() builds every project's view from one read of the workers table: without it each project re-read
+# the whole table ~4 times and folded every row's label (a kv read + JSON parse each), ~50k sqlite queries per call
+# on the event loop at 200 workers x 60 projects -> /health timed out and the control watchdog killed the brain.
+_rows_memo: dict | None = None
+
+
+def _rows_by_key() -> dict[str, list]:
+    al = threads.aliases()
+    out: dict[str, list] = {}
+    for r in db.q("SELECT * FROM workers ORDER BY created"):
+        out.setdefault(threads.canonical(r["project"], al), []).append(r)
+    return out
+
+
 def _worker_rows(project: str) -> list:
-    key = threads.canonical(project)
-    return [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
+    by_key = _rows_memo if _rows_memo is not None else _rows_by_key()
+    return list(by_key.get(threads.canonical(project), []))
 
 
 def project_worker(project: str):
@@ -119,9 +133,10 @@ def is_paused(project: str) -> bool:
 
 def _pending_by_project() -> dict[str, int]:
     out: dict[str, int] = {}
+    al = threads.aliases()
     for r in db.q("SELECT w.project FROM questions q LEFT JOIN workers w ON w.id = q.worker_id "
                   "WHERE q.status='pending'"):
-        k = threads.canonical(r["project"] or "")
+        k = threads.canonical(r["project"] or "", al)
         out[k] = out.get(k, 0) + 1
     return out
 
@@ -135,9 +150,10 @@ def _last(thread: str) -> dict | None:
 
 def known_projects() -> list[str]:
     seen: list[str] = []
+    al = threads.aliases()
 
     def add(p):
-        k = threads.canonical(p or "")
+        k = threads.canonical(p or "", al)
         if k and k not in seen:
             seen.append(k)
     for r in db.q("SELECT project FROM workers WHERE status NOT IN ('stopped','gone')"):
@@ -185,6 +201,17 @@ def thread_obj(thread: str, pending: dict | None = None) -> dict:
 
 
 def thread_list() -> list[dict]:
+    global _rows_memo
+    if _rows_memo is not None:      # nested call: the outer one owns the memo
+        return _thread_list()
+    _rows_memo = _rows_by_key()     # synchronous all the way down: nothing else runs on the loop meanwhile
+    try:
+        return _thread_list()
+    finally:
+        _rows_memo = None
+
+
+def _thread_list() -> list[dict]:
     pending = _pending_by_project()
     projects = [thread_obj("project:" + p, pending) for p in known_projects()]
 

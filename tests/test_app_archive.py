@@ -96,3 +96,34 @@ def test_the_owner_writing_to_an_archived_agent_restores_it():
     assert app_api.project_state("testproject") == "active" and w.sent == ["one more fix please"]
     notes = [e["data"]["text"] for e in hub.page("project:testproject")[0] if e["kind"] == "notice"]
     assert "Restored from the archive." in notes
+
+
+def test_thread_list_reads_the_workers_table_once():
+    """2026-12-26: thread_list re-read the whole workers table ~4x per project and parsed kv per row, ~50k sqlite
+    queries per call on the event loop; the brain's /health timed out and the control watchdog killed it."""
+    fresh()
+    for i in range(30):
+        db.ex("INSERT INTO workers(id, project, status, created) VALUES(?,?,?,?)", f"wq{i}", f"Proj{i % 10}",
+              "idle", float(i))
+    db.kv_set("project_aliases", {"proj9": "proj8"})
+    calls = {"workers": 0, "kv": 0}
+    real_q, real_one = db.q, db.one
+
+    def q(sql, *a):
+        calls["workers"] += "FROM workers ORDER BY created" in sql
+        return real_q(sql, *a)
+
+    def one(sql, *a):
+        calls["kv"] += "FROM kv" in sql
+        return real_one(sql, *a)
+    db.q, db.one = q, one
+    try:
+        ts = app_api.thread_list()
+    finally:
+        db.q, db.one = real_q, real_one
+    ids = {t["id"] for t in ts}
+    assert "project:proj8" in ids and "project:proj9" not in ids       # aliases still fold
+    assert calls["workers"] == 1
+    assert calls["kv"] < 400                                          # was thousands: O(projects), not O(rows x projects)
+    assert app_api._rows_memo is None
+    assert len(app_api._worker_rows("proj8")) == 6                     # outside thread_list: a fresh read
