@@ -281,7 +281,29 @@ def test_watchdog_restarts_after_4_failures_and_posts_a_notice_later():
 def test_watchdog_restarts_sooner_when_the_brain_spins_the_cpu():
     ctl = FakeControl("dead")
     ctl.cpu = 99.0
-    assert [run(ctl.watch_once()) for _ in range(2)] == ["fail", "restart"]
+    assert [run(ctl.watch_once()) for _ in range(3)] == ["fail", "fail", "restart"]
+
+
+def _kills(ctl):
+    return sum(1 for a in ctl.runs if a[:3] == ["systemctl", "--user", "kill"])
+
+
+def test_watchdog_backs_off_and_then_stops_restarting_a_slow_brain():
+    """2026-12-26: a busy-but-alive brain at 100% CPU was killed every ~3 min. Each restart in the window doubles
+    the failures the next one needs; after max_restarts it only tells the owner, once."""
+    ctl = FakeControl("dead")
+    ctl.cpu = 99.0
+    steps = []
+    for _ in range(3 + 6 + 12 + 30):
+        ctl.clock.t += 15
+        steps.append(run(ctl.watch_once()))
+    assert steps.count("restart") == 3 and _kills(ctl) == 3
+    first = [i for i, s in enumerate(steps) if s == "restart"]
+    assert first == [2, 2 + 6, 2 + 6 + 12]          # 3, then 6, then 12 failures
+    assert steps[-1] == "withheld" and len(audits("brain_restart_withheld")) == 1
+    assert sum("stopped restarting" in n["text"] for n in ctl.notices) == 1
+    ctl.clock.t += 1900                             # the window passes: the watchdog is armed again
+    assert run(ctl.watch_once()) == "restart" and _kills(ctl) == 4
 
 
 def test_watchdog_leaves_a_young_or_stopped_brain_alone():

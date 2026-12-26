@@ -21,8 +21,12 @@ and mirrors the app's routes:
        this service and what the watchdog sees of the brain.
 
 Watchdog: every control.watchdog_seconds (15) it GETs the brain's /health; after control.watchdog_fails (4)
-consecutive failures, or 2 with the brain's MainPID over control.watchdog_cpu_percent (90) of a CPU, it restarts the
-brain hard, writes an audit row and, once the brain answers again, posts a notice to the owner's main thread
+consecutive failures, or control.watchdog_hot_fails (3) with the brain's MainPID over control.watchdog_cpu_percent (90)
+of a CPU, it restarts the brain hard. Each watchdog restart within control.watchdog_window_seconds (1800) doubles the
+failures the next one needs, and after control.watchdog_max_restarts (3) in that window it stops restarting and tells
+the owner once: a brain that is slow but alive (its loop still pings systemd's WatchdogSec) is not helped by being
+killed every 3 minutes (2026-12-26: 4 kills in 20 min, each costing a cold start at 100% CPU). A brain whose loop is
+truly starved is still restarted by systemd's own watchdog. It writes an audit row and, once the brain answers again, posts a notice to the owner's main thread
 (POST /control_notice). A brain younger than control.startup_grace_seconds (120) is left alone, and nothing is done
 while the unit is not active (stopped on purpose, or systemd is already restarting it).
 
@@ -101,6 +105,11 @@ class Control:
         self.interval = float(config.get("control.watchdog_seconds", 15) or 15)
         self.fail_limit = int(config.get("control.watchdog_fails", 4) or 4)
         self.cpu_limit = float(config.get("control.watchdog_cpu_percent", 90) or 90)
+        self.hot_fails = max(2, int(config.get("control.watchdog_hot_fails", 3) or 3))
+        self.window = float(config.get("control.watchdog_window_seconds", 1800) or 1800)
+        self.max_restarts = int(config.get("control.watchdog_max_restarts", 3) or 3)
+        self.wd_restarts: list[float] = []      # times of the watchdog's own restarts (inside self.window)
+        self.wd_gave_up = False
         self.warmup = float(config.get("control.startup_grace_seconds", 120) or 120)
         self.watchdog_on = bool(config.get("control.watchdog", True))
         self._session: ClientSession | None = None
@@ -618,7 +627,7 @@ class Control:
 
     # ------------------------------------------------------------------ watchdog
     async def watch_once(self) -> str:
-        """One watchdog step. -> what it did: ok | warmup | inactive | fail | restart"""
+        """One watchdog step. -> what it did: ok | warmup | inactive | fail | restart | withheld"""
         u = await self.unit()
         self.wd["state"] = u["state"]
         self.wd["last_check"] = self.now()
@@ -645,7 +654,24 @@ class Control:
         n = self.wd["fails"]
         hot = cpu is not None and cpu > self.cpu_limit
         log.warning("brain health check failed (%d in a row, cpu %s%%)", n, self.wd["cpu"])
-        if n >= self.fail_limit or (hot and n >= 2):
+        now = self.now()
+        self.wd_restarts = [t for t in self.wd_restarts if now - t < self.window]
+        recent = len(self.wd_restarts)
+        if not recent:
+            self.wd_gave_up = False
+        mult = 2 ** recent                      # back off: each recent watchdog restart doubles what the next needs
+        if n >= self.fail_limit * mult or (hot and n >= self.hot_fails * mult):
+            if recent >= self.max_restarts:
+                if not self.wd_gave_up:
+                    self.wd_gave_up = True
+                    why = f"watchdog: /health failed {n} times in a row after {recent} restarts in {self.window / 60:.0f} min"
+                    log.error("%s; not restarting it again (systemd's WatchdogSec still covers a starved loop)", why)
+                    await self.audit("watchdog", "brain_restart_withheld", why)
+                    self.notices.append({"text": f"{config.NAME} keeps failing its health check after {recent} "
+                                                 f"watchdog restarts in {self.window / 60:.0f} min; the watchdog has "
+                                                 "stopped restarting it. Check the brain's journal.", "level": "warn"})
+                return "withheld"
+            self.wd_restarts.append(now)
             why = (f"watchdog: /health failed {n} times in a row" + (f", the brain at {cpu:.0f}% CPU" if hot else ""))
             ok2, note = await self.restart_brain(why, "watchdog")
             self.wd["fails"] = 0

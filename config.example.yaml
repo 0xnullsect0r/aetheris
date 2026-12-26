@@ -214,7 +214,10 @@ control:                           # the control service's watchdog over the bra
   watchdog: true
   watchdog_seconds: 15             # GET the brain's /health this often
   watchdog_fails: 4                # restart the brain hard after this many failures in a row
-  watchdog_cpu_percent: 90         # ... or after 2 when the brain process uses more CPU than this
+  watchdog_cpu_percent: 90         # ... or sooner when the brain process uses more CPU than this:
+  watchdog_hot_fails: 3            #     after this many failures (min 2)
+  watchdog_window_seconds: 1800    # each watchdog restart in this window doubles the failures the next one needs,
+  watchdog_max_restarts: 3         # and after this many it stops restarting and tells the owner once
   startup_grace_seconds: 120       # a brain younger than this is left alone
 
 app:                               # the Aetheris app (Android + web): /app/v1/* on the API above, on only when

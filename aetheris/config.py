@@ -292,7 +292,8 @@ DEFAULTS: dict = {
     # the control service (python -m aetheris.control_service): Stop/Stop all even when the brain is hung, and a
     # watchdog that restarts a brain whose /health keeps failing
     "control": {"watchdog": True, "watchdog_seconds": 15, "watchdog_fails": 4,
-                "watchdog_cpu_percent": 90, "startup_grace_seconds": 120},
+                "watchdog_cpu_percent": 90, "watchdog_hot_fails": 3, "watchdog_window_seconds": 1800,
+                "watchdog_max_restarts": 3, "startup_grace_seconds": 120},
     # Continuous copy of the worker host's sessions, repos and state onto a standby host (python -m aetheris.mirror,
     # run on the worker host by deploy/aetheris-mirror.timer). dest: ssh target; dest_root: prefix on the
     # destination ("" = same absolute paths). Repos over full_repo_max_mb are copied as work in progress only.
