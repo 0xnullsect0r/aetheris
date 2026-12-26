@@ -570,6 +570,9 @@ ORPHAN_GRACE_S = int(60 * float(P("orphan_grace_minutes") or 45))
 ORPHAN_QUIET_S = int(60 * float(P("orphan_quiet_minutes") or 10))   # an orphan whose session log is this quiet: resume now
 VERIFY_S = float(P("verify_seconds") if P("verify_seconds") is not None else 8)
 ESCALATE_NAGS = int(config.get("promises.escalate_after_nags") or 2)
+ORPHAN_NOTE = (f"({config.NAME}) Your session was cut off by a {config.NAME} restart and its process ended on the host; "
+               "the output since then was lost. Check where you were (git status, your last command and its result), "
+               "then continue the task. One line first on where you are.")
 NUDGE_PROMPT = (f"({config.NAME}) Proactive check: your project is unfinished and you have been idle. Continue the "
                 "task now with the next concrete step (if you were waiting on CI or a background job, check its status "
                 "now). If you are blocked on something only the owner can do, call ask_human with one plain question "
@@ -765,12 +768,32 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     if bookkeeping:
         db.kv_set("proactive_snapshot", {"ts": now, "working": working_now})
 
-    # ---- workers cut off by a restart but still running: re-attach their output relay (never a dead stream)
+    # ---- workers cut off by a restart but still running: re-attach them (a detached agent: input and output at
+    # its byte offset; else a session-log relay). The outcome is reported, never assumed (the audit used to say
+    # "re-attached" for attaches that then timed out, live 12-25)
+    owner_lines: list[str] = []
     if acting() and sessions and hasattr(manager, "reattach_orphans"):
-        for wid in manager.reattach_orphans(sessions):
+        ids = manager.reattach_orphans(sessions)
+        res = (await manager.orphan_results(ids, float(config.get("stall.reattach_wait_seconds") or 20))
+               if ids and hasattr(manager, "orphan_results") else {wid: "relay" for wid in ids})
+        for wid in ids:
             w_ = manager.get(wid)
-            a.actions.append(f"re-attached the output of the agent in thread "
-                             f"'{threads.title(w_.project) if w_ else wid}' after a restart")
+            name = threads.title(w_.project) if w_ else wid
+            out = res.get(wid, "relay")
+            if out == "relay":
+                a.actions.append(f"re-attached the output of the agent in thread '{name}' after a restart")
+            elif out == "attached":
+                a.actions.append(f"re-attached the agent in thread '{name}' after a restart (it kept running)")
+                owner_lines.append(f"{name}: cut off by a restart, still running on its host; re-attached, its "
+                                   "output flows again")
+            elif out in ("pending", "waiting"):
+                a.actions.append(f"re-attaching the agent in thread '{name}': its host is slow to answer; the link "
+                                 "is kept and its output follows when it does")
+            elif out == "gone":
+                a.info.append(f"{name}: cut off by a restart and its agent has ended on the host; resumed in the "
+                              "same session below")
+            else:
+                a.info.append(f"{name}: re-attaching after a restart failed ({out}); tried again next tick")
     # ---- duplicates: one canonical worker per repo; superseded, inactive records are retired (needs live sessions)
     if acting() and hasattr(manager, "retire_duplicates"):
         for old, keep in await manager.retire_duplicates(sessions, "proactive audit"):
@@ -853,7 +876,11 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         if state == "running" or any(x.busy for x in ws):
             bw = next((x for x in ws if x.busy), w)
             idle = now - (getattr(bw, "last_activity", 0) or now)
-            if idle >= STALL_S:   # a turn in flight but nothing happening: stalled, not working
+            from . import stall as _stall
+            if _stall.enabled() and idle >= STALL_S:
+                a.info.append(f"{threads.title(key)}: working, silent {int(idle / 60)} min (the stall check below "
+                              "diagnoses it)")
+            elif idle >= STALL_S:   # a turn in flight but nothing happening: stalled, not working
                 flag = f"{bw.id}:{int(getattr(bw, 'last_activity', 0))}"
                 told = db.kv_get("stall_told", []) or []
                 if flag not in told and acting():
@@ -865,6 +892,26 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             busy_keys.add(key)
             continue
         orphan_idle = False
+        if state == "orphaned" and acting():
+            since = db.kv_get("orphan_since", {}) or {}
+            if w.id not in since:
+                since[w.id] = now
+                db.kv_set("orphan_since", since)
+            # cut off longer than the interrupted record knows (an agent not mid-turn at our restart had none, so
+            # its orphan "age" stayed 0 and it was never resumed: live 12-25, three agents for over an hour)
+            interrupted[w.id] = min(interrupted.get(w.id, now), float(since[w.id]))
+        if state == "orphaned" and getattr(w, "orphan_outcome", None) == "gone" and acting():
+            # a detached agent whose runner says it ended, while a stray copy of its session still shows on the
+            # host: never left "orphaned"; resumed in the same session now (the start reaps the stray copy)
+            if await _resume(w, "cut off by a restart and its process ended (output lost)", a, manager,
+                             prompt=ORPHAN_NOTE, sessions=sessions):
+                busy_keys.add(key)
+                w.orphan_outcome = None
+                owner_lines.append(f"{threads.title(key)}: cut off by a restart and its process had ended; resumed "
+                                   "in the same session with a note to check where it was")
+            else:
+                explained[key] = "cut off by a restart, its process ended; resume refused (see the audit)"
+            continue
         if state == "orphaned":
             quiet = await session_quiet_s(w.session_id)
             if getattr(w, "relaying", None) and w.relaying():
@@ -896,6 +943,8 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if await _resume(w, f"orphaned by a {config.NAME} restart for {int(age / 60)} min (output was lost)", a,
                              manager, sessions=sessions):
                 busy_keys.add(key)
+                owner_lines.append(f"{threads.title(key)}: cut off by a restart for {int(age / 60)} min with its "
+                                   "output lost; resumed in the same session")
             continue
         if any(r["id"] in pending for r in rs):
             a.info.append(f"{threads.title(key)}: waiting on the owner's answer to a worker question"
@@ -943,8 +992,16 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             continue
         if latest["id"] in interrupted or latest["status"] == "exited":
             why = f"{config.NAME} restarted mid-turn" if latest["id"] in interrupted else "the worker process exited"
-            if acting() and await _resume(w, why, a, manager, sessions=sessions):
+            gone = getattr(w, "orphan_outcome", None) == "gone"   # a late re-attach found its agent ended
+            if gone:
+                why = "cut off by a restart and its process ended (output lost)"
+            if acting() and await _resume(w, why, a, manager, prompt=ORPHAN_NOTE if gone else None,
+                                          sessions=sessions):
                 busy_keys.add(key)
+                if gone:
+                    w.orphan_outcome = None
+                    owner_lines.append(f"{threads.title(key)}: cut off by a restart and its process had ended; "
+                                       "resumed in the same session with a note to check where it was")
             elif not acting():
                 a.review.append(f"{threads.title(key)}: {w.id} interrupted ({why}); would be resumed")
             continue
@@ -1031,6 +1088,24 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         keep = {k: v for k, v in cur.items() if manager.get(k) is not None and manager.get(k).status != "stopped"}
         if keep != cur:
             db.kv_set("interrupted_workers", keep)
+        since = db.kv_get("orphan_since", {}) or {}
+        still = {k: v for k, v in since.items()
+                 if manager.get(k) is not None and manager.get(k).live_state(sessions) == "orphaned"}
+        if still != since:
+            db.kv_set("orphan_since", still)
+
+    # ---- stalls: working agents silent stall.minutes are diagnosed and handled by cause (aetheris.stall); the
+    # loop acts, an ad-hoc audit (the brain's tool) or a hold only reports. One owner message per tick at most.
+    from . import stall
+    try:
+        owner_lines += await stall.check(manager, a, act=acting() and bookkeeping, resume_fn=_resume)
+    except Exception:
+        log.exception("stall check failed")
+    if acting() and bookkeeping and owner_lines:
+        try:
+            stall.report_owner(owner_lines)
+        except Exception:
+            log.exception("stall report failed")
 
     # ---- secrets vault: probe + self-repair every tick (alerts only on change / expiry warning)
     from . import pass_vault

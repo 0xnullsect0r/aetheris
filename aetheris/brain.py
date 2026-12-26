@@ -149,7 +149,8 @@ TOOLS = [
     {"name": "workers", "description": (
         f"Claude Code workers on {WS} (on {config.possessive(OWNER)} subscription). action: start_planner (opens/reuses "
         f"the project's thread; {OWNER} chats with the planner there; text=full brief) | start_builder (full autonomy; text=precise "
-        "task incl. plan path; thread_id null = the project's own thread) | send (worker_id, text) | list | stop "
+        "task incl. plan path, deliverable, cheapest check and a 'Time budget: N min' line; thread_id null = the "
+        "project's own thread) | send (worker_id, text; a new task gets its own 'Time budget: N min' line) | list | stop "
         "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
         "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|pin|unpin|paused|"
@@ -177,8 +178,10 @@ TOOLS = [
         "rooms: project = the agent (project key) the guest has access to, text = the message, worker_id = "
         "people's addresses like 'sam,sam-claude' (a person is notified, an AI address wakes that person's AI); "
         "never claims to be the owner or an agent). "
-        "host: on start_planner/start_builder the worker host to start on (null = the repo's host or "
-        "workers.placement). cwd: project "
+        "host: on start_planner/start_builder the worker host to start on, only when the owner names one (null = "
+        "the repo's host, else workers.placement: in mode classify heavy work (GPU, display, Android SDK/"
+        "emulators, Unreal/Blender, local hardware) starts on the workstation and the rest on the light host; "
+        "the owner's own words like 'on <host>' in text count too). Running agents are never moved by it. cwd: project "
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",

@@ -498,17 +498,52 @@ class Worker:
 
     async def reattach(self) -> bool:
         """Attach to this worker's detached agent if it still runs on the host (after a dropped link or our own
-        restart). Never starts one. -> attached."""
+        restart). Never starts one. -> attached.
+
+        The runner's first line is awaited stall.reattach_header_seconds. A host too loaded to answer in time
+        (live 12-25: load 150-200, every attach timed out at 60 s, so agents that kept working stayed "orphaned,
+        output lost" for hours and the records resync failed them every 5 min) is NOT taken for a dead agent: the
+        link is kept, marked busy (assumed mid-turn, so nothing writes a new turn into it or suspends it), and the
+        reader applies the header when it comes (late attach: an agent that turns out to be gone ends like any
+        exited one and the audit resumes it in the same session). self.orphan_outcome: attached | pending | gone |
+        failed (the audit's report and its orphan rule read it)."""
         if not self.detached() or self.proc_alive():
             return self.proc_alive()
+        self._reattaching = True
+        try:
+            return await self._reattach()
+        finally:
+            self._reattaching = False
+
+    async def _reattach(self) -> bool:
         env = self._env()
         argv, cwd = self._attach_argv(env, attach_only=True)
+        wait_s = float(config.get("stall.reattach_header_seconds") or 120)
+        h: dict = {}
+        timed_out = False
         try:
             await self._spawn(argv, cwd, env)
-            head = await asyncio.wait_for(self.proc.stdout.readline(), 60)
+            head = await asyncio.wait_for(self.proc.stdout.readline(), wait_s)
             h = json.loads(head) if head else {}
+        except asyncio.TimeoutError:
+            timed_out = True
         except Exception:
             h = {}
+        if timed_out and self.proc is not None and self.proc.returncode is None:
+            # slow host, live link: keep it; the header is applied by the reader when it arrives
+            self.stop_relay()
+            self._via_runner = True
+            self._expect_header = True
+            self._late_attach = True
+            self.started_once = True
+            self.busy = True
+            self.last_activity = time.time()
+            self.orphan_outcome = "pending"
+            self.set_status("running")
+            self._reader = asyncio.create_task(self._read_loop())
+            db.audit("aetheris", "runner_reattach_pending", f"{self.id} ({self.project}): no answer from its host in "
+                     f"{int(wait_s)} s (loaded?); link kept, its output follows when the host answers")
+            return True
         if h.get("type") != "aetheris_runner" or not h.get("alive"):
             if self.proc is not None and self.proc.returncode is None:
                 try:
@@ -516,12 +551,15 @@ class Worker:
                 except ProcessLookupError:
                     pass
             self.proc = None
+            self.orphan_outcome = "gone" if h.get("type") == "aetheris_runner" else "failed"
             return False
         self.stop_relay()
         self._on_header(h)
         self._via_runner = True
         self._expect_header = False
         self.started_once = True
+        self.last_activity = time.time()   # its silence before this is unknown, not idleness (suspend_idle)
+        self.orphan_outcome = "attached"
         if h.get("turn_open"):
             self.busy = True
             self.set_status("running")
@@ -535,6 +573,27 @@ class Worker:
         db.audit("aetheris", "runner_reattach", f"{self.id} ({self.project}) gen {h.get('gen')} from byte "
                  f"{h.get('offset')}, turn {'open' if h.get('turn_open') else 'closed'}")
         return True
+
+    def _late_header(self, h: dict) -> int | None:
+        """The runner's header of a late attach (reattach timed out waiting for it): the agent's real state now.
+        -> the agent's rc when it turned out to be gone (the stream then ends like an exit), else None."""
+        self._late_attach = False
+        if not h.get("alive"):
+            self.orphan_outcome = "gone"
+            db.audit("aetheris", "runner_reattach_gone", f"{self.id} ({self.project}): its agent had ended on the "
+                     f"host (rc {h.get('rc')}); the audit resumes it in the same session")
+            return int(h["rc"]) if isinstance(h.get("rc"), int) else 0
+        self.orphan_outcome = "attached"
+        self.last_activity = time.time()
+        if h.get("turn_open"):
+            self.busy = True
+            self.set_status("running")
+        else:
+            self.busy = False
+            self.set_status("idle")
+        db.audit("aetheris", "runner_reattach", f"{self.id} ({self.project}) gen {h.get('gen')} from byte "
+                 f"{h.get('offset')}, turn {'open' if h.get('turn_open') else 'closed'} (late: the host was slow)")
+        return None
 
     def _on_header(self, h: dict) -> None:
         self._rt_gen, self._rt_offset = str(h.get("gen") or ""), int(h.get("offset") or 0)
@@ -1155,11 +1214,16 @@ class Worker:
                     self._rt_offset = getattr(self, "_rt_offset", 0) + len(raw)
                 continue
             if isinstance(ev, dict) and ev.get("type") == "aetheris_runner":
+                late = getattr(self, "_late_attach", False)
                 if not ev.get("alive") and "offset" not in ev:
                     agent_rc = ev.get("rc")   # the agent ended before this attach: keep our position, use its rc
+                    if late:
+                        agent_rc = self._late_header(ev)
                     continue
                 self._on_header(ev)
                 self._expect_header = False
+                if late:
+                    self._late_header(ev)
                 continue
             if isinstance(ev, dict) and ev.get("type") == "aetheris_runner_exit":
                 agent_rc = ev.get("rc")
@@ -1703,16 +1767,19 @@ class Manager:
         return False, f"process exited (rc={rc}) right after the start"
 
     def in_repo(self, cwd: str, kind: str | None = None) -> list[Worker]:
-        """Every open worker record in this repo (DB, not just memory: dropped ones are reloaded), oldest first."""
-        c = norm_cwd(cwd)
+        """Every open worker record in this repo (DB, not just memory: dropped ones are reloaded), oldest first. An
+        agent on another worker host counts with its path mapped to the default host's home (placement)."""
+        from . import placement
+        key = placement.repo_keyer()
+        c = key(norm_cwd(cwd))
         out = []
         for r in db.q("SELECT id, cwd, kind FROM workers WHERE status NOT IN ('stopped','gone') ORDER BY created"):
-            if norm_cwd(r["cwd"]) == c and (kind is None or r["kind"] == kind):
+            if key(norm_cwd(r["cwd"])) == c and (kind is None or r["kind"] == kind):
                 w = self.get_or_load(r["id"])
                 if w:
                     out.append(w)
         # in-memory workers whose DB row says closed but that still have a turn in flight count too
-        out += [w for w in self.workers.values() if w not in out and norm_cwd(w.cwd) == c and w.busy
+        out += [w for w in self.workers.values() if w not in out and key(norm_cwd(w.cwd)) == c and w.busy
                 and (kind is None or w.kind == kind)]
         return out
 
@@ -1823,10 +1890,11 @@ class Manager:
 
     def reattach_orphans(self, sessions: set | None) -> list[str]:
         """Every worker whose process still runs on the worker host but is cut off from us (orphaned by a restart)
-        gets its output relay re-attached (relay_orphan), so no running worker is left with a dead thread stream.
-        Idempotent: a worker already being relayed is skipped; a relay whose session ended stops by itself. It
+        gets its output relay re-attached (relay_orphan), so no running worker is left with a dead thread stream; a
+        detached one is attached again (reattach; its outcome: orphan_results, never assumed). Idempotent: a
+        worker already being relayed or re-attached is skipped; a relay whose session ended stops by itself. It
         also starts the periodic records resync (resync: at most every workers.resync_s) in the background.
-        -> ids re-attached now."""
+        -> ids whose re-attach started now."""
         self._resync_soon()
         if not sessions:
             return []
@@ -1840,6 +1908,7 @@ class Manager:
                     w._reattaching = True
                     t = asyncio.create_task(w.reattach())
                     t.add_done_callback(lambda _t, w=w: setattr(w, "_reattaching", False))
+                    self.__dict__.setdefault("_orphan_tasks", {})[w.id] = t   # the audit reports the real outcome
                     out.append(w.id)
                 continue
             w._relay_task = asyncio.create_task(w.relay_orphan())
@@ -1850,6 +1919,29 @@ class Manager:
                 p = getattr(w, "_relay_proc", None)
                 if p and p.returncode is None:
                     p.kill()
+        return out
+
+    async def orphan_results(self, ids: list[str], timeout: float) -> dict[str, str]:
+        """Wait up to `timeout` s for the re-attaches reattach_orphans started for these ids. -> {wid: outcome}:
+        attached (output flows again) | pending (the host is slow to answer; the link is kept) | gone (its agent
+        ended on the host: the audit resumes it in the same session) | failed | relay (a session-log relay) |
+        waiting (still trying when the timeout hit)."""
+        tasks = self.__dict__.get("_orphan_tasks") or {}
+        mine = {wid: tasks[wid] for wid in ids if wid in tasks}
+        if mine:
+            await asyncio.wait(set(mine.values()), timeout=max(0.0, timeout))
+        out = {}
+        for wid in ids:
+            t = mine.get(wid)
+            w = self.workers.get(wid)
+            if t is None:
+                out[wid] = "relay"
+            elif not t.done():
+                out[wid] = "waiting"
+            else:
+                tasks.pop(wid, None)
+                out[wid] = (getattr(w, "orphan_outcome", None) or ("attached" if not t.exception() and t.result()
+                                                                   else "failed")) if w else "failed"
         return out
 
     def _resync_soon(self) -> None:
@@ -1868,6 +1960,12 @@ class Manager:
             if w.proc and w.proc.returncode is None and not w.busy and time.time() - w.last_activity > after_s:
                 if getattr(w, "bg_waiting", None):
                     continue   # waiting on background work (a build, a CI watch): suspending would kill it
+                sl = w.__dict__.get("_start_lock")
+                if getattr(w, "_reattaching", False) or getattr(w, "_late_attach", False) or (sl and sl.locked()):
+                    # mid re-attach: self.proc is the attach link, not an idle agent. Suspending it stopped the
+                    # detached agent on the host mid-turn (live 12-25 14:54 and 15:38: wc0f1 "suspended (idle)"
+                    # in the same second its re-attach gave up)
+                    continue
                 await w.suspend()
 
     async def stop_all(self):

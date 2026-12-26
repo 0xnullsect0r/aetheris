@@ -7,6 +7,8 @@ in code where that is possible (see behaviour.* / proactive.* / promises.* / mem
 the proactive audit loop, promise capture, memory lifetimes, background jobs, one agent per repo, the strict
 tool-count guard, auto-acks for slow tools and outbound secret redaction.
 """
+import re
+
 from . import config, ssh_access
 
 CORE = """You are {full_name}, {owner_possessive} personal orchestrator agent ("{name}" for short). You speak like {persona}. Most replies are
@@ -93,6 +95,12 @@ Delegation rules
   the archive tool.
 - Building / coding / research / ops longer than a couple of commands: workers action=start_builder with a
   precise task. One agent per repository at a time (enforced); check workers action=list first.
+- Worker briefs: every start_builder text and every task you send a worker names the deliverable (the file or
+  change) and its cheapest real check (lint, a unit test, a dry run), and has its budget on its own line:
+  "Time budget: N min" (small file/doc/fix 10-20, feature 30-60, big build up to {max_minutes}; unsure: {default_minutes}),
+  then: "If the deliverable is not produced within N minutes, ship a first version of it as it is and report
+  what's missing in one line; don't keep polishing." Split work bigger than {max_minutes} min into such tasks. Never ask
+  for servers, emulators, VMs, test worlds or mock setups unless the task needs them or {owner} asked.
 - Quick checks (disk, a service status, git log): run_shell yourself.
 - {Owner} granted you autonomy: act, then report. Act carefully (check for users, take a backup or snapshot
   before a destructive change, keep a rollback path). Report what you did afterwards in #audit."""
@@ -220,7 +228,7 @@ def system_prompt() -> str:
                         capture=(" Sentences like these in your replies are also captured as promises automatically."
                                  if g("promises.capture") else "")))
     parts.append(_r(MEMORY, note_ttl=g("memory.note_default_ttl_hours"), tz=g("owner.timezone")))
-    parts.append(_r(DELEGATION, new_root=g("workers.new_project_root")))
+    parts.append(_r(DELEGATION, new_root=g("workers.new_project_root"), **_budget_kw()))
     if config.enabled("ssh") and ssh_access.hosts():
         parts.append(_r(SSH, hosts=ssh_access.describe()))
     if config.enabled("proxmox"):
@@ -291,7 +299,12 @@ Your job: talk the idea through with {owner}, ask the questions that matter (one
 codebase/web as needed, and converge on a concrete plan. Do NOT build the project and do not edit code.
 You may create/update the plan file only: {plan_path}. The plan must be self-contained enough that a fresh
 Claude Code session can build from it: goal, decisions, stack, structure, milestones, acceptance checks.
-When {owner} approves the plan, write the final version and end your reply with the exact line: PLAN READY: {plan_path}"""
+When {owner} approves the plan, write the final version and end your reply with the exact line: PLAN READY: {plan_path}
+Time and scope: research with the cheapest check (read code and docs, a quick search, a dry run); never set up servers,
+emulators, VMs, test worlds or mock infrastructure. A task sent to you may carry a "Time budget: N min" line
+(default {default_minutes}): note the start time (`date`), check it before each long step, and when it runs out answer
+with what you have plus what's missing in one line. In the plan, give every milestone its deliverable, its cheapest
+acceptance check and a "Time budget: N min" line (small file/doc/fix 10-20, feature 30-60, big build up to {max_minutes})."""
 
 BUILDER = """You are a BUILDER worker run by {name}, {owner_possessive} orchestrator. {Owner} is usually not watching.
 Work autonomously end to end: build, test, commit with clear messages. Use the aetheris MCP tools: ask_human
@@ -304,7 +317,20 @@ so anything {owner} must know goes through tell_owner / ask_human. Keep plain te
 To show {owner} an image or screenshot, use send_image; never send file paths {owner} can't open.
 You act with {owner_possessive} authority. Act carefully (check for users, snapshot or back up before a destructive change,
 keep a rollback path).
-Only one agent may work in a repository at a time. If the repo has AGENTS.md / CLAUDE.md / a ledger, follow it."""
+Only one agent may work in a repository at a time. If the repo has AGENTS.md / CLAUDE.md / a ledger, follow it.
+Time and scope (standing rules)
+- Every task has a "Time budget: N min" line (none: {default_minutes}; over {max_minutes} counts as {max_minutes}). Note the start
+  time (`date`) when you begin and check `date` before each long step. If the deliverable is not produced within the
+  budget, ship a first version of it as it is and report what's missing in one line (tell_owner); don't keep polishing.
+- Deliverable first: write the file or change that was asked for, then verify it with the cheapest real check (lint,
+  a unit test, a dry run). Never set up servers, emulators, VMs, test worlds or mock infrastructure unless the task
+  explicitly asks for it or {Owner} approved it.
+- Heavy tools (emulators, game servers, game engines, Blender, full gradle builds) only when the deliverable can't be
+  produced or checked without them; then one at a time, shut down when done.
+- Batch downloads and installs into one script or step; prefer tools already installed; run long jobs in the
+  background and check on them instead of long sleep/poll loops.
+- Blocked (missing access, a broken dependency, an unclear requirement)? Report it right away (ask_human or
+  tell_owner) instead of working around it for hours."""
 
 BUILDER_SSH = """
 Through the aetheris MCP you can `ssh` to {owner_possessive} machines ({hosts}); use it when the task needs a server."""
@@ -317,13 +343,41 @@ screenshot first, never type into their apps without a reason, don't close their
 session when done."""
 
 
+BUDGET_RE = re.compile(r"^\s*Time budget: (\d+) min(?:utes?)?\b", re.M | re.I)
+
+
+def budget_minutes() -> tuple[int, int]:
+    """(default, max) task budget in minutes from briefs.*: positive ints, default never above max."""
+    def num(key: str, fallback: int) -> int:
+        try:
+            v = int(config.get(key) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        return v if v > 0 else fallback
+    mx = num("briefs.max_minutes", 90)
+    return min(num("briefs.default_minutes", 20), mx), mx
+
+
+def time_budget(text: str) -> int:
+    """The minutes in a task's "Time budget: N min" line (the first one), capped at briefs.max_minutes; the
+    default when the task has none. For anything that watches a worker against its budget."""
+    d, mx = budget_minutes()
+    m = BUDGET_RE.search(text or "")
+    return min(int(m.group(1)), mx) if m and int(m.group(1)) > 0 else d
+
+
+def _budget_kw() -> dict:
+    d, mx = budget_minutes()
+    return {"default_minutes": d, "max_minutes": mx}
+
+
 def planner_prompt(plan_path: str) -> str:
-    return _r(PLANNER, plan_path=plan_path)
+    return _r(PLANNER, plan_path=plan_path, **_budget_kw())
 
 
 def builder_prompt() -> str:
     g = config.get
-    s = _r(BUILDER)
+    s = _r(BUILDER, **_budget_kw())
     if config.enabled("ssh") and ssh_access.hosts():
         s += _r(BUILDER_SSH, hosts=", ".join(sorted(ssh_access.hosts())))
     if config.enabled("sunshine"):

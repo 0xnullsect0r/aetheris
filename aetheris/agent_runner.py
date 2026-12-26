@@ -24,6 +24,8 @@ aetheris-agents.slice (MemoryHigh/MemoryMax as a share of RAM, TasksMax, a CPUWe
 CPUQuota of a share of all cores; written to ~/.config/systemd/user/ and daemon-reloaded whenever it is missing or
 differs) with per-unit MemoryMax / TasksMax / CPUWeight. The values come from the orchestrator's workers.limits.*
 as JSON in AETHERIS_AGENT_LIMITS ({"enabled": false} = none); without it the defaults below apply.
+The agent's PATH starts with the lanes shim (aetheris.lanes): its own `systemd-run --user` jobs can't leave that
+slice (heavy ones go to their capped lane) and carry its AETHERIS_WORKER_ID.
 
 A dropped link or an orchestrator restart therefore costs nothing: the agent keeps working and the orchestrator
 re-attaches from the byte offset it had read. Stdlib only (it runs from the host's aetheris checkout), except an
@@ -120,6 +122,19 @@ def unit_limit_args(lim: dict) -> list[str]:
         if lim.get(key) is not None:
             out += ["-p", f"{prop}={lim[key]}"]
     return out
+
+
+def agent_env(env: dict, pp: str) -> dict:
+    """The agent's environment: PATH starts with the lanes shim (aetheris.lanes.install_shim, in BASE/bin), so the
+    agent's own `systemd-run --user` jobs stay in aetheris-agents.slice or their heavy-process lane, tagged with
+    its AETHERIS_WORKER_ID (Stop all and the lanes enforcer see them). Without the shim the env is unchanged."""
+    try:
+        from aetheris import lanes
+        shim = lanes.install_shim(sys.executable, pp, BASE / "bin")
+        return {**env, "PATH": lanes.shim_path(env.get("PATH", ""), shim)}
+    except Exception as e:
+        sys.stderr.write(f"agent_runner: lanes shim not installed ({type(e).__name__}: {e})\n")
+        return env
 
 
 def _dir(wid: str) -> Path:
@@ -221,6 +236,8 @@ def start(wid: str, argv: list[str], cwd: str, sdk: dict | None = None) -> str:
     os.chmod(d, 0o700)
     gen = str(int(time.time() * 1000))
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "AETHERIS_AGENT_LIMITS")}
+    pp = os.environ.get("PYTHONPATH") or str(Path(__file__).resolve().parent.parent)
+    env = agent_env(env, pp)
     spec = d / f"spec.{gen}.json"
     fd = os.open(spec, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -247,7 +264,6 @@ def start(wid: str, argv: list[str], cwd: str, sdk: dict | None = None) -> str:
         (d / f"sdk.{gen}").touch(mode=0o600)
     (d / "gen").write_text(gen)
     me = [sys.executable, "-m", "aetheris.agent_runner", "serve", wid, gen]
-    pp = os.environ.get("PYTHONPATH") or str(Path(__file__).resolve().parent.parent)
     unit = f"aetheris-agent-{wid}-{gen}"
     if shutil.which("systemd-run") and os.environ.get("AETHERIS_RUNNER_NO_SYSTEMD") != "1":
         lim = limits()

@@ -124,11 +124,47 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
                                    # remote_dir), label, max_agents, auto: eligible for auto placement, enabled}.
                                    # Never the failover standby (the mirror overwrites its copies)
   placement:                       # which host a new agent starts on, and moving agents (workers action=move)
-    mode: pinned                   # pinned: the default host unless a host is named | auto: most headroom
+    mode: pinned                   # pinned: the default host unless a host is named | auto: most headroom |
+                                   # classify (recommended with a second host): heavy work (GPU, display, Android
+                                   # SDK/emulators, Unreal/Blender, local hardware: from the repo's files and the
+                                   # task's words) on the default host, everything else on light_host; falls back
+                                   # to the default host when light_host is unreachable, full, or can't get the
+                                   # repo (git clone needs read access to the remote there). Audited per start
     default_id: main               # the id of `host` above
+    light_host: ""                 # classify: the host for light agents ("" = the first enabled auto host)
+    projects: {}                   # classify overrides, project name -> host id | heavy | light (a repo's
+                                   # .aetheris-host file with one of those words does the same)
     transfer_timeout_s: 3600       # one session/repo copy during a move
     verify_seconds: 20             # a moved agent must be running this long after its resume, else it is undone
     tree_exclude: [node_modules, .venv, venv, __pycache__, "*.pyc", .gradle, .next]   # left out of a full tree copy
+
+briefs:                            # worker briefs: every task carries a "Time budget: N min" line; past it the
+                                   # worker ships a first version and reports what's missing (aetheris/prompts.py)
+  default_minutes: 20              # when the orchestrator can't size a task, or a task has no budget line
+  max_minutes: 90                  # the cap (small file/doc/fix 10-20, feature 30-60, big build up to this)
+
+lanes:                             # heavy-process lanes on every worker host (aetheris/lanes.py, run by
+                                   # deploy/aetheris-lanes.service; self-deploy installs it and writes this block to
+                                   # the host's ~/.config/aetheris/lanes.json). Agents' heavy jobs go to capped user
+                                   # slices aetheris-lane-<lane>.slice; the owner's own processes are never touched
+  enabled: true
+  interval_s: 10                   # one enforcer pass
+  move: true                       # move agents' heavy jobs into their lane slice (a scope per job)
+  queue: true                      # over a cap: SIGSTOP the newest agent job, SIGCONT it when a slot frees
+  bind_to_agent: true              # a moved job ends with its agent's unit (as it did while inside it)
+  count_foreign: false             # true = the owner's own heavy processes count against the caps too
+  idle_cpu_percent: 3              # a job under this much of one core...
+  idle_s: 120                      # ...for this long lends its slot (an idle Gradle daemon)
+  parent: {cpu_weight: 10, io_weight: 10, memory_high: 50%, memory_max: 60%}   # aetheris-lane.slice (all lanes)
+  groups: {3d: 1}                  # lanes naming a group share its cap
+  lanes:                           # match: "EXE" or "EXE ARG" globs (program name, an argument's basename);
+                                   # companions go to the lane but never count; cap 0 = none
+    emulator: {cap: 1, match: [emulator, emulator64-*, qemu-system-*], companions: [netsimd], memory_high: 12G, memory_max: 16G}
+    unreal: {cap: 1, group: 3d, match: [UnrealEditor*, UE4Editor*, UE5Editor*], memory_high: 24G, memory_max: 32G}
+    blender: {cap: 1, group: 3d, match: [blender], memory_high: 12G, memory_max: 16G}
+    gradle: {cap: 2, queue: false, bind_to_agent: false, match: ["java *GradleDaemon"], companions: ["java *KotlinCompileDaemon"], memory_high: 12G, memory_max: 16G}
+    java_server: {cap: 1, match: ["java server.jar", "java *minecraft*server*.jar"], memory_high: 6G, memory_max: 8G}
+    browser: {cap: 2, queue: false, match: [chromium*, chrome, google-chrome*, brave, brave-browser*, headless_shell, chrome-headless-shell], memory_high: 6G, memory_max: 8G}
 
 hold:                              # the owner's Stop button (aetheris/hold.py): nothing starts, resumes or is sent
   from_directives: true            # an active directive saying "stop everything" / "no worker starts" also holds
@@ -148,6 +184,22 @@ events:                            # plain-language events to the owner (an agen
   enabled: true
   batch_seconds: 45                # gathered this long into one message
   max_per_hour: 12
+
+stall:                             # stall detector (aetheris/stall.py), every audit tick
+  enabled: true
+  minutes: 15                      # a working agent with no output / tool activity this long is diagnosed:
+                                   # lane-queued, waiting to start or starved -> left alone; CPU progress -> left
+                                   # alone, checked again in this long; idle/hung -> nudged, then restarted (same
+                                   # session) if still silent this long after the nudge
+  busy_cpu_percent: 5              # a process of the agent at this CPU % or more counts as making progress
+  progress_cpu_seconds: 30         # ...as do this many CPU seconds used by its processes since the last tick
+  overload_per_cpu: 2.0            # runnable processes on a host above this load per CPU: starved, left alone
+  scan_timeout_seconds: 40         # the per-host process scan of the stalled agents
+  report: true                     # one owner message per tick listing stalled / cut-off agents (not during a hold)
+  lanes_state: ~/.cache/aetheris-lanes/state.json   # the lanes governor's state on each agent host (if present)
+  reattach_header_seconds: 120     # re-attaching to a detached agent: wait this long for its runner's first line;
+                                   # a slower (loaded) host keeps the link and its output follows when it answers
+  reattach_wait_seconds: 20        # the audit waits this long for its re-attaches before reporting them pending
 
 api:                               # the brain's HTTP API, used by the workers' MCP server
   host: 127.0.0.1                  # bind address; anything but loopback requires AETHERIS_API_TOKEN in .env

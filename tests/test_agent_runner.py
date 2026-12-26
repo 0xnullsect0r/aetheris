@@ -407,3 +407,14 @@ def test_start_passes_limits_and_falls_back_without_them(monkeypatch, tmp_path):
     assert ["systemctl", "--user", "daemon-reload"] in seen
     assert (tmp_path / "systemd/user/aetheris-agents.slice").exists()
     assert (tmp_path / "agents/wlim/unit").read_text().startswith("aetheris-agent-wlim-")
+
+
+def test_agent_env_puts_the_lanes_shim_first(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_runner, "BASE", tmp_path / "agents")
+    env = agent_runner.agent_env({"PATH": "/usr/bin:/bin", "X": "1"}, str(ROOT))
+    shim = tmp_path / "agents/bin"
+    assert env["PATH"] == f"{shim}:/usr/bin:/bin" and env["X"] == "1"
+    assert (shim / "systemd-run").exists() and (shim / "systemctl").exists()
+    assert "aetheris.lanes" in (shim / "systemd-run").read_text()
+    monkeypatch.setattr(agent_runner, "BASE", Path("/proc/nope"))            # can't write it: env unchanged
+    assert agent_runner.agent_env({"PATH": "/usr/bin"}, str(ROOT)) == {"PATH": "/usr/bin"}

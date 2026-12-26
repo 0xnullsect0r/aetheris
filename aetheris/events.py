@@ -1,5 +1,5 @@
 """Plain-language events to the owner as they happen: an agent exited unexpectedly, a link dropped and was
-re-attached, a host failed over or back. Batched (events.batch_seconds) into one app message, capped per hour,
+re-attached, a host failed over or back, agents found stalled or cut off by a restart (stall_report). Batched (events.batch_seconds) into one app message, capped per hour,
 held while the owner is waiting for a reply (their messages come first), and still sent while on hold
 (hold.allow_events): those are exactly the things the owner wants to see.
 """
@@ -88,6 +88,12 @@ def post(kind: str, w=None, text: str = "", key: str | None = None, urgency: str
     else:
         _buf.append({"kind": kind, "text": text, "key": k, "n": 1, "ts": time.time(), "urgency": urgency})
     _schedule()
+
+
+def stall_report(text: str) -> None:
+    """The stall detector's tick report (aetheris.stall.report_owner): every stalled or cut-off agent of one tick,
+    by thread name, cause and what was done, as one event (one key per tick: a later tick never merges into it)."""
+    post("stall", None, text, key=f"stall:{int(time.time())}")
 
 
 def host(text: str, urgency: str = "normal") -> None:

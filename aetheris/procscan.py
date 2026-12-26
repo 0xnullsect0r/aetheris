@@ -8,7 +8,14 @@ the worker host at load 400 (2026-12-25). This module looks at what actually run
     cgroups (cargo, rustc, node, gradle, emulators, subagent worktree shells ... a daemonized child stays in it);
   * every process carrying AETHERIS_WORKER_ID in its environment (/proc/*/environ, readable for our own user);
   * every `claude` process Aetheris started (`-n <name>-...`, or `--mcp-config /tmp/aetheris-...`);
+  * what agents started OUTSIDE the agents' slice (aetheris.lanes): job units `aetheris-job-<wid>-*` (heavy jobs
+    the lanes enforcer moved into a lane slice, and the agents' own systemd-run units, named and tagged by the
+    lanes shim), units the shim recorded as an agent's (same InvocationID), and every process in a
+    `run-p<pid>-i<n>.scope` whose <pid> is an agent's;
   * and all descendants of those.
+
+A unit outside the agents' slice whose processes are ALL one agent's (an escaped run-p scope, a tagged service) is
+killed as a unit too; a unit holding anything else never is (only its agent processes are).
 
 Never included: the scanning process and its ancestors (the ssh session, the brain's shell), the Aetheris brain
 service itself (`-m aetheris.main` or its aetheris.service cgroup, unless a process there is agent-tagged), pid 1,
@@ -59,6 +66,9 @@ def lst(k):
 ONLY, EXCL, NAMES = set(lst("--only")), set(lst("--exclude")), lst("--names") or ["aetheris"]
 WAIT = float(opt("--wait", "3") or 3)
 UNIT = re.compile(r"(aetheris-agent-([A-Za-z0-9_]+)-([0-9]+)\.service)")
+JOB = re.compile(r"(aetheris-job-([A-Za-z0-9_]+)-[A-Za-z0-9_.@-]*?\.(?:service|scope))")
+RUNP = re.compile(r"run-p([0-9]+)-i[0-9]+\.scope")
+UNITX = re.compile(r"/([^/]+\.(?:service|scope))(?=/|$)")
 MCP = re.compile(r"(?:^|/)(?:aetheris-)?([A-Za-z0-9_]+)-mcp\.json$")
 DESK = {"systemd", "(sd-pam)", "sshd", "sshd-session", "sshd-auth", "login", "agetty", "sddm", "sddm-helper",
         "gdm", "gdm-session-wor", "gdm-wayland-ses", "lightdm", "Xorg", "Xwayland", "kwin_wayland", "kwin_x11",
@@ -72,6 +82,40 @@ def rd(p):
             return f.read()
     except OSError:
         return b""
+def registry():
+    """{unit: wid} the lanes shim recorded (aetheris/lanes.py: units an agent started from its own unit files),
+    only while the unit still runs the recorded invocation."""
+    d = os.path.join(os.environ.get("AETHERIS_LANES_DIR") or os.path.expanduser("~/.cache/aetheris-lanes"), "units")
+    recs = {}
+    try:
+        names = os.listdir(d)
+    except OSError:
+        names = []
+    for n in names:
+        try:
+            r = json.loads(rd(os.path.join(d, n)) or b"{}")
+            w = re.sub(r"[^A-Za-z0-9_]", "", str(r.get("wid") or ""))
+            if r.get("unit") and r.get("invocation") and w:
+                recs[str(r["unit"])] = (w, str(r["invocation"]))
+        except (ValueError, AttributeError):
+            continue
+    if not recs:
+        return {}
+    try:
+        o = subprocess.run(["systemctl", "--user", "show", "-p", "Id", "-p", "InvocationID", "--", *recs],
+                           capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return {}
+    cur = {}
+    for b in o.split("\n\n"):
+        kv = dict(x.split("=", 1) for x in b.splitlines() if "=" in x)
+        if kv.get("Id"):
+            cur[kv["Id"]] = kv.get("InvocationID", "")
+    return {u: w for u, (w, inv) in recs.items() if cur.get(u) == inv}
+REG = registry()
+def unit_wid(u):
+    m = UNIT.fullmatch(u) or JOB.fullmatch(u)
+    return m.group(2) if m else REG.get(u, "")
 def procs():
     out = {}
     for d in os.listdir("/proc"):
@@ -92,9 +136,12 @@ def procs():
             if e.startswith(b"AETHERIS_WORKER_ID="):
                 wid = e[19:].decode("utf-8", "replace")
                 break
-        m = UNIT.search(cg)
-        out[int(d)] = {"pid": int(d), "ppid": int(f[1]), "comm": comm, "argv": argv, "cg": cg,
-                       "envwid": wid, "unit": m.group(1) if m else "", "uwid": m.group(2) if m else ""}
+        m = UNIT.search(cg) or JOB.search(cg)
+        us = UNITX.findall(cg)
+        cu = us[-1] if us else ""
+        unit, uwid = (m.group(1), m.group(2)) if m else ((cu, REG[cu]) if cu in REG else ("", ""))
+        out[int(d)] = {"pid": int(d), "ppid": int(f[1]), "comm": comm, "argv": argv, "cg": cg, "cu": cu,
+                       "envwid": wid, "unit": unit, "uwid": uwid}
     return out
 def claude_wid(argv):
     """'' = not an Aetheris claude; else its wid (or '?' when the wid can't be read)."""
@@ -118,13 +165,13 @@ def claude_wid(argv):
 def units():
     try:
         r = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
-                            "aetheris-agent-*"], capture_output=True, text=True, timeout=5)
+                            "aetheris-agent-*", "aetheris-job-*", *REG], capture_output=True, text=True, timeout=5)
     except Exception:
         return {}
     out = {}
     for ln in r.stdout.splitlines():
         p = ln.split()
-        if len(p) >= 4 and UNIT.fullmatch(p[0]):
+        if len(p) >= 4 and unit_wid(p[0]):
             out[p[0]] = p[2]
     return out
 def scan():
@@ -149,6 +196,12 @@ def scan():
     for p in P.values():
         kids.setdefault(p["ppid"], []).append(p["pid"])
     cws = {p["pid"]: claude_wid(p["argv"]) for p in P.values()}
+    for p in P.values():   # a run-p<pid> scope (systemd-run --scope) whose <pid> is an agent's
+        m = RUNP.search(p["cg"])
+        q = P.get(int(m.group(1))) if m else None
+        if q and q is not p and not p["unit"] and (q["envwid"] or q["unit"]):
+            p["uwid"] = q["envwid"] or q["uwid"]
+            p["unit"] = p["unit"] or "?"
     todo = [p["pid"] for p in P.values() if p["unit"] or p["envwid"] or cws[p["pid"]]]
     chosen = set()
     while todo:
@@ -169,6 +222,20 @@ def scan():
         w = w or p["uwid"]
         sel[pid] = {"kind": "proc", "pid": pid, "ppid": p["ppid"], "unit": unit, "wid": w, "comm": p["comm"],
                     "cmd": " ".join(p["argv"])[:300]}
+    for s in sel.values():
+        if s["unit"] == "?":
+            s["unit"] = ""
+    # a unit (an escaped run-p scope, a service started with the agent's tag) whose processes are ALL the agent's:
+    # its cgroup is killed too; a unit shared with anything else never is
+    cu_all = {}
+    for p in P.values():
+        if p["cu"]:
+            cu_all.setdefault(p["cu"], set()).add(p["pid"])
+    for s in sel.values():
+        cu = P[s["pid"]]["cu"]
+        if not s["unit"] and cu and s["wid"] and cu_all.get(cu, set()) <= set(sel) and \
+                len({sel[x]["wid"] for x in cu_all[cu]}) == 1:
+            s["unit"] = cu
     keep = lambda w: (w in ONLY if ONLY else True) and w not in EXCL
     procs_ = [s for s in sel.values() if keep(s["wid"])]
     us = units()
@@ -176,8 +243,9 @@ def scan():
         if s["unit"] and s["unit"] not in us:
             us[s["unit"]] = "active"
     ulist = []
+    own_units = {s["unit"]: s["wid"] for s in procs_ if s["unit"]}
     for u, act in sorted(us.items()):
-        w = UNIT.fullmatch(u).group(2)
+        w = unit_wid(u) or own_units.get(u, "")
         if keep(w):
             ulist.append({"kind": "unit", "unit": u, "wid": w, "active": act})
     return procs_, ulist

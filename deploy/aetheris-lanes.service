@@ -1,0 +1,31 @@
+# Aetheris heavy-process lanes enforcer (aetheris/lanes.py), one per worker host, as the agents' user.
+# Every ~10 s it finds the agents' heavy jobs (emulators, Unreal/Blender, Gradle daemons, game servers, browsers),
+# moves them into their capped lane slice (aetheris.slice/aetheris-lane.slice/aetheris-lane-<lane>.slice) and,
+# over a lane's cap, SIGSTOPs the newest extra until a slot frees. Processes that aren't an agent's are never
+# touched. On stop it resumes everything it stopped. Status: ~/.cache/aetheris-lanes/state.json, audit lines:
+# lanes.log there (and this unit's journal).
+#
+# Installed by deploy/self-deploy.sh on every worker host; by hand:
+#   cp deploy/aetheris-lanes.service ~/.config/systemd/user/ && systemctl --user daemon-reload \
+#     && systemctl --user enable --now aetheris-lanes
+[Unit]
+Description=Aetheris lanes: cap and queue the agents' heavy jobs
+After=default.target
+
+[Service]
+Type=simple
+Slice=aetheris.slice
+WorkingDirectory=%h/aetheris
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/aetheris/.venv/bin/python -m aetheris.lanes enforce
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+# tiny, but it must keep its turn at load 300: a normal CPU weight, not the agents' 50
+MemoryHigh=96M
+MemoryMax=160M
+TasksMax=64
+CPUWeight=100
+
+[Install]
+WantedBy=default.target

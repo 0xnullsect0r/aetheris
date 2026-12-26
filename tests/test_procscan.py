@@ -235,3 +235,55 @@ def test_live_systemd_unit_is_scanned_and_killed_whole():
     finally:
         subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", unit], capture_output=True, timeout=20)
         subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=20)
+
+
+@pytest.mark.skipif(not _user_systemd(), reason="needs a user systemd")
+def test_live_agent_jobs_outside_the_agents_slice_are_found_and_killed(tmp_path):
+    """aetheris.lanes: a lane/shim job unit aetheris-job-<wid>-* (no tag in its environment), a run-p<pid> scope
+    whose <pid> is an agent's (its other process untagged), and a unit the shim recorded for the agent (same
+    InvocationID) are all the agent's; a scope holding a foreign process is never killed as a unit."""
+    n = os.getpid()
+    clean = {k: v for k, v in os.environ.items() if k != "AETHERIS_WORKER_ID"}
+    job, reg, foreign = f"aetheris-job-zzjob-zzemu-{n}", f"zzreg-{n}", f"zzforeign2-{n}"
+    tagged = _spawn("exec sleep 300", wid="zzjob")
+    runp = f"run-p{tagged.pid}-i{n}"
+    units = [job + ".service", reg + ".service", runp + ".scope", foreign + ".scope"]
+    st = tmp_path / "lanes"
+    try:
+        for argv in (["systemd-run", "--user", "--quiet", "--collect", f"--unit={job}", "sleep", "301"],
+                     ["systemd-run", "--user", "--quiet", "--collect", f"--unit={reg}", "sleep", "302"]):
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=clean)
+            assert r.returncode == 0, r.stderr
+        subprocess.Popen(["systemd-run", "--user", "--quiet", "--scope", f"--unit={runp}", "sleep", "303"], env=clean,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["systemd-run", "--user", "--quiet", "--scope", f"--unit={foreign}", "bash", "-c",
+                          "AETHERIS_WORKER_ID=zzjob sleep 304 & sleep 305; wait"], env=clean,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+        inv = subprocess.run(["systemctl", "--user", "show", "-p", "InvocationID", "--value", reg + ".service"],
+                             capture_output=True, text=True).stdout.strip()
+        (st / "units").mkdir(parents=True)
+        (st / "units" / "r.json").write_text(json.dumps({"unit": reg + ".service", "wid": "zzjob", "invocation": inv}))
+        env = {**os.environ, "AETHERIS_LANES_DIR": str(st)}
+        rows = _host("scan", "--only", "zzjob", env=env)
+        procs = [r for r in rows if r["kind"] == "proc"]
+        cmds = {os.path.basename(r["cmd"]): r for r in procs}
+        assert {"sleep 301", "sleep 302", "sleep 303", "sleep 304"} <= set(cmds), cmds
+        assert "sleep 305" not in cmds                                     # foreign, in the same scope
+        assert cmds["sleep 301"]["unit"] == job + ".service" and cmds["sleep 302"]["unit"] == reg + ".service"
+        assert cmds["sleep 303"]["unit"] == runp + ".scope" and all(r["wid"] == "zzjob" for r in procs)
+        assert cmds["sleep 304"]["unit"] == ""                             # a shared unit is never killed whole
+        us = {r["unit"] for r in rows if r["kind"] == "unit"}
+        assert {job + ".service", reg + ".service", runp + ".scope"} <= us and foreign + ".scope" not in us
+        rep = _host("kill", "--only", "zzjob", env=env)[-1]
+        assert rep["left"] == [] and foreign + ".scope" not in rep["units"]
+        time.sleep(0.3)
+        live = subprocess.run(["pgrep", "-f", "^(/usr/bin/)?sleep 30[1-5]$"], capture_output=True, text=True).stdout.split()
+        cmd = {p: os.path.basename(open(f"/proc/{p}/cmdline").read().replace("\0", " ").strip()) for p in live
+               if os.path.exists(f"/proc/{p}")}
+        assert "sleep 305" in cmd.values() and not {"sleep 301", "sleep 302", "sleep 303", "sleep 304"} & set(cmd.values())
+    finally:
+        _cleanup(tagged)
+        for u in units:
+            subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", u], capture_output=True, timeout=20)
+            subprocess.run(["systemctl", "--user", "stop", u], capture_output=True, timeout=20)

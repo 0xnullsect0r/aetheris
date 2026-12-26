@@ -69,6 +69,10 @@ DEFAULTS: dict = {
               "subscription_host": "",   # run the brain's Claude Code on this ssh host (its subscription login)
               "voice_model": "", "voice_session_tokens": 50000, "precompact_tokens": 120000},
     "budget": {"daily_usd": 5.0, "monthly_usd": 50.0},
+    # Worker briefs: every task given to a worker carries a "Time budget: N min" line (aetheris/prompts.py). The
+    # orchestrator picks N by size (small file/doc/fix 10-20, feature 30-60, big build up to max_minutes);
+    # default_minutes when it can't tell or a task has none.
+    "briefs": {"default_minutes": 20, "max_minutes": 90},
     "workers": {
         "host": "",                    # ssh alias of the machine that runs Claude Code workers; "" = this one
         "host_label": "the workstation",
@@ -110,10 +114,49 @@ DEFAULTS: dict = {
         # auto: eligible for automatic placement, enabled}. Never the failover standby (the mirror overwrites it).
         "hosts": {},
         # mode: pinned = new agents start on the default host unless a host is named | auto = the reachable host
-        # with the most headroom that holds the repo. default_id names workers.host. Moves (workers action=move)
-        # copy the session and the repo; tree_exclude = rebuildable folders a full tree copy leaves out
-        "placement": {"mode": "pinned", "default_id": "main", "transfer_timeout_s": 3600, "verify_seconds": 20,
+        # with the most headroom that holds the repo | classify (recommended with a second host) = heavy work
+        # (GPU, display, Android SDK/emulators, Unreal/Blender, local hardware) on the default host, the rest on
+        # light_host ("" = the first enabled auto host), falling back to the default host when it can't.
+        # projects: project name -> host id | heavy | light (overrides the classifier; a repo's .aetheris-host file
+        # does the same). default_id names workers.host. Moves (workers action=move) copy the session and the
+        # repo; tree_exclude = rebuildable folders a full tree copy leaves out
+        "placement": {"mode": "pinned", "default_id": "main", "light_host": "", "projects": {},
+                      "transfer_timeout_s": 3600, "verify_seconds": 20,
                       "tree_exclude": ["node_modules", ".venv", "venv", "__pycache__", "*.pyc", ".gradle", ".next"]},
+    },
+    # heavy-process lanes on every worker host (aetheris.lanes, deploy/aetheris-lanes.service): agents' heavy jobs
+    # run in capped user slices aetheris-lane-<lane>.slice under aetheris.slice (low CPU weight, memory caps), at
+    # most `cap` at once per lane (and groups.<g> across lanes sharing group g); over a cap the newest extra agent
+    # job is SIGSTOPped until a slot frees (lanes with queue: false are only capped by their slice). match: "EXE"
+    # or "EXE ARG" globs on the program's name and an argument's basename; companions go to the lane, never count.
+    # The owner's own processes are never touched. A worker host's ~/.config/aetheris/lanes.json overrides this.
+    "lanes": {
+        "enabled": True, "interval_s": 10,
+        "move": True,                  # move agents' heavy jobs into their lane slice (a scope per job)
+        "queue": True,                 # SIGSTOP the newest job over a cap, SIGCONT it when a slot frees
+        "bind_to_agent": True,         # a moved job ends with its agent's unit (as it did inside it)
+        "count_foreign": False,        # true = the owner's own heavy processes count against the caps too
+        "idle_cpu_percent": 3, "idle_s": 120,   # a job this idle this long lends its slot (an idle daemon)
+        # aetheris-lane.slice, the parent of every lane: CPUWeight 10 vs the agents' 50 and the desktop's 100
+        "parent": {"cpu_weight": 10, "io_weight": 10, "memory_high": "50%", "memory_max": "60%"},
+        "groups": {"3d": 1},
+        "lanes": {
+            "emulator": {"cap": 1, "match": ["emulator", "emulator64-*", "qemu-system-*"],
+                         "companions": ["netsimd"], "memory_high": "12G", "memory_max": "16G"},
+            "unreal": {"cap": 1, "group": "3d", "match": ["UnrealEditor*", "UE4Editor*", "UE5Editor*"],
+                       "memory_high": "24G", "memory_max": "32G"},
+            "blender": {"cap": 1, "group": "3d", "match": ["blender"], "memory_high": "12G", "memory_max": "16G"},
+            # queue off: a stopped daemon makes the Gradle client time out (or start yet another daemon)
+            "gradle": {"cap": 2, "queue": False, "bind_to_agent": False, "match": ["java *GradleDaemon"],
+                       "companions": ["java *KotlinCompileDaemon"], "memory_high": "12G", "memory_max": "16G"},
+            "java_server": {"cap": 1, "match": ["java server.jar", "java *minecraft*server*.jar"],
+                            "memory_high": "6G", "memory_max": "8G"},
+            # queue off: a stopped browser makes Playwright/Puppeteer time out its launch
+            "browser": {"cap": 2, "queue": False,
+                        "match": ["chromium*", "chrome", "google-chrome*", "brave", "brave-browser*",
+                                  "headless_shell", "chrome-headless-shell"],
+                        "memory_high": "6G", "memory_max": "8G"},
+        },
     },
     "api": {"host": "127.0.0.1", "port": 8787, "worker_url": "", "control_port": 8788},
     # The app (Android + web, github.com/0xnullsect0r/aetheris-app): /app/v1/* on the API above, enabled by
@@ -152,6 +195,11 @@ DEFAULTS: dict = {
     "tools": {"background_after_s": 5, "never_background": ["memory", "notify", "job_status"]},
     # plain-language events to the owner when agents exit unexpectedly or a host fails over, batched
     "events": {"enabled": True, "batch_seconds": 45, "max_per_hour": 12},
+    # stall detector (aetheris.stall), every audit tick: a working agent silent this long is diagnosed and handled
+    "stall": {"enabled": True, "minutes": 15, "busy_cpu_percent": 5, "progress_cpu_seconds": 30,
+              "overload_per_cpu": 2.0, "scan_timeout_seconds": 40, "report": True,
+              "lanes_state": "~/.cache/aetheris-lanes/state.json", "reattach_header_seconds": 120,
+              "reattach_wait_seconds": 20},
     "proactive": {
         "enabled": True,
         "tick_minutes": 10,

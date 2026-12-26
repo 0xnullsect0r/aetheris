@@ -1820,10 +1820,14 @@ class AetherisBot(discord.Client, Sink):
             if canon is not None:
                 return await self._resume_canonical(canon, project, brief, sessions)
         from . import placement
-        try:   # which worker host (explicit host_name, the repo's current host, or by load: workers.placement)
-            ph, cwd = await placement.choose(manager, cwd, host_name)
+        try:   # which worker host (explicit host_name, the repo's current host, or workers.placement: by mode)
+            placed = await placement.choose(manager, cwd, host_name, project=project, brief=brief,
+                                            tell=lambda key, text: governor.tell_once(key, text, self))
         except placement.PlacementError as e:
             return f"ERROR: not started: {e}"
+        ph, cwd = placed
+        if placed.note:          # the agent learns where it runs and what it can't do there
+            brief = f"{brief}\n\n{placed.note}"
         q = shlex.quote(cwd)
         await host.sh(f"[ -e {q} ] || {{ mkdir -p {q}" + (f" && git -C {q} init -q" if kind == "planner" else "") + "; }", 30,
                       **({} if ph.default else {"target": ph.target}))
@@ -1854,6 +1858,7 @@ class AetherisBot(discord.Client, Sink):
         db.audit("aetheris", "worker_start_verified" if ok else "worker_start_dead", f"{w.id}: {detail}")
         where = f" in thread {t.jump_url} (thread_id {t.id})" if t is not None else " (no Discord thread)"
         where += "" if ph.default else f" on host {ph.id} ({ph.label})"
+        where += f" (placement: {placed.reason})" if placement.mode() == "classify" and placed.reason else ""
         out = (f"started {kind} {w.id}{where}; verified: {detail}" if ok else
                f"ERROR: {kind} {w.id} was launched but is NOT running: {detail}")
         return out + (f"; retired superseded {', '.join(retired)}" if retired else "") + budget_note

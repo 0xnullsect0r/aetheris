@@ -9,13 +9,19 @@ Hosts (config):
                                  checkout there (its .venv runs the worker MCP and the agent runner), home: the
                                  worker user's home (default: parent of an absolute remote_dir), label, max_agents,
                                  auto: eligible for automatic placement, enabled}
-    workers.placement            {mode: pinned | auto, default_id, transfer_timeout_s, tree_exclude}
+    workers.placement            {mode: pinned | auto | classify, default_id, light_host, projects,
+                                 transfer_timeout_s, tree_exclude}
 
 Placement (choose): an explicit host wins (checked: configured, enabled, not the mirror's standby, the repo isn't
 already on another host); a repo that already has an open agent stays on that agent's host (two agents never work
 two copies of one repo); mode pinned = the default host (today's behaviour); mode auto = among reachable auto hosts
 that hold the repo (or all of them for a new repo), the one with the most headroom by agent count, load per CPU
-and memory, the default host winning ties. The choice is kept per agent in kv `agent_hosts` (absent = default).
+and memory, the default host winning ties; mode classify (recommended with a second host) = heavy work (needs the
+default host's GPU, display, Android SDK/emulators, Unreal/Blender or local hardware) on the default host, everything
+else on the light host (workers.placement.light_host), see classify() and place_light(); it falls back to the
+default host when the light host is unreachable, full, or lacks the repo and can't get it. Every decision is
+audited ("placement") with its reason. Running agents are never moved by placement. The choice is kept per agent
+in kv `agent_hosts` (absent = default).
 
 Move (move_agent): refuses up front when anything would be lost or split (target unknown/unready, archived project,
 hold, another open agent in the repo, uncommitted/unpushed/stashed work without sync_tree, the target holding its
@@ -45,6 +51,7 @@ KV = "agent_hosts"          # worker id -> host id (absent = the default host)
 ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BACKUP_TAG = ".aetheris-move-"
+MODES = ("pinned", "auto", "classify")
 DEFAULT_TREE_EXCLUDE = ["node_modules", ".venv", "venv", "__pycache__", "*.pyc", ".gradle", ".next"]
 
 
@@ -70,7 +77,7 @@ def default_id() -> str:
 
 def mode() -> str:
     m = str(pcfg("mode") or "pinned").strip().lower()
-    return m if m in ("pinned", "auto") else "pinned"
+    return m if m in MODES else "pinned"
 
 
 # ---- hosts
@@ -377,12 +384,43 @@ async def _present(run, h: Host, path: str) -> bool | None:
     return "present" in out
 
 
-async def choose(manager, cwd: str, requested: str | None = None, run=None) -> tuple[Host, str]:
+class Placed(tuple):
+    """(host, cwd there) as choose() returns it, plus why (reason) and a line for the agent's brief (note)."""
+
+    def __new__(cls, h: "Host", cwd: str, reason: str = "", note: str = ""):
+        t = super().__new__(cls, (h, cwd))
+        t.reason, t.note = reason, note
+        return t
+
+    @property
+    def host(self) -> "Host":
+        return self[0]
+
+    @property
+    def cwd(self) -> str:
+        return self[1]
+
+
+def _audit_default(action: str, detail: str) -> None:
+    db.audit("aetheris", action, detail[:900])
+
+
+async def choose(manager, cwd: str, requested: str | None = None, run=None, *, project: str = "", brief: str = "",
+                 tell=None, audit=None, pipe_fn=None) -> Placed:
     """The host a new agent in cwd (a path on the default host, as config.expand gives it) starts on, and cwd as
-    a path there. Raises PlacementError with a plain reason."""
+    a path there (a Placed: unpacks as (host, cwd), with .reason and .note). Raises PlacementError with a plain
+    reason. project/brief feed mode classify; tell(key, text) sends the owner one note per key (classify: GitHub
+    access missing on the light host); audit(action, detail) records the decision (default: the audit log)."""
     run = run or sh
+    audit = audit or _audit_default
     hs = hosts()
     dflt = hs[default_id()]
+    who = f"{project or '?'} ({config.tilde(cwd) if cwd else '?'})"
+
+    def done(h: Host, c: str, reason: str, note: str = "") -> Placed:
+        audit("placement", f"{who} -> {h.id}: {reason}")
+        return Placed(h, c, reason, note)
+
     want = None
     if requested and str(requested).strip():
         want = resolve(requested)
@@ -399,7 +437,9 @@ async def choose(manager, cwd: str, requested: str | None = None, run=None) -> t
         if want is not None and want.id != h.id:
             raise PlacementError(f"{sib[-1].id} already works in this repo on {h.label}: start it there, or move "
                                  f"{sib[-1].id} to {want.label} first (workers action=move)")
-        return h, map_path(cwd, dflt.home, h.home)
+        return done(h, map_path(cwd, dflt.home, h.home), f"{sib[-1].id} already works in this repo there")
+    if mode() == "classify":
+        return await _choose_classify(manager, cwd, want, run, project, brief, tell, done, pipe_fn or pipe)
     if want is not None:
         here = await _present(run, want, map_path(cwd, dflt.home, want.home))
         if here is None:
@@ -409,9 +449,9 @@ async def choose(manager, cwd: str, requested: str | None = None, run=None) -> t
                 if h.id != want.id and h.enabled and await _present(run, h, map_path(cwd, dflt.home, h.home)):
                     raise PlacementError(f"this repo is on {h.label}, not on {want.label}: start it on {h.label} "
                                          f"(or start it there and move it with workers action=move)")
-        return want, map_path(cwd, dflt.home, want.home)
+        return done(want, map_path(cwd, dflt.home, want.home), "the host was named for this start")
     if mode() == "pinned":
-        return dflt, cwd
+        return done(dflt, cwd, "placement mode pinned")
     # auto: the host with the most headroom among those that hold the repo (all of them for a new repo)
     cands, present = [], []
     for h in hs.values():
@@ -426,7 +466,7 @@ async def choose(manager, cwd: str, requested: str | None = None, run=None) -> t
     if present:
         cands = present
     elif not cands:
-        return dflt, cwd          # nothing answered: the default host (its own start path reports the problem)
+        return done(dflt, cwd, "auto: no host answered")   # the default host's own start path reports the problem
     ranked = []
     for h in cands:
         live = live_on(manager, h.id)
@@ -435,7 +475,413 @@ async def choose(manager, cwd: str, requested: str | None = None, run=None) -> t
         ranked.append((full, score(live, h.max_agents, ld), not h.default, h.id, h))
     ranked.sort(key=lambda t: t[:4])
     h = ranked[0][4]
-    return h, map_path(cwd, dflt.home, h.home)
+    return done(h, map_path(cwd, dflt.home, h.home),
+                f"auto: most headroom among hosts {'holding the repo' if present else 'answering (new repo)'}")
+
+
+def repo_keyer() -> Callable[[str], str]:
+    """A function mapping a working directory on any worker host to the same place under the default host's home
+    (the repo's identity across hosts: an agent on another host with another home works in the same repo)."""
+    import posixpath
+    hs = hosts()
+    dh = hs[default_id()].home
+    homes = sorted({h.home.rstrip("/") for h in hs.values() if h.home != dh and h.home.rstrip("/")},
+                   key=len, reverse=True)
+
+    def key(cwd: str) -> str:
+        c = posixpath.normpath(cwd) if cwd else ""
+        for home in homes:
+            if c == home or c.startswith(home + "/"):
+                return map_path(c, home, dh)
+        return c
+    return key
+
+
+# ---- mode classify: heavy work on the default host (the workstation), light work on the light host
+
+HEAVY_MARKERS = {   # files in a repo (up to 3 levels deep) that mean it needs the workstation
+    "AndroidManifest.xml": "an Android app",      # (a Gradle build counts only with the Android plugin: android=)
+    "*.uproject": "an Unreal project", "*.uplugin": "an Unreal plugin", "*.blend": "Blender files",
+    "project.godot": "a Godot project", "ProjectVersion.txt": "a Unity project", "src-tauri": "a desktop (Tauri) app",
+}
+HEAVY_WORDS = [   # (regex, what it needs) on the task text; word-bounded, case-insensitive
+    (r"android|adb|apks?|aab|gradle|emulators?|avd|play store", "Android SDK/emulator"),   # gradle: see below
+    (r"unreal|ue[45]|uproject|blender|godot|unity", "Unreal/Blender/game engine"),
+    (r"gpus?|cuda|nvidia|vulkan|opengl|rocm|vram", "the GPU"),
+    (r"desktop (?:app|apps|application|environment|session)|kwin|kde|plasma|wayland|x11|screenshots?|"
+     r"screen ?record\w*|electron|tauri", "the display/desktop"),
+    (r"usb|bluetooth|arduino|esp32|serial port|firmware|webcam|microphone", "local hardware"),
+    (r"sunshine|moonlight|steam|game ?stream\w*", "game streaming"),
+]
+_HEAVY_RX = [(re.compile(rf"\b(?:{rx})\b", re.I), why) for rx, why in HEAVY_WORDS]
+_NEG_RX = re.compile(r"\b(?:no|not|without|never|non|don'?t need|doesn'?t need|no need for)[\s-]+(?:\w+[\s-]+)?$", re.I)
+# Gradle also builds Minecraft mods/plugins (light work): the bare word counts only without these
+_MC_RX = re.compile(r"\b(?:minecraft|paper|spigot|bukkit|fabric|forge|neoforge|velocity|bungeecord)\b", re.I)
+HOST_FILE = ".aetheris-host"
+GPU_DEPS_RX = r"torch|tensorflow|cuda|jax\[cuda|onnxruntime-gpu"
+
+
+@dataclasses.dataclass
+class Decision:
+    host: Host            # where it should start
+    heavy: bool
+    reason: str
+    forced: bool = False  # the owner's own words / an explicit host: no silent fallback, and uncommitted work may go
+
+
+def light_host() -> Host | None:
+    """The host light agents start on: workers.placement.light_host, else the first enabled auto host that isn't
+    the default one or the mirror's standby. None = none configured."""
+    hs = hosts()
+    name = str(pcfg("light_host") or "").strip()
+    if name:
+        h = resolve(name)
+        if h is None or not h.enabled or h.default:
+            log.warning("workers.placement.light_host %r: not an enabled non-default host", name)
+            return None
+        return h
+    for h in hs.values():
+        if not h.default and h.enabled and h.auto and not mirror_conflict(h):
+            return h
+    return None
+
+
+def _names(h: Host) -> list[str]:
+    out = {h.id.lower(), h.label.lower()}
+    if h.default:
+        out |= {"workstation", "the workstation", "main host", "default host"}
+    return sorted((n for n in out if n), key=len, reverse=True)
+
+
+def owner_host(text: str) -> Host | None:
+    """The host the owner's words name for the work ("on <host>", "use <host>"), else None. 'not on X' is no
+    request."""
+    if not text:
+        return None
+    best = None
+    for h in hosts().values():
+        if not h.enabled:
+            continue
+        alt = "|".join(re.escape(n).replace("\\ ", "\\s+") for n in _names(h))
+        rx = re.compile(rf"\b(?:on|use|using)\s+(?:the\s+)?(?:{alt})(?:\s+(?:host|box|machine|server|vm))?\b", re.I)
+        for m in rx.finditer(text):
+            if re.search(r"(?:\bnot|\bnever|n't|\bno)(?:\s+\w+){0,3}\s*$", text[max(0, m.start() - 30):m.start()],
+                         re.I):
+                continue
+            if best is None or m.start() < best[0]:
+                best = (m.start(), h)
+            break
+    return best[1] if best else None
+
+
+def heavy_words(text: str) -> list[str]:
+    """What the task text says it needs from the workstation (e.g. ['Android SDK/emulator (gradle)'])."""
+    out = []
+    mc = bool(_MC_RX.search(text or ""))
+    for rx, why in _HEAVY_RX:
+        for m in rx.finditer(text or ""):
+            if _NEG_RX.search(text[max(0, m.start() - 30):m.start()]):
+                continue
+            if mc and m.group(0).lower() == "gradle":
+                continue
+            out.append(f"{why} ({m.group(0).lower()})")
+            break
+    return out
+
+
+def markers_cmd(path: str) -> str:
+    """Shell printing what in a repo means heavy work: override=<.aetheris-host>, marker=<file>, electron=1,
+    gpu=<file>; exists=0 when it isn't there."""
+    q = _q(path)
+    names = " -o ".join(f"-name {_q(n)}" for n in HEAVY_MARKERS)
+    return (f"cd {q} 2>/dev/null || {{ echo exists=0; exit 0; }}; echo exists=1; "
+            f"[ -f {HOST_FILE} ] && echo \"override=$(head -c 64 {HOST_FILE} | head -1 | tr -d '\\r')\"; "
+            "find . -maxdepth 3 \\( -name node_modules -o -name .git -o -name .venv -o -name venv \\) -prune -o "
+            f"\\( {names} \\) -print 2>/dev/null | head -5 | sed 's/^/marker=/'; "
+            "find . -maxdepth 3 \\( -name node_modules -o -name .git \\) -prune -o -name 'build.gradle*' -print "
+            "2>/dev/null | head -20 | xargs -r grep -lE 'com\\.android|android \\{' 2>/dev/null | head -1 "
+            "| sed 's/^/android=/'; "
+            "for f in package.json */package.json; do [ -f \"$f\" ] && grep -q '\"electron\"' \"$f\" && echo electron=1 "
+            "&& break; done; "
+            "for f in requirements*.txt pyproject.toml environment.yml; do [ -f \"$f\" ] && "
+            f"grep -qiE {_q(GPU_DEPS_RX)} \"$f\" && echo \"gpu=$f\" && break; done; true")
+
+
+def repo_heavy(out: str) -> tuple[str, list[str]]:
+    """(the .aetheris-host override or "", what the repo's files say it needs) from markers_cmd's output."""
+    override, why = "", []
+    for line in (out or "").splitlines():
+        k, _, v = line.partition("=")
+        v = v.strip()
+        if k == "override":
+            override = v
+        elif k == "marker" and v:
+            base = v.rsplit("/", 1)[-1]
+            what = HEAVY_MARKERS.get(base) or next((d for n, d in HEAVY_MARKERS.items()
+                                                    if n.startswith("*") and base.endswith(n[1:])), base)
+            item = f"{what} ({v.removeprefix('./')})"
+            if not any(x.startswith(what) for x in why):
+                why.append(item)
+        elif k == "android" and v:
+            why.append(f"an Android Gradle build ({v.removeprefix('./')})")
+        elif k == "electron":
+            why.append("a desktop (Electron) app")
+        elif k == "gpu":
+            why.append(f"GPU libraries ({v})")
+    return override, why
+
+
+def _project_override(project: str, cwd: str) -> str:
+    m = pcfg("projects") or {}
+    if not isinstance(m, dict) or not m:
+        return ""
+    keys = {(project or "").strip().lower(), (cwd or "").rstrip("/").rsplit("/", 1)[-1].lower()}
+    try:
+        from . import threads
+        keys.add(threads.canonical(project or ""))
+    except Exception:
+        pass
+    for k, v in m.items():
+        if str(k).strip().lower() in keys and v:
+            return str(v).strip()
+    return ""
+
+
+def _to_host(word: str, light: Host | None) -> tuple[Host | None, bool | None]:
+    """A config/file override word -> (host, heavy): heavy|workstation|default, light, or a host id/label."""
+    w = (word or "").strip().lower()
+    dflt = hosts()[default_id()]
+    if w in ("heavy", "workstation", "default", "main"):
+        return dflt, True
+    if w == "light":
+        return light, False
+    h = resolve(w)
+    if h is None or not h.enabled:
+        return None, None
+    return h, h.default
+
+
+async def classify(run, cwd: str, project: str = "", brief: str = "", requested: Host | None = None) -> Decision:
+    """Heavy (the default host) or light (light_host()) for a new agent, first match wins: an explicit host, the
+    owner's words in the task ("on <host>"), workers.placement.projects, the repo's .aetheris-host file, the repo's
+    files (Gradle/Android, Unreal, Blender, Godot/Unity, Electron/Tauri, GPU libraries), the task's words
+    (android, emulator, gpu, unreal, desktop, usb, ...); anything else is light."""
+    dflt = hosts()[default_id()]
+    light = light_host()
+    if requested is not None:
+        return Decision(requested, requested.default, "the host was named for this start", True)
+    h = owner_host(brief)
+    if h is not None:
+        return Decision(h, h.default, f"the owner's words name {h.label}", True)
+    ov = _project_override(project, cwd)
+    if ov:
+        h, heavy = _to_host(ov, light)
+        if h is not None:
+            return Decision(h, bool(heavy), f"workers.placement.projects says {ov}")
+        log.warning("workers.placement.projects: %r for %s names no enabled host", ov, project)
+    try:
+        rc, out = await run(dflt.target, markers_cmd(cwd), 30)
+    except Exception as e:
+        rc, out = 1, str(e)
+    exists = rc == 0 and "exists=1" in out
+    if rc == 0 and not exists and light is not None:       # a repo that lives only on the light host
+        try:
+            rc2, out2 = await run(light.target, markers_cmd(map_path(cwd, dflt.home, light.home)), 30)
+            if rc2 == 0 and "exists=1" in out2:
+                out = out2
+        except Exception:
+            pass
+    override, files = repo_heavy(out if rc == 0 else "")
+    if override:
+        h, heavy = _to_host(override, light)
+        if h is not None:
+            return Decision(h, bool(heavy), f"the repo's {HOST_FILE} says {override}")
+    if files:
+        return Decision(dflt, True, "the repo has " + ", ".join(files))
+    words = heavy_words(brief)
+    if words:
+        return Decision(dflt, True, "the task needs " + ", ".join(words))
+    if light is None:
+        return Decision(dflt, False, "light work, but no light host is configured (workers.placement.light_host)")
+    return Decision(light, False, "light work (nothing in the repo or the task needs the workstation)")
+
+
+GIT_ENV = "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never; "
+AUTH_NOTE_KEY = "placement-git-access:{host}"
+
+
+def remote_check_cmd(url: str) -> str:
+    """Can this host read the repo's remote without a prompt (git ls-remote)?"""
+    return f"{GIT_ENV}git ls-remote -q {_q(url)} HEAD >/dev/null 2>&1 && echo remote-ok || echo remote-fail"
+
+
+def tree_copy_cmds(src_cwd: str, dst_cwd: str, exclude: list[str]) -> tuple[str, str]:
+    """(source side, target side) of a full tree copy (.git and uncommitted work included, rebuildable folders
+    left out): the same copy a move with sync_tree makes."""
+    ex = " ".join(f"--exclude={_q(x)}" for x in exclude)
+    return (f"tar -C {_q(src_cwd)} {ex} -cf - .",
+            f"mkdir -p {_q(dst_cwd)} && tar -C {_q(dst_cwd)} -xpf -")
+
+
+async def _host_ok(manager, run, h: Host, forced: bool) -> str | None:
+    """Why h can't take a new agent now (None = it can): answering with a checkout and claude; unless the owner
+    named it, also not full (max_agents) and not over its load/memory limits."""
+    why = mirror_conflict(h) or await _ready(run, h)
+    if why or forced:
+        return why
+    live = live_on(manager, h.id)
+    if live >= h.max_agents:
+        return f"{h.label} is full ({live}/{h.max_agents} agents)"
+    lim = over_limits(await host_load(h, run))
+    return f"{h.label} is {lim}" if lim else None
+
+
+def _clear_told(key: str) -> None:
+    try:
+        from . import governor
+        told = db.kv_get(governor.KV_TOLD, []) or []
+        if key in told:
+            db.kv_set(governor.KV_TOLD, [k for k in told if k != key])
+    except Exception:
+        pass
+
+
+async def place_light(run, pipe_fn, src: Host, dst: Host, cwd: str, forced: bool = False,
+                      tell=None) -> tuple[str | None, str]:
+    """Bring the repo at cwd (a path on src, the default host) to dst for a new agent. -> (why it can't, None = it
+    can; what was done, one line for the agent). A repo only on dst, or new, needs nothing. Otherwise:
+    a clean, pushed git repo with a remote is cloned (or fetched) on dst at the same branch and commit
+    (a newer copy already there of the same branch is kept); before that `git ls-remote` must work on dst, else
+    the owner is told once to set up GitHub access there. A repo with no remote, or not git, is copied as a whole
+    tree (only to an empty place). Uncommitted/unpushed/stashed work stays on src unless forced (the owner named
+    the host: then the tree is copied as it is). Never touches a copy on dst that holds its own work."""
+    dst_cwd = map_path(cwd, src.home, dst.home)
+    excl = list(pcfg("tree_exclude") if pcfg("tree_exclude") is not None else DEFAULT_TREE_EXCLUDE)
+    ttl = float(pcfg("transfer_timeout_s") or 3600)
+    try:
+        s = await inspect(run, src, cwd, excl)
+        d = await inspect(run, dst, dst_cwd, excl)
+    except _Fail as e:
+        return str(e), ""
+    s_has = bool(s.get("exists") and s.get("nonempty"))
+    d_has = bool(d.get("exists") and d.get("nonempty"))
+    if not s_has:
+        return None, (f"the repo is on {dst.label} already" if d_has else "a new project")
+    if s.get("git") and not s.get("top"):
+        return f"the repo is inside a bigger git repo on {src.label} (only whole repos go to another host)", ""
+    if d_has and d.get("git") and not d.get("top"):
+        return f"on {dst.label} that path is inside another git repo", ""
+    d_work = d_has and (not d.get("git") or d.get("dirty") or d.get("unpushed") or d.get("stashes"))
+
+    async def copy_tree(why_copy: str) -> tuple[str | None, str]:
+        if d_has:
+            if d.get("fp") and d.get("fp") == s.get("fp") and d.get("head", "") == s.get("head", ""):
+                return None, f"the copy on {dst.label} is already the same"
+            return (f"{dst.label} already holds a different copy at {dst_cwd} (move the agent there with "
+                    "workers action=move, or clear that copy)"), ""
+        try:
+            _safe_path(dst_cwd, dst)
+        except _Fail as e:
+            return str(e), ""
+        left, right = tree_copy_cmds(cwd, dst_cwd, excl)
+        rc, out = await pipe_fn(src.target, left, dst.target, right, ttl)
+        got = await inspect(run, dst, dst_cwd, excl) if rc == 0 else {}
+        if rc != 0 or got.get("fp") != s.get("fp") or got.get("head", "") != s.get("head", ""):
+            await run(dst.target, f"rm -rf {_q(dst_cwd)}", 300)
+            return (f"copying the tree to {dst.label} failed" + (f": {out.strip()[-200:]}" if rc else
+                                                                 " (the copy differs from the original)")), ""
+        return None, f"{why_copy}: the whole tree was copied from {src.label} as it is (verified)"
+
+    if not s.get("git"):
+        return await copy_tree("not a git repo")
+    work = [f"{s['dirty']} uncommitted change(s)" if s.get("dirty") else "",
+            f"{s['unpushed']} unpushed commit(s)" if s.get("unpushed") and s.get("remote_url") else "",
+            f"{s['stashes']} stash(es)" if s.get("stashes") else ""]
+    work = [x for x in work if x]
+    if work:
+        if not forced:
+            return (f"the copy on {src.label} has {', '.join(work)} (commit and push it, or name {dst.label} for "
+                    "the start to copy it as it is)"), ""
+        return await copy_tree(f"the owner named {dst.label} ({', '.join(work)} included)")
+    if not s.get("remote_url") or not s.get("head"):
+        return await copy_tree("no git remote" if not s.get("remote_url") else "no commits yet")
+    if d_work:
+        return f"the copy on {dst.label} has its own uncommitted, unpushed or non-git work at {dst_cwd}", ""
+    head, branch, up = s["head"], s.get("branch") or "", s.get("upstream") or ""
+    if d_has and d.get("head") == head and (d.get("branch") or "") == branch:
+        return None, f"the repo on {dst.label} is already at {head[:12]}"
+    rc, out = await run(dst.target, remote_check_cmd(s["remote_url"]), 60)
+    key = AUTH_NOTE_KEY.format(host=dst.id)
+    if rc != 0 and "remote-" not in out:
+        return f"{dst.label} didn't answer the remote check", ""
+    if "remote-ok" not in out:
+        if tell is not None:
+            try:
+                tell(key, f"Set up GitHub access on {dst.label} to run light agents there (git ls-remote of "
+                          f"{s['remote_url']} fails there); until then they start on {src.label}.")
+            except Exception:
+                log.exception("placement: telling the owner")
+        return f"{dst.label} can't read the repo's remote {s['remote_url']} (no GitHub access there yet)", ""
+    _clear_told(key)
+    co = f"git checkout -q -B {_q(branch)} {_q(head)}" if branch else f"git checkout -q --detach {_q(head)}"
+    co += f" && {{ git branch -q --set-upstream-to={_q(up)} 2>/dev/null || true; }}" if branch and up else ""
+    if d_has:
+        keep = (f"[ \"$(git symbolic-ref -q --short HEAD)\" = {_q(branch)} ] && "
+                f"git merge-base --is-ancestor {_q(head)} HEAD && echo kept=$(git rev-parse HEAD)") if branch else "false"
+        cmd = f"{GIT_ENV}cd {_q(dst_cwd)} && git fetch -q --all && {{ {keep} || {{ {co}; }}; }}"
+        made = False
+    else:
+        try:
+            _safe_path(dst_cwd, dst)
+        except _Fail as e:
+            return str(e), ""
+        cmd = (f"{GIT_ENV}mkdir -p {_q(dst_cwd.rsplit('/', 1)[0])} && git clone -q {_q(s['remote_url'])} "
+               f"{_q(dst_cwd)} && cd {_q(dst_cwd)} && {co}")
+        made = True
+    rc, out = await run(dst.target, cmd, ttl)
+    kept = re.search(r"kept=([0-9a-f]{40,64})", out or "")
+    got = await inspect(run, dst, dst_cwd, excl) if rc == 0 else {}
+    want_head = kept.group(1) if kept else head
+    if rc != 0 or got.get("head") != want_head or got.get("dirty"):
+        if made:
+            await run(dst.target, f"rm -rf {_q(dst_cwd)}", 300)
+        return (f"bringing the repo on {dst.label} to {head[:12]} failed"
+                + (f": {out.strip()[-200:]}" if rc else " (not at that commit, clean, afterwards)")), ""
+    if kept:
+        return None, (f"the repo on {dst.label} already has newer commits on {branch} ({want_head[:12]}, "
+                      f"{src.label} is at {head[:12]}); kept")
+    return None, (f"the repo was {'cloned' if made else 'fetched'} on {dst.label} at "
+                  f"{(branch + ' ') if branch else ''}{head[:12]} (the {src.label} copy's commit); gitignored "
+                  f"local files (.env and such) are not there")
+
+
+async def _choose_classify(manager, cwd, want, run, project, brief, tell, done, pipe_fn) -> Placed:
+    dflt = hosts()[default_id()]
+    dec = await classify(run, cwd, project, brief, want)
+    h = dec.host
+    if h.default:
+        if not dec.forced:   # heavy: a repo that so far lives only on another host can't be worked on here
+            here = await _present(run, dflt, cwd)
+            if here is False:
+                for o in hosts().values():
+                    if not o.default and o.enabled and await _present(run, o, map_path(cwd, dflt.home, o.home)):
+                        raise PlacementError(f"{dec.reason}, so it belongs on {dflt.label}, but the repo is only on "
+                                             f"{o.label}: start it there with host={o.id}, or bring the repo to "
+                                             f"{dflt.label} first")
+        return done(dflt, cwd, f"{'heavy' if dec.heavy else 'classify'}: {dec.reason}")
+    why = await _host_ok(manager, run, h, dec.forced)
+    note = ""
+    if why is None:
+        why, note = await place_light(run, pipe_fn, dflt, h, cwd, dec.forced, tell)
+    if why is None:
+        brief_note = (f"(Placement: you run on {h.label}, not on {dflt.label}: {dec.reason}; {note}. Work that "
+                      f"needs {dflt.label}'s GPU, display, Android SDK or local hardware can't run here: say so "
+                      "with tell_owner.)")
+        return done(h, map_path(cwd, dflt.home, h.home), f"light: {dec.reason}; {note}", brief_note)
+    if dec.forced:
+        done(dflt, cwd, f"REFUSED {h.id}: {dec.reason}, but {why}")   # audit only: nothing starts
+        raise PlacementError(f"not on {h.label}: {why}")
+    return done(dflt, cwd, f"fallback to {dflt.label}: {dec.reason}, but {why}")
 
 
 # ---- repo inspection and the tree plan
@@ -872,9 +1318,8 @@ async def _move(w, src: Host, dst: Host, sync_tree: bool, resume: bool, by: str,
                 undo.add(dst.target, f"mv {_q(bk)} {_q(dst_cwd)}")
                 res.backups.append(f"{dst.id}:{bk}")
             undo.add(dst.target, f"rm -rf {_q(dst_cwd)}")
-            ex = " ".join(f"--exclude={_q(x)}" for x in excl)
-            rc, out = await d.pipe(src.target, f"tar -C {_q(src_cwd)} {ex} -cf - .",
-                                   dst.target, f"mkdir -p {_q(dst_cwd)} && tar -C {_q(dst_cwd)} -xpf -", ttl)
+            left, right = tree_copy_cmds(src_cwd, dst_cwd, excl)
+            rc, out = await d.pipe(src.target, left, dst.target, right, ttl)
             if rc != 0:
                 raise _Fail(f"copying the working tree to {dst.label}: {out.strip()[-300:]}")
             got = await inspect(run, dst, dst_cwd, excl)

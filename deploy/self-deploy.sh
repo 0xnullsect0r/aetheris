@@ -90,6 +90,38 @@ if [ -n "$HOSTS_LIST" ]; then
     fi
   done <<< "$HOSTS_LIST"
 fi
+# heavy-process lanes enforcer (aetheris/lanes.py) on every worker host: the local worker copy and workers.hosts.
+# The brain's lanes block goes to each host's ~/.config/aetheris/lanes.json (the enforcer and the agents' shim read
+# it there); lanes.enabled false = the unit is stopped and disabled (it resumes anything it had stopped).
+LANES_B64="$( (cd "$SRC" && "$PY" -c 'import base64, json
+from aetheris import config
+print(base64.b64encode(json.dumps(config.get("lanes") or {}).encode()).decode())' 2>/dev/null) )"
+LANES_ON="$( (cd "$SRC" && "$PY" -c 'from aetheris import config
+print(1 if (config.get("lanes") or {}).get("enabled", True) else 0)' 2>/dev/null) )"
+lanes_script() {   # $1 = the Aetheris checkout on that host (absolute, or relative to its home)
+  local D="$1" U
+  case "$D" in /*) U="$D";; *) D="${D#\~/}"; U="%h/$D"; D="\$HOME/$D";; esac
+  echo "set -e; mkdir -p ~/.config/systemd/user ~/.config/aetheris; cd \"$D\"; \
+echo '$LANES_B64' | base64 -d > ~/.config/aetheris/lanes.json.tmp; mv ~/.config/aetheris/lanes.json.tmp ~/.config/aetheris/lanes.json; \
+if [ '$LANES_ON' = 0 ]; then systemctl --user disable --now aetheris-lanes >/dev/null 2>&1 || true; exit 0; fi; \
+sed 's#%h/aetheris#$U#g' deploy/aetheris-lanes.service > ~/.config/systemd/user/aetheris-lanes.service.tmp; \
+mv ~/.config/systemd/user/aetheris-lanes.service.tmp ~/.config/systemd/user/aetheris-lanes.service; \
+systemctl --user daemon-reload; systemctl --user enable aetheris-lanes >/dev/null 2>&1; systemctl --user restart aetheris-lanes"
+}
+if [ -n "$LANES_B64" ] && [ -n "$WORKER_COPY" ] && systemctl --user show-environment >/dev/null 2>&1; then
+  bash -c "$(lanes_script "$WORKER_COPY")" && echo "[self-deploy] lanes enforcer installed on this machine" \
+    || echo "[self-deploy] WARNING: lanes enforcer not installed on this machine"
+fi
+if [ -n "$LANES_B64" ] && [ -n "$HOSTS_LIST" ]; then
+  while read -r HT HD; do
+    [ -n "$HT" ] || continue
+    if R "ssh -o BatchMode=yes $HT $(printf %q "$(lanes_script "$HD")")"; then
+      echo "[self-deploy] lanes enforcer installed on $HT"
+    else
+      echo "[self-deploy] WARNING: lanes enforcer not installed on $HT"
+    fi
+  done <<< "$HOSTS_LIST"
+fi
 R 'cd ~/aetheris && .venv/bin/python -m aetheris.config check' || echo "[self-deploy] WARNING: config check reported problems (see above)"
 
 # systemd units (before the restart, so the brain's one restart picks up its new unit; daemon-reload alone never

@@ -48,6 +48,32 @@ def probes():
 
 
 def test_stalled_versus_working():
+    """The legacy stall alert (stall.enabled false); with the stall detector on, see tests/test_stall.py."""
+    from aetheris import config
+    config.C.setdefault("stall", {})["enabled"] = False
+    try:
+        _stalled_versus_working()
+    finally:
+        config.C["stall"]["enabled"] = True
+
+
+def test_with_the_stall_detector_a_silent_agent_is_left_to_it():
+    from aetheris import config
+    db.ex("DELETE FROM workers")
+    db.kv_set("stall_told", [])
+    db.kv_set("project_state", {})
+    config.C.setdefault("stall", {})["enabled"] = True
+    m = Manager()
+    w = Worker(row())
+    w.busy = True
+    m.workers[w.id] = w
+    w.last_activity = time.time() - proactive.STALL_S - 60
+    a = asyncio.run(proactive.audit(m, act=True, **probes()))
+    assert not any("looks stalled" in x for x in a.alerts)
+    assert any("silent" in x and "stall check" in x for x in a.info), a.info
+
+
+def _stalled_versus_working():
     db.ex("DELETE FROM workers")
     db.kv_set("stall_told", [])
     db.kv_set("project_state", {})
