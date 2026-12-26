@@ -62,6 +62,11 @@ HEALTH_PROBES, HEALTH_SPAN = 3, 6.0
 BRAIN_STOP_AGENTS_TIMEOUT = 3.0
 SWEEP_TIMEOUT = 4.5                # the app waits ~8 s in all: past this the sweep finishes in the background
 RESTART_COOLDOWN = 30.0
+# remote kills over ssh: a fresh login VM -> AriPC over the Tailscale DERP relay (no direct path) measured 4-6 s
+# (AriPC -> VM 10-20 s) on 2026-12-26, so the old 3 s connect / 4 s budget failed every time. The control service
+# can't share the brain's ControlMaster (it dies with the brain's cgroup on a hard restart).
+REMOTE_CONNECT = 10
+REMOTE_TIMEOUT = 15.0
 SUB_BRAIN_REMOTE_DIR = "~/.cache/aetheris-sub-brain"   # where sub_brain's ssh wrapper runs the CLI
 
 
@@ -321,7 +326,8 @@ class Control:
         d = SUB_BRAIN_REMOTE_DIR.replace("~", "$HOME", 1)
         script = (f'd="{d}"; for p in /proc/[0-9]*; do [ "$(readlink "$p/cwd" 2>/dev/null)" = "$d" ] || continue; '
                   'n=${p#/proc/}; pkill -9 -P "$n" 2>/dev/null; kill -9 "$n" 2>/dev/null && echo "$n"; done; true')
-        rc, out = await self.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", self.sub_host, script], 4)
+        rc, out = await self.run(["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={REMOTE_CONNECT}", self.sub_host,
+                                  script], REMOTE_TIMEOUT)
         if rc != 0:
             log.warning("sub-brain kill on %s: rc %s %s", self.sub_host, rc, out[:200])
             return []
@@ -355,12 +361,12 @@ class Control:
 
     async def kill_remote_tools(self) -> list[str]:
         """SIGKILL the orchestrator's own in-flight remote tool commands (host.BRAIN_PIDFILE groups) on every host,
-        in parallel, ~4 s each: a hard-killed brain can't abort them itself. -> ["host:pid", ...]"""
+        in parallel, up to REMOTE_TIMEOUT each: a hard-killed brain can't abort them itself. -> ["host:pid", ...]"""
         from .host import kill_brain_tools_cmd
         cmd = kill_brain_tools_cmd()
 
         async def one(t):
-            argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+            argv = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={REMOTE_CONNECT}"]
             tgt = t
             if ":" in t.rsplit("@", 1)[-1]:
                 tgt, port = t.rsplit(":", 1)
@@ -370,7 +376,7 @@ class Control:
                 argv += ["-i", ssh_access.key()]
             except Exception:
                 pass
-            rc, out = await self.run(argv + [tgt, cmd], 4)
+            rc, out = await self.run(argv + [tgt, cmd], REMOTE_TIMEOUT)
             return [f"{t.split('@')[-1]}:{p}" for p in (out or "").split() if p.isdigit()] if rc == 0 else []
         res = await asyncio.gather(*(one(t) for t in self.tool_hosts()), return_exceptions=True)
         return [x for r in res if isinstance(r, list) for x in r]

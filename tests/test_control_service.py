@@ -189,6 +189,8 @@ def test_remote_kill_script_only_targets_the_sub_brain_dir():
     ssh = [a for a in ctl.runs if a[0] == "ssh"][0]
     assert ssh[-2] == "subhost" and ".cache/aetheris-sub-brain" in ssh[-1] and "kill -9" in ssh[-1]
     assert "BatchMode=yes" in ssh
+    # a fresh login over the Tailscale DERP relay takes 4-6 s: a 3 s connect timeout failed every remote kill
+    assert f"ConnectTimeout={cs.REMOTE_CONNECT}" in ssh and cs.REMOTE_CONNECT >= 8 and cs.REMOTE_TIMEOUT >= 12
 
 
 def test_restart_is_not_repeated_within_the_cooldown():
