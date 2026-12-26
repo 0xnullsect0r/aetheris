@@ -84,7 +84,7 @@ DEFAULTS: dict = {
         "idle_suspend_minutes": 30,
         "builder_notes": "",           # appended to every builder's system prompt
         # failover: when `host` stops answering, workers move to this standby (it holds an aetheris.mirror copy)
-        "standby": {"host": "", "remote_dir": "", "id": "standby", "primary_id": "", "probe_s": 60,
+        "standby": {"host": "", "remote_dir": "", "limits": {}, "id": "standby", "primary_id": "", "probe_s": 60,
                     "probe_timeout_s": 45, "fail_after": 3, "failback_after_s": 0, "failback_probes": 2, "drain_max_s": 180,
                     "pull_timeout_s": 3600},
         "desktop_mcp": {"enabled": False, "name": "desktop", "command": "", "args": [], "notes": ""},

@@ -101,6 +101,20 @@ def test_per_host_limits_override_the_global_ones(two_hosts, monkeypatch):
     assert json.loads(workers.agent_limits_json("nope"))["memory_max"] == "12G"
 
 
+def test_standby_limits_apply_only_while_failed_over(monkeypatch):
+    """The standby is the brain VM: its agents get workers.standby.limits so the brain keeps its headroom."""
+    import json
+    from aetheris import failover
+    monkeypatch.setitem(config.C["workers"], "limits", {"memory_max": "12G", "slice_memory_high": "70%"})
+    monkeypatch.setitem(config.C["workers"], "standby", {"host": "x@y", "limits": {"slice_memory_high": "6G",
+                                                                                  "slice_memory_max": "8G"}})
+    monkeypatch.setattr(failover, "on_standby", lambda: False)
+    assert json.loads(workers.agent_limits_json())["slice_memory_high"] == "70%"
+    monkeypatch.setattr(failover, "on_standby", lambda: True)
+    assert json.loads(workers.agent_limits_json()) == {"memory_max": "12G", "slice_memory_high": "6G",
+                                                       "slice_memory_max": "8G"}
+
+
 def test_provisioning_script_is_valid_bash_and_never_puts_the_token_on_argv():
     script = ROOT / "scripts/provision-worker-host.sh"
     assert subprocess.run(["bash", "-n", str(script)]).returncode == 0

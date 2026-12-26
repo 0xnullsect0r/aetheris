@@ -1372,6 +1372,16 @@ def agent_limits_json(host_id: str | None = None) -> str:
         h = (config.get("workers.hosts") or {}).get(host_id)
         if isinstance(h, dict) and isinstance(h.get("limits"), dict):
             lim.update(h["limits"])
+    else:
+        # failed over: the default host's agents run on the standby (the brain VM), which must keep the brain's
+        # headroom -> workers.standby.limits override (brain 14G + default 70% slice overcommitted a 23G VM)
+        try:
+            from . import failover
+            sl = config.get("workers.standby.limits") if failover.on_standby() else None
+        except Exception:
+            sl = None
+        if isinstance(sl, dict):
+            lim.update(sl)
     return json.dumps(lim, separators=(",", ":"))
 
 

@@ -74,6 +74,8 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
     host: ""                       # ssh target of the standby (same home path and user files as `host`, kept
                                    # current by `mirror` running on `host`); "" = no failover
     remote_dir: ""                 # Aetheris checkout on the standby ("" = remote_dir); refreshed on failover
+    limits: {}                     # workers.limits overrides while failed over, e.g. {slice_memory_high: 6G,
+                                   # slice_memory_max: 8G} when the standby is the brain's own machine
     id: standby                    # names in the mirror's takeover marker
     primary_id: ""                 # = mirror.host_id on `host` ("" = `host`)
     probe_s: 60                    # probe interval
