@@ -9,6 +9,7 @@
 #      earlyoom matches these regexes against the process name (/proc/PID/comm). A blanket --avoid on python3 would
 #      also shield the agents' MCP servers, so it is not used: the brain runs as `aetheris`, not `python3`.
 #      The previous /etc/default/earlyoom is kept once as /etc/default/earlyoom.aetheris-bak.
+#   4. journald caps (journald.conf.d/90-aetheris.conf): 1 GB on disk, 128 MB in /run, a rate limit per service.
 # Usage: sudo bash deploy/vm-memory.sh [--dry-run]
 set -euo pipefail
 DRY=; [ "${1:-}" = "--dry-run" ] && DRY=1
@@ -109,6 +110,24 @@ if command -v earlyoom >/dev/null || [ -n "$DRY" ]; then
   else
     say "earlyoom already configured"
   fi
+fi
+
+# ---------------------------------------------------------------- 4. journald caps
+# The journal stays bounded on disk and in RAM (/run), and one runaway logger is rate-limited instead of filling it
+# (measured 2026-12-26: 1.4 GB on disk, ~2.4k lines/h, mostly sshd sessions; the brain ~200 lines/h).
+jd=/etc/systemd/journald.conf.d/90-aetheris.conf
+jwant="# deploy/vm-memory.sh
+[Journal]
+SystemMaxUse=1G
+SystemKeepFree=2G
+RuntimeMaxUse=128M
+MaxRetentionSec=1month
+RateLimitIntervalSec=30s
+RateLimitBurst=20000
+"
+if [ "$(cat "$jd" 2>/dev/null)" != "$(printf '%s' "$jwant")" ]; then
+  say "writing $jd"
+  if [ -n "$DRY" ]; then echo "$jwant"; else mkdir -p "$(dirname "$jd")"; printf '%s' "$jwant" > "$jd"; systemctl restart systemd-journald; journalctl --vacuum-size=1G >/dev/null 2>&1 || true; fi
 fi
 
 say "done. Swap now:"; cat /proc/swaps; free -h | sed -n '1,3p'

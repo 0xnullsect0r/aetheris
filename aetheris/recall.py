@@ -929,15 +929,44 @@ def _con() -> sqlite3.Connection:
     return c
 
 
+def _trim_heap() -> None:
+    """Give freed heap pages back to the OS (glibc only; a no-op elsewhere)."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _matrix(c):
     import numpy as np
     gen = (c.execute("SELECT v FROM meta WHERE k='gen'").fetchone() or [None])[0]
     with _cache_lock:
         if _cache["gen"] != gen or _cache["mat"] is None:
-            rows = c.execute("SELECT c.id, v.emb FROM chunks c JOIN vecs v ON v.hash=c.hash").fetchall()
-            ids = np.array([r[0] for r in rows], np.int64)
-            mat = np.frombuffer(b"".join(r[1] for r in rows), np.float32).reshape(-1, DIM) if rows else np.zeros((0, DIM), np.float32)
+            # Streamed into one preallocated array: fetchall() + b"".join() held three copies of the matrix at once
+            # (~2.7 GB for 290k chunks) and left the brain's heap fragmented at ~4 GB RSS after every reindex. The
+            # old matrix is dropped first, so a rebuild never holds two.
+            _cache.update(ids=None, mat=None)
+            n = c.execute("SELECT count(*) FROM chunks c JOIN vecs v ON v.hash=c.hash").fetchone()[0]
+            ids = np.empty(n, np.int64)
+            mat = np.empty((n, DIM), np.float32)
+            i = 0
+            cur = c.execute("SELECT c.id, v.emb FROM chunks c JOIN vecs v ON v.hash=c.hash")
+            while i < n:
+                batch = cur.fetchmany(4096)
+                if not batch:
+                    break
+                for cid, emb in batch:
+                    if i >= n:
+                        break
+                    if len(emb) != DIM * 4:
+                        continue            # a malformed vector is skipped, not fatal
+                    ids[i] = cid
+                    mat[i] = np.frombuffer(emb, np.float32)
+                    i += 1
+            ids, mat = ids[:i], mat[:i]     # rows added between the count and the scan are picked up next gen
             _cache.update(gen=gen, ids=ids, mat=mat)
+            _trim_heap()
         return _cache["ids"], _cache["mat"]
 
 

@@ -11,6 +11,9 @@
 #   AETHERIS_DEPLOY_TRUST_CI =1: a green CI run for exactly this commit replaces the local test run (clean tree only)
 #   AETHERIS_WORKER_COPY     local worker copy to refresh (default ~/aetheris, used by the worker MCP; "" = skip)
 #   AETHERIS_DEPLOY_WAIT     max seconds to wait for the brain to go idle (deploy.wait_seconds, default 900)
+#   AETHERIS_DEPLOY_SOAK     seconds the new brain must stay healthy after its restart, else rollback (default 180)
+#   AETHERIS_DEPLOY_MAX_CPU  average CPU percent allowed over that window (default 90)
+#   AETHERIS_DEPLOY_DRY_RUN  =1: preflight and print what would happen; nothing is copied or restarted
 set -uo pipefail
 SRC="${AETHERIS_SRC:-$(cd "$(dirname "$0")/.." && pwd)}"
 PY="$SRC/.venv/bin/python"; [ -x "$PY" ] || PY=python3
@@ -51,6 +54,13 @@ if [ -z "$CI_OK" ] && ! bash "$SRC/scripts/test.sh" "$PY" >/tmp/aetheris-deploy-
   grep -E "^FAIL" /tmp/aetheris-deploy-tests.log; echo "[self-deploy] tests failed — not deploying"; exit 3
 fi
 TOK=$(R 'grep -h ^AETHERIS_API_TOKEN= ~/.config/aetheris/aetheris.env 2>/dev/null | cut -d= -f2') || true
+if [ "${AETHERIS_DEPLOY_DRY_RUN:-}" = 1 ]; then
+  echo "[self-deploy] DRY RUN: would ship $(git -C "$SRC" rev-parse --short HEAD 2>/dev/null) to ${VM:-this machine}"
+  echo "[self-deploy] brain now: $(R "systemctl --user show aetheris -p MainPID -p NRestarts -p MemoryCurrent -p MemoryHigh -p MemoryMax --value | tr '\n' ' '" 2>/dev/null)"
+  echo "[self-deploy] in flight: $(R "curl -sk -m5 -H 'X-Aetheris-Token: $TOK' $API/busy" 2>/dev/null || echo unreachable)"
+  echo "[self-deploy] would wait up to ${WAIT}s for idle, then require ${AETHERIS_DEPLOY_SOAK:-180}s of stability; nothing changed"
+  exit 0
+fi
 
 # version of what is about to run: major.minor from pyproject + build (commit count) + commit, in aetheris/BUILD
 VERSION=$(cd "$SRC" && "$PY" -m aetheris.version write "$SRC") && echo "[self-deploy] version $VERSION" \
@@ -193,6 +203,38 @@ for i in $(seq 1 24); do
   sleep 5
   if curl_api /health | grep -q '"ok"'; then ok=1; break; fi
 done
+
+# Stability window (AETHERIS_DEPLOY_SOAK seconds, default 180; 0 = off). A brain can answer /health once and then
+# wedge: on 2026-12-26 each restart came up healthy, then spun at 100% CPU once the 120 s startup grace ended (the
+# app's /threads polls) and the watchdog restarted it again and again. So the new build must stay up for the window:
+# /health answering within 3 s, no systemd restart (NRestarts unchanged, same MainPID), memory under MemoryHigh and
+# average CPU under AETHERIS_DEPLOY_MAX_CPU percent (default 90). Any miss is UNHEALTHY: the rollback below runs.
+SOAK_S="${AETHERIS_DEPLOY_SOAK:-180}"; MAXCPU="${AETHERIS_DEPLOY_MAX_CPU:-90}"
+if [ -n "$ok" ] && [ "$SOAK_S" -gt 0 ]; then
+  svc() { R "systemctl --user show aetheris -p $1 --value" 2>/dev/null; }
+  pid0=$(svc MainPID); nr0=$(svc NRestarts); cpu0=$(svc CPUUsageNSec); t0=$(date +%s)
+  high=$(svc MemoryHigh)
+  echo "[self-deploy] stability window ${SOAK_S}s (pid $pid0)"
+  el=0
+  while [ "$el" -lt "$SOAK_S" ]; do
+    sleep 10; el=$(( $(date +%s) - t0 ))
+    why=
+    h=$(R "curl -sk -m3 -H 'X-Aetheris-Token: $TOK' $API/health" 2>/dev/null)
+    echo "$h" | grep -q '"ok"' || why="/health did not answer ok within 3 s"
+    [ "$(svc MainPID)" = "$pid0" ] && [ "$(svc NRestarts)" = "$nr0" ] || why="the brain restarted during the window"
+    mem=$(svc MemoryCurrent)
+    if [ -z "$why" ] && [ "${mem:-0}" -gt 0 ] 2>/dev/null && [ "${high:-infinity}" != infinity ] && [ "$mem" -ge "$high" ]; then
+      why="memory $((mem / 1048576)) MB reached MemoryHigh"
+    fi
+    if [ -n "$why" ]; then echo "[self-deploy] stability window failed after ${el}s: $why"; ok=; break; fi
+  done
+  if [ -n "$ok" ]; then
+    cpu1=$(svc CPUUsageNSec); el=$(( $(date +%s) - t0 ))
+    pc=$(( (cpu1 - cpu0) / 10000000 / (el > 0 ? el : 1) ))
+    echo "[self-deploy] window: average CPU ${pc}%, memory $(( $(svc MemoryCurrent) / 1048576 )) MB"
+    if [ "$pc" -ge "$MAXCPU" ]; then echo "[self-deploy] stability window failed: CPU ${pc}% >= ${MAXCPU}%"; ok=; fi
+  fi
+fi
 
 if [ -n "$ok" ]; then
   R 'rm -rf ~/aetheris.bak ~/.config/aetheris/config.yaml.bak'
