@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import app_stream
 from . import availability as av
+from . import ctxmem
 from . import share as share_mod
 from . import config, db, devices, enforce, home, host, hygiene, jobs, llm, proactive, prompts, selfcheck, ssh_access, sunshine, transcripts
 from .workers import manager
@@ -41,6 +42,39 @@ VOICE_SESSION_SUFFIX = ":voice"
 # session (main:bg), so they can never hold up an owner message (brain.background_lane).
 BG_SESSION_SUFFIX = ":bg"
 TURN_KEY: contextvars.ContextVar = contextvars.ContextVar("aetheris_turn_key", default=None)   # lane of this turn
+
+
+def turn_kind(text: str) -> str:
+    """owner | events | proactive | system: what kind of input a turn answers (prompts and context differ)."""
+    t = (text or "").lstrip()
+    if t.startswith("(system: proactive"):
+        return "proactive"
+    if t.startswith("(system: worker events"):
+        return "events"
+    return "system" if t.startswith("(system") else "owner"
+
+
+NAME_OPEN_RX = None
+
+
+def tidy_reply(text: str) -> str:
+    """Deterministic fixes for outputs the prompt kept asking against (prompt audit regressions): a reply that
+    opens with the owner's name ("<Owner>, the agent...") loses it; a bare NOTHING with extra words around it is still
+    NOTHING; a reply that is only a worker id or a one-word fragment is dropped (it says nothing on its own)."""
+    global NAME_OPEN_RX
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if NAME_OPEN_RX is None:
+        NAME_OPEN_RX = re.compile(rf"^(?:hey |hi )?{re.escape(OWNER)}\s*[,:—-]\s*", re.I)
+    m = NAME_OPEN_RX.match(t)
+    if m and len(t) > m.end():
+        t = t[m.end()].upper() + t[m.end() + 1:]
+    if re.fullmatch(r"(?s)\W*NOTHING\W*(?:\(.{0,160}\))?\W*", t):
+        return "NOTHING"
+    if re.fullmatch(r"\W*(?:w[0-9a-f]{4}|done|noted|all set)\W*", t, re.I):
+        return ""
+    return t
 
 
 def is_voice(where: str) -> bool:
@@ -834,31 +868,23 @@ class Brain:
         in history made every load, save and compaction carry dozens of copies of the memories)."""
         return f"<context>\nnow: {av.now().strftime('%A %Y-%m-%d %H:%M %Z')}\nwhere: {where}\n</context>"
 
-    def _memory_section(self, mem_lines: list[str], session: str | None, fresh: bool) -> str:
-        """The memories part of <context>. For a Claude Code session (session=sk) the full list goes in only when
-        it changed since this session last got it, on a fresh session, or every brain.context_full_every turns
-        (Claude Code may have compacted it away); otherwise one line says it is unchanged. The session keeps every
-        message it was sent, so resending ~60 memories each turn only grew it (and every prompt) for nothing."""
-        full = "memories:\n" + ("\n".join(mem_lines) or "(none)") + "\n"
-        if not session:
-            return full
-        import hashlib
-        h = hashlib.sha1(full.encode()).hexdigest()
-        sent = self.__dict__.setdefault("_ctx_sent", {})
-        prev = sent.get(session)
-        every = int(config.get("brain.context_full_every") or 10)
-        if fresh or not prev or prev[0] != h or prev[1] + 1 >= every:
-            sent[session] = (h, 0)
-            return full
-        sent[session] = (h, prev[1] + 1)
-        return (f"memories: (unchanged since your last message in this session: {len(mem_lines)} items; "
-                "use them as given there)\n")
-
-    def context_block(self, where: str, session: str | None = None, fresh: bool = False) -> str:
+    def context_block(self, where: str, text: str = "", session: str | None = None) -> str:
+        """The per-turn <context>. text: this turn's input (memories are picked for it, see ctxmem). session: a
+        resumed subscription session key: its memories section is sent in full only when it changed since the
+        last <context> that session saw (the session keeps every earlier prompt, so repeating ~40 KB of memories
+        each turn only replayed them)."""
         now = av.now()
         a = av.current()
         mems = av.active_memories()
-        mem_lines = [av.describe(m) for m in mems][-int(config.get("memory.max_in_context") or 60):]
+        kind = turn_kind(text)
+        shown, left = ctxmem.select(mems, text, kind, cap=int(config.get("memory.max_in_context") or 60))
+        mem_lines = [av.describe(m) for m in shown]
+        if left:
+            mem_lines.append(f"({left} older or superseded memories not shown; memory action=list or archive "
+                             "action=ask when the topic needs them)")
+        mem_text = "\n".join(mem_lines) or "(none)"
+        if session and ctxmem.unchanged(session, mem_text):
+            mem_text = "(unchanged since the previous <context> in this conversation)"
         workers = manager.view(proactive.recent_sessions())  # running / idle / suspended-to-resume only
         try:
             job_lines = jobs.context_lines()
@@ -874,8 +900,8 @@ class Brain:
                 f"availability: {a.line()}\n"
                 f"{llm.budget_line()}\n"
                 f"{_governor_line()}\n"
-                + (f"{devices.context_line()}\n" if config.get("devices.enabled", True) else "")
-                + self._memory_section(mem_lines, session, fresh) +
+                + (f"{devices.context_line()}\n" if config.get("devices.enabled", True) else "") +
+                "memories:\n" + mem_text + "\n"
                 "workers:\n" + ("\n".join(workers) or "(none)") + "\n"
                 "background jobs:\n" + ("\n".join(job_lines) or "(none)") + "\n"
                 f"open promises (owed to {OWNER}):\n" + ("\n".join(prom) or "(none)") + "\n</context>")
@@ -887,6 +913,7 @@ class Brain:
 
     def _save(self, key: str, msgs: list):
         msgs = [strip_images(m) for m in msgs]   # base64 images live for their turn only (cost, history size)
+        msgs = [strip_context(m) for m in msgs]  # the <context> snapshot lives for its turn only (replayed as stale)
         db.ex("INSERT INTO history(key,messages,updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
               "messages=excluded.messages, updated=excluded.updated", key, json.dumps(msgs), time.time())
 
@@ -1484,7 +1511,7 @@ class Brain:
                     images: list[str] | None = None) -> str:
         em = self.__dict__.get("app_turns", {}).get(key)   # the app's view of this turn (app_stream.BrainTurn) or None; it only observes
         msgs = self._load(key)
-        content = [{"type": "text", "text": self.context_block(where)}]
+        content = [{"type": "text", "text": self.context_block(where, text)}]
         if (text or "").strip():
             content.append({"type": "text", "text": text})
         if images:
@@ -1632,12 +1659,13 @@ class Brain:
         self._save(key, msgs)
         if final and not self.failed.get(key) and final not in sent:
             final = enforce.presend(final, evidence, where=f"{key}:reply")   # fixed or dropped, never "Done."
+        final = tidy_reply(final)
         if em:
             em.end("error" if self.failed.get(key) else "done", final)
         self._last_text[key] = "\n".join(sent | ({final} if final else set()))
         if final and final in sent:
             return ""
-        return final
+        return final   # nothing said = nothing sent (a bare "Done." stands for nothing: prompt audit)
 
     # ---------- tools ----------
     async def _run_tool(self, name: str, inp: dict, key: str) -> str:
@@ -2146,6 +2174,19 @@ async def proxmox_call(method: str, path: str, params_json: str) -> str:
 
 
 IMAGE_STANDIN = {"type": "text", "text": "(an image was shown here; it is not kept in history)"}
+
+
+def strip_context(m: dict) -> dict:
+    """A stored user message without its per-turn <context> block (prompt audit: every past turn carried a full
+    snapshot of memories, workers and promises, so each new turn re-read dozens of stale copies)."""
+    c = m.get("content")
+    if m.get("role") != "user" or not isinstance(c, list):
+        return m
+    rest = [b for b in c if not (isinstance(b, dict) and b.get("type") == "text"
+                                 and (b.get("text") or "").lstrip().startswith("<context>"))]
+    if len(rest) == len(c):
+        return m
+    return {**m, "content": rest or [{"type": "text", "text": "(context snapshot omitted)"}]}
 
 
 def strip_images(m: dict) -> dict:

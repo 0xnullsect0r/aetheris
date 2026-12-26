@@ -224,21 +224,18 @@ def test_status_lines_skip_young_turns(monkeypatch):
 
 # ---------------------------------------------------------------- prompt size
 
-def test_memories_block_only_when_changed(monkeypatch):
-    b = B.Brain()
-    monkeypatch.setitem(config.C["brain"], "context_full_every", 3)
-    lines = ["- fact one", "- fact two"]
-    full = b._memory_section(lines, "main", fresh=False)
-    assert "fact one" in full
-    stub = b._memory_section(lines, "main", fresh=False)
-    assert "fact one" not in stub and "unchanged" in stub
-    assert "fact one" in b._memory_section(lines + ["- new"], "main", fresh=False)    # changed
-    assert "unchanged" in b._memory_section(lines + ["- new"], "main", fresh=False)
-    assert "fact one" in b._memory_section(lines + ["- new"], "main", fresh=True)     # fresh session
-    b._memory_section(lines + ["- new"], "main", fresh=False)
-    b._memory_section(lines + ["- new"], "main", fresh=False)
-    assert "fact one" in b._memory_section(lines + ["- new"], "main", fresh=False)    # every N turns
-    assert "fact one" in b._memory_section(lines, None, fresh=False)                  # API path: always
+def test_memories_block_only_when_changed():
+    # merged with fix/audit-prompts: ctxmem.unchanged() is the one memories dedupe for resumed sessions
+    from aetheris import ctxmem
+    ctxmem.reset("t-main")
+    assert not ctxmem.unchanged("t-main", "fact one")          # first time: sent in full
+    assert ctxmem.unchanged("t-main", "fact one")              # same again: a one-line stub
+    assert not ctxmem.unchanged("t-main", "fact one + new")    # changed: in full
+    ctxmem.reset("t-main")                                     # a fresh session
+    assert not ctxmem.unchanged("t-main", "fact one + new")
+    for _ in range(ctxmem.FULL_EVERY - 1):
+        ctxmem.unchanged("t-main", "fact one + new")
+    assert not ctxmem.unchanged("t-main", "fact one + new")    # every FULL_EVERY turns: in full again
 
 
 def test_context_stub_is_small():
@@ -297,7 +294,7 @@ def test_owner_turn_fact_check_no_resend(monkeypatch):
         calls.append(kw)
         return _Resp("The deploy is done and the site is live.")
     monkeypatch.setattr(B.llm, "create", create)
-    monkeypatch.setattr(B.Brain, "context_block", lambda self, where, **k: "<context/>")
+    monkeypatch.setattr(B.Brain, "context_block", lambda self, where, *a, **k: "<context/>")
     out = run(B.Brain()._turn("fc-owner", "how is the deploy?", "app chat", None))
     assert len(calls) == 1                         # no second round trip
     # merged with fix/audit-tools: enforce.presend removes the unchecked claim instead of labelling it
@@ -311,6 +308,6 @@ def test_background_turn_fact_check_no_resend_either(monkeypatch):
         calls.append(kw)
         return _Resp("The deploy is done and the site is live.")
     monkeypatch.setattr(B.llm, "create", create)
-    monkeypatch.setattr(B.Brain, "context_block", lambda self, where, **k: "<context/>")
+    monkeypatch.setattr(B.Brain, "context_block", lambda self, where, *a, **k: "<context/>")
     run(B.Brain()._turn("fc-bg", "(system: worker w1 says the deploy finished)", BG_WHERE, None))
     assert len(calls) == 1      # fix/audit-tools: presend fixes/drops in code, no rewrite round trip

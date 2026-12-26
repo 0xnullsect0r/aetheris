@@ -236,7 +236,7 @@ def test_turn_never_returns_bare_done(monkeypatch):
     b = Brain()
     b._load = lambda key: []
     b._save = lambda key, msgs: None
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     assert run(b._turn("main", "(system) events", "background", None)) == ""
 
 

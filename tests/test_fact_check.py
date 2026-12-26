@@ -45,7 +45,7 @@ def _brain(script, calls):
     b._run_tool = tool
     b._load = lambda key: []
     b._save = lambda key, msgs: None
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     return b, create
 
 
