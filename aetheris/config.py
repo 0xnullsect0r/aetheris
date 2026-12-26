@@ -95,7 +95,7 @@ DEFAULTS: dict = {
         "idle_suspend_minutes": 30,
         "builder_notes": "",           # appended to every builder's system prompt
         # failover: when `host` stops answering, workers move to this standby (it holds an aetheris.mirror copy)
-        "standby": {"host": "", "remote_dir": "", "id": "standby", "primary_id": "", "probe_s": 60,
+        "standby": {"host": "", "remote_dir": "", "limits": {}, "id": "standby", "primary_id": "", "probe_s": 60,
                     "probe_timeout_s": 45, "fail_after": 3, "failback_after_s": 0, "failback_probes": 2, "drain_max_s": 180,
                     "pull_timeout_s": 3600},
         "desktop_mcp": {"enabled": False, "name": "desktop", "command": "", "args": [], "notes": ""},
@@ -316,7 +316,8 @@ DEFAULTS: dict = {
     # watchdog that restarts a brain whose /health keeps failing
     "control": {"watchdog": True, "watchdog_seconds": 15, "watchdog_fails": 4,
                 "watchdog_cpu_percent": 90, "startup_grace_seconds": 120,
-                "watchdog_loop_window_seconds": 1800, "watchdog_loop_max": 3},
+                "watchdog_loop_window_seconds": 1800, "watchdog_loop_max": 3,
+                "watchdog_hot_fails": 3, "watchdog_window_seconds": 1800, "watchdog_max_restarts": 3},
     # Continuous copy of the worker host's sessions, repos and state onto a standby host (python -m aetheris.mirror,
     # run on the worker host by deploy/aetheris-mirror.timer). dest: ssh target; dest_root: prefix on the
     # destination ("" = same absolute paths). Repos over full_repo_max_mb are copied as work in progress only.

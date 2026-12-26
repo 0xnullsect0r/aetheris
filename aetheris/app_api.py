@@ -131,9 +131,10 @@ def is_paused(project: str) -> bool:
 
 def _pending_by_project() -> dict[str, int]:
     out: dict[str, int] = {}
+    al = threads.aliases()
     for r in db.q("SELECT w.project FROM questions q LEFT JOIN workers w ON w.id = q.worker_id "
                   "WHERE q.status='pending'"):
-        k = threads.canonical(r["project"] or "")
+        k = threads.canonical(r["project"] or "", al)
         out[k] = out.get(k, 0) + 1
     return out
 
@@ -147,9 +148,10 @@ def _last(thread: str) -> dict | None:
 
 def known_projects() -> list[str]:
     seen: list[str] = []
+    al = threads.aliases()
 
     def add(p):
-        k = threads.canonical(p or "")
+        k = threads.canonical(p or "", al)
         if k and k not in seen:
             seen.append(k)
     for r in db.q("SELECT project FROM workers WHERE status NOT IN ('stopped','gone')"):

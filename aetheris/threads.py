@@ -48,9 +48,9 @@ def aliases() -> dict:
     return c["v"]
 
 
-def canonical(project: str) -> str:
+def canonical(project: str, al: dict | None = None) -> str:
     p = (project or "").strip().lower()
-    al = aliases()
+    al = aliases() if al is None else al
     if p in al:
         return al[p]
     for rx, key in FAMILIES:

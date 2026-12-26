@@ -21,8 +21,12 @@ and mirrors the app's routes:
        this service and what the watchdog sees of the brain.
 
 Watchdog: every control.watchdog_seconds (15) it GETs the brain's /health; after control.watchdog_fails (4)
-consecutive failures, or 2 with the brain's MainPID over control.watchdog_cpu_percent (90) of a CPU, it restarts the
-brain hard, writes an audit row and, once the brain answers again, posts a notice to the owner's main thread
+consecutive failures, or control.watchdog_hot_fails (3) with the brain's MainPID over control.watchdog_cpu_percent (90)
+of a CPU, it restarts the brain hard. Each watchdog restart within control.watchdog_window_seconds (1800) doubles the
+failures the next one needs, and after control.watchdog_max_restarts (3) in that window it stops restarting and tells
+the owner once: a brain that is slow but alive (its loop still pings systemd's WatchdogSec) is not helped by being
+killed every 3 minutes (2026-12-26: 4 kills in 20 min, each costing a cold start at 100% CPU). A brain whose loop is
+truly starved is still restarted by systemd's own watchdog. It writes an audit row and, once the brain answers again, posts a notice to the owner's main thread
 (POST /control_notice). A brain younger than control.startup_grace_seconds (120) is left alone, and nothing is done
 while the unit is not active (stopped on purpose, or systemd is already restarting it).
 
@@ -59,6 +63,11 @@ BRAIN_STOP_AGENTS_TIMEOUT = 3.0
 SWEEP_TIMEOUT = 4.5                # the app waits ~8 s in all: past this the sweep finishes in the background
 RESTART_COOLDOWN = 30.0
 HOLD_DB_BUDGET = 8.0               # the hold's DB write (a busy brain can hold SQLite's write lock for seconds)
+# remote kills over ssh: a fresh login VM -> AriPC over the Tailscale DERP relay (no direct path) measured 4-6 s
+# (AriPC -> VM 10-20 s) on 2026-12-26, so the old 3 s connect / 4 s budget failed every time. The control service
+# can't share the brain's ControlMaster (it dies with the brain's cgroup on a hard restart).
+REMOTE_CONNECT = 10
+REMOTE_TIMEOUT = 15.0
 SUB_BRAIN_REMOTE_DIR = "~/.cache/aetheris-sub-brain"   # where sub_brain's ssh wrapper runs the CLI
 
 
@@ -102,6 +111,11 @@ class Control:
         self.interval = float(config.get("control.watchdog_seconds", 15) or 15)
         self.fail_limit = int(config.get("control.watchdog_fails", 4) or 4)
         self.cpu_limit = float(config.get("control.watchdog_cpu_percent", 90) or 90)
+        self.hot_fails = max(2, int(config.get("control.watchdog_hot_fails", 3) or 3))
+        self.window = float(config.get("control.watchdog_window_seconds", 1800) or 1800)
+        self.max_restarts = int(config.get("control.watchdog_max_restarts", 3) or 3)
+        self.wd_restarts: list[float] = []      # times of the watchdog's own restarts (inside self.window)
+        self.wd_gave_up = False
         self.warmup = float(config.get("control.startup_grace_seconds", 120) or 120)
         self.watchdog_on = bool(config.get("control.watchdog", True))
         # restart-loop backoff: each watchdog restart in the last loop_window doubles the warmup and the failures
@@ -351,7 +365,8 @@ class Control:
         d = SUB_BRAIN_REMOTE_DIR.replace("~", "$HOME", 1)
         script = (f'd="{d}"; for p in /proc/[0-9]*; do [ "$(readlink "$p/cwd" 2>/dev/null)" = "$d" ] || continue; '
                   'n=${p#/proc/}; pkill -9 -P "$n" 2>/dev/null; kill -9 "$n" 2>/dev/null && echo "$n"; done; true')
-        rc, out = await self.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", self.sub_host, script], 4)
+        rc, out = await self.run(["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={REMOTE_CONNECT}", self.sub_host,
+                                  script], REMOTE_TIMEOUT)
         if rc != 0:
             log.warning("sub-brain kill on %s: rc %s %s", self.sub_host, rc, out[:200])
             return []
@@ -385,12 +400,12 @@ class Control:
 
     async def kill_remote_tools(self) -> list[str]:
         """SIGKILL the orchestrator's own in-flight remote tool commands (host.BRAIN_PIDFILE groups) on every host,
-        in parallel, ~4 s each: a hard-killed brain can't abort them itself. -> ["host:pid", ...]"""
+        in parallel, up to REMOTE_TIMEOUT each: a hard-killed brain can't abort them itself. -> ["host:pid", ...]"""
         from .host import kill_brain_tools_cmd
         cmd = kill_brain_tools_cmd()
 
         async def one(t):
-            argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+            argv = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={REMOTE_CONNECT}"]
             tgt = t
             if ":" in t.rsplit("@", 1)[-1]:
                 tgt, port = t.rsplit(":", 1)
@@ -400,7 +415,7 @@ class Control:
                 argv += ["-i", ssh_access.key()]
             except Exception:
                 pass
-            rc, out = await self.run(argv + [tgt, cmd], 4)
+            rc, out = await self.run(argv + [tgt, cmd], REMOTE_TIMEOUT)
             return [f"{t.split('@')[-1]}:{p}" for p in (out or "").split() if p.isdigit()] if rc == 0 else []
         res = await asyncio.gather(*(one(t) for t in self.tool_hosts()), return_exceptions=True)
         return [x for r in res if isinstance(r, list) for x in r]
@@ -710,10 +725,10 @@ class Control:
         n = self.wd["fails"]
         hot = cpu is not None and cpu > self.cpu_limit
         log.warning("brain health check failed (%d in a row, cpu %s%%)", n, self.wd["cpu"])
-        if n >= self.fail_limit * (2 ** k) or (hot and n >= 2 * (2 ** k)):
+        if n >= self.fail_limit * (2 ** k) or (hot and n >= self.hot_fails * (2 ** k)):
             why = (f"watchdog: /health failed {n} times in a row" + (f", the brain at {cpu:.0f}% CPU" if hot else ""))
             if k >= self.loop_max:
-                if n == self.fail_limit * (2 ** k) or (hot and n == 2 * (2 ** k)):   # once per stall
+                if n == self.fail_limit * (2 ** k) or (hot and n == self.hot_fails * (2 ** k)):   # once per stall
                     log.error("%s; NOT restarting: %d watchdog restarts in %d min already (a restart loop)",
                               why, k, int(self.loop_window / 60))
                     await self.audit("watchdog", "brain_restart_suppressed", f"{why}; {k} restarts in the window")

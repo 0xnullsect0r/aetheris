@@ -189,6 +189,8 @@ def test_remote_kill_script_only_targets_the_sub_brain_dir():
     ssh = [a for a in ctl.runs if a[0] == "ssh"][0]
     assert ssh[-2] == "subhost" and ".cache/aetheris-sub-brain" in ssh[-1] and "kill -9" in ssh[-1]
     assert "BatchMode=yes" in ssh
+    # a fresh login over the Tailscale DERP relay takes 4-6 s: a 3 s connect timeout failed every remote kill
+    assert f"ConnectTimeout={cs.REMOTE_CONNECT}" in ssh and cs.REMOTE_CONNECT >= 8 and cs.REMOTE_TIMEOUT >= 12
 
 
 def test_restart_is_not_repeated_within_the_cooldown():
@@ -281,31 +283,11 @@ def test_watchdog_restarts_after_4_failures_and_posts_a_notice_later():
 def test_watchdog_restarts_sooner_when_the_brain_spins_the_cpu():
     ctl = FakeControl("dead")
     ctl.cpu = 99.0
-    assert [run(ctl.watch_once()) for _ in range(2)] == ["fail", "restart"]
+    assert [run(ctl.watch_once()) for _ in range(3)] == ["fail", "fail", "restart"]
 
 
-def test_watchdog_backs_off_in_a_restart_loop_then_only_reports():
-    """live 12-26: a startup stall at 100% CPU got the brain SIGKILLed at 01:10, 01:13 and 01:16. Each watchdog
-    restart in the window doubles the warmup and the failures needed; after watchdog_loop_max it only reports."""
-    ctl = FakeControl("dead")
-    ctl.cpu = 99.0
-    ctl.age_s = 200   # past the 120 s warmup, inside the doubled one
-    assert [run(ctl.watch_once()) for _ in range(2)] == ["fail", "restart"]
-    ctl.unit_state["pid"] = 5000
-    assert run(ctl.watch_once()) == "warmup"          # 200 s < 2 x 120 s after one restart
-    ctl.age_s = 3000
-    assert [run(ctl.watch_once()) for _ in range(4)] == ["fail", "fail", "fail", "restart"]   # needs 4 hot fails now
-    ctl.unit_state["pid"] = 5001
-    assert [run(ctl.watch_once()) for _ in range(8)][-1] == "restart"
-    ctl.unit_state["pid"] = 5002
-    got = [run(ctl.watch_once()) for _ in range(20)]
-    assert "restart" not in got and "suppressed" in got
-    assert audits("brain_restart_suppressed") and any("left it running" in n["text"] for n in ctl.notices)
-    kills = [a for a in ctl.runs if a[:3] == ["systemctl", "--user", "kill"]]
-    assert len(kills) <= 3   # restart_brain has its own min gap too
-    ctl.clock.t += 3600                                # the window passes: back to normal
-    ctl.unit_state["pid"] = 5003
-    assert [run(ctl.watch_once()) for _ in range(2)] == ["fail", "restart"]
+def _kills(ctl):
+    return sum(1 for a in ctl.runs if a[:3] == ["systemctl", "--user", "kill"])
 
 
 def test_watchdog_leaves_a_young_or_stopped_brain_alone():

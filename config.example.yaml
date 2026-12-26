@@ -74,6 +74,8 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
     host: ""                       # ssh target of the standby (same home path and user files as `host`, kept
                                    # current by `mirror` running on `host`); "" = no failover
     remote_dir: ""                 # Aetheris checkout on the standby ("" = remote_dir); refreshed on failover
+    limits: {}                     # workers.limits overrides while failed over, e.g. {slice_memory_high: 6G,
+                                   # slice_memory_max: 8G} when the standby is the brain's own machine
     id: standby                    # names in the mirror's takeover marker
     primary_id: ""                 # = mirror.host_id on `host` ("" = `host`)
     probe_s: 60                    # probe interval
@@ -218,7 +220,10 @@ control:                           # the control service's watchdog over the bra
   watchdog: true
   watchdog_seconds: 15             # GET the brain's /health this often
   watchdog_fails: 4                # restart the brain hard after this many failures in a row
-  watchdog_cpu_percent: 90         # ... or after 2 when the brain process uses more CPU than this
+  watchdog_cpu_percent: 90         # ... or sooner when the brain process uses more CPU than this:
+  watchdog_hot_fails: 3            #     after this many failures (min 2)
+  watchdog_window_seconds: 1800    # each watchdog restart in this window doubles the failures the next one needs,
+  watchdog_max_restarts: 3         # and after this many it stops restarting and tells the owner once
   startup_grace_seconds: 120       # a brain younger than this is left alone
   watchdog_loop_window_seconds: 1800  # each watchdog restart in this window doubles the startup allowance and failures needed...
   watchdog_loop_max: 3             # ...and after this many it only reports (no restart loop)

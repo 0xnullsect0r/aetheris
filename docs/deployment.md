@@ -35,8 +35,10 @@ with it. Three layers keep the owner in control:
   brain's own Claude Code CLI processes (here and on `brain.subscription_host`), sets the hold in the database and,
   when the brain is unresponsive (3 failed health checks in 6 s), restarts it hard. Stop all agents asks the brain,
   then kills agent processes on every host itself (`aetheris.procscan`) and marks the records stopped. Its watchdog
-  restarts the brain after 4 failed health checks 15 s apart (sooner when the brain spins a CPU) and posts a notice
-  once the brain is back. The web app sends its control calls here first (`AETHERIS_CONTROL_URL`, default
+  restarts the brain after 4 failed health checks 15 s apart (3 when the brain spins a CPU) and posts a notice
+  once the brain is back. It backs off: each of its restarts in the last 30 min doubles the failures the next one
+  needs, and after 3 it stops restarting and tells the owner once (a slow-but-alive brain isn't helped by a cold
+  start every 3 minutes; a starved loop is still caught by the systemd watchdog below). The web app sends its control calls here first (`AETHERIS_CONTROL_URL`, default
   `AETHERIS_API_URL` on port 8788) and falls back to the brain's own routes.
   It also answers `GET /app/v1/control` (the brain's answer, or the hold from the database while the brain is wedged),
   so the app keeps its Stop buttons. **Out of band** (the app can't reach anything): `scripts/stop-aetheris` from the
