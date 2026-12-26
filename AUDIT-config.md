@@ -207,3 +207,15 @@ restarts only when idle via `POST /restart`, health-checks, rolls back code + co
 - The VM's `aric` user units (standby) weren't readable as `aetheris`.
 - The web app's control-call timeout (F4) is in the app repo, not here.
 - Live stop-gaps for F2 (hot shortcut) and F6 (/tmp cleanup) are left for Ari.
+
+---
+
+## Follow-up (2026-12-26, after Ari's decisions, relayed by Aetheris)
+
+| item | decision | done | rollback |
+|---|---|---|---|
+| deploy `fix/audit-config` | Aetheris deploys it with self-deploy; the worker doesn't touch the brain | not deployed by me | - |
+| F3 UDP 41641 forward | skipped: needs firewall access Ari doesn't have yet; the relay works | **open, handoff item** | - |
+| F7 spend caps | one source: VM `aetheris.service.d/caps.conf` (daily 100000 = no cap, monthly $500); `aetheris.env` and `config.yaml` `budget:` now mirror it | VM `aetheris.env` DAILY 5 -> 100000; `budget: {daily_usd: 100000, monthly_usd: 500}` in VM and AriPC `config.yaml` (AriPC's is what self-deploy ships). Effective caps unchanged, so no restart needed | VM: `~/.config/aetheris/aetheris.env.bak-20261226-audit-caps`, `config.yaml.bak-20261226-audit-standby-caps`; AriPC: `~/.config/aetheris/config.yaml.bak-20261226-audit-standby-caps` |
+| F6 AriPC /tmp | delete stale scratch no process has open | removed `/tmp/aa-cell-{audit,hardening,hooks,image,master-api,recall,retention}` and `/tmp/calatest` (QEMU test disk). Before deleting I checked that no process had a cwd, open fd or mmap in them, nothing had been modified in the last 30 min, and none was a git worktree. `/tmp` went from 97% to 31% (21G freed); RAM `free` went from 1.1G to 23G | none (scratch) |
+| F8 standby limits | 6G/8G | new `workers.standby.limits` (commit `e15061f`, with test): an override that applies only while failed over. Set to `{slice_memory_high: 6G, slice_memory_max: 8G}` in AriPC and VM `config.yaml`. Takes effect once the code is deployed | same backups as F7 |
