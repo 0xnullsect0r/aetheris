@@ -164,9 +164,7 @@ def kv_get(k: str, default=None):
 
 
 def kv_set(k: str, v) -> None:
-    if k == "project_aliases":   # threads.aliases() caches it for a second
-        from . import threads
-        threads.drop_alias_cache()
+    # (threads.aliases() is invalidated by KV_VERSION, bumped in ex())
     ex("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, json.dumps(v))
 
 
