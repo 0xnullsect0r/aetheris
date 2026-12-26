@@ -283,8 +283,13 @@ def test_mass_stop_root_cause_and_resume():
     a = run(proactive.audit(m, **probes()))
     alert = next(x for x in a.alerts if x.startswith("mass stop"))
     assert "Aetheris restarted" in alert and "3 workers" in alert
-    assert all(len(w.sent) == 1 for w in ws)
+    # resumed in waves (proactive.resume.wave_size 2 per tick): two now, the third on the next tick
+    assert sorted(len(w.sent) for w in ws) == [0, 1, 1]
     assert db.one("SELECT 1 FROM audit WHERE action='mass_stop'")
+    for w in ws:
+        w.busy = False
+    a = run(proactive.audit(m, **probes()))
+    assert all(len(w.sent) == 1 for w in ws), a.info + a.review + a.actions
 
 
 def test_mass_stop_deliberate_not_resumed():
@@ -306,6 +311,7 @@ def test_resume_limit_then_tell_ari_once():
     m = Manager()
     w = add(m, "flaky", status="exited")
     for _ in range(proactive.RESUME_MAX):
+        db.kv_set("resume_backoff", {})   # the per-project backoff (test_resume_policy) is not what this tests
         w.sent.clear()
         w.busy = False
         w.set_status("exited")
@@ -313,6 +319,7 @@ def test_resume_limit_then_tell_ari_once():
         assert len(w.sent) == 1
     w.busy = False
     w.set_status("exited")
+    db.kv_set("resume_backoff", {})
     a = run(proactive.audit(m, **probes()))
     assert any("keeps stopping" in x for x in a.alerts)
     a = run(proactive.audit(m, **probes()))

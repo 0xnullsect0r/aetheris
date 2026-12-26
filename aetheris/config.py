@@ -96,7 +96,7 @@ DEFAULTS: dict = {
         "reattach_minutes": 30,        # keep re-attaching a detached agent whose link dropped this long
         # capacity: at most max_agents live agent processes; new ones start in waves of wave_size per
         # wave_seconds, and none while the host's load per CPU or memory use is over these limits
-        "max_agents": 20, "max_agents_standby": 8, "wave_size": 4, "wave_seconds": 60,
+        "max_agents": 20, "max_agents_standby": 8, "wave_size": 4, "wave_seconds": 60, "reattach_parallel": 4,
         "max_load_per_cpu": 0.85, "max_mem_percent": 85, "capacity_wait_minutes": 20,
         "backend": "sdk",              # sdk only: the Claude Agent SDK in the detached runtime (the claude -p CLI is gone)
         # every worker host's Claude login (aetheris.worker_hosts, run by the proactive audit): checked every
@@ -211,6 +211,10 @@ DEFAULTS: dict = {
         "mass_stop_min": 3,
         "resume_max": 3,
         "resume_window_hours": 6,
+        # automatic resumes (aetheris.resume_policy): cap on live agents, per-tick waves, per-project backoff,
+        # focus list; overridable at runtime by the brain (workers tool: focus / resume_policy)
+        "resume": {"max_concurrent": 6, "wave_size": 2, "backoff_minutes": 10, "backoff_max_minutes": 360,
+                   "only_projects": []},
         "digest_repeat_hours": 6,
         "load_alert_factor": 2.0,
         "command_timeout_seconds": 25,  # host probe: a trivial command may take this long (retried once)
@@ -292,7 +296,8 @@ DEFAULTS: dict = {
     # the control service (python -m aetheris.control_service): Stop/Stop all even when the brain is hung, and a
     # watchdog that restarts a brain whose /health keeps failing
     "control": {"watchdog": True, "watchdog_seconds": 15, "watchdog_fails": 4,
-                "watchdog_cpu_percent": 90, "startup_grace_seconds": 120},
+                "watchdog_cpu_percent": 90, "startup_grace_seconds": 120,
+                "watchdog_loop_window_seconds": 1800, "watchdog_loop_max": 3},
     # Continuous copy of the worker host's sessions, repos and state onto a standby host (python -m aetheris.mirror,
     # run on the worker host by deploy/aetheris-mirror.timer). dest: ssh target; dest_root: prefix on the
     # destination ("" = same absolute paths). Repos over full_repo_max_mb are copied as work in progress only.

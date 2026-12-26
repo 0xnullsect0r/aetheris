@@ -558,6 +558,7 @@ class Worker:
         self.started_once = True
         self.last_activity = time.time()   # its silence before this is unknown, not idleness (suspend_idle)
         self.orphan_outcome = "attached"
+        _not_interrupted(self.id)
         if h.get("turn_open"):
             self.busy = True
             self.set_status("running")
@@ -582,6 +583,7 @@ class Worker:
                      f"host (rc {h.get('rc')}); the audit resumes it in the same session")
             return int(h["rc"]) if isinstance(h.get("rc"), int) else 0
         self.orphan_outcome = "attached"
+        _not_interrupted(self.id)
         self.last_activity = time.time()
         if h.get("turn_open"):
             self.busy = True
@@ -1291,6 +1293,14 @@ class Worker:
                 and self._quick_retries < 2 and self.status != "stopped" and not getattr(self, "_ending", False))
 
 
+def _not_interrupted(wid: str) -> None:
+    """Its agent survived our restart (re-attached): nothing was interrupted, so the loop must not 'resume' it."""
+    it = db.kv_get("interrupted_workers", {}) or {}
+    if it.pop(wid, None) is not None:
+        db.kv_set("interrupted_workers", it)
+        db.audit("aetheris", "interrupted_cleared", f"{wid}: re-attached, its agent kept running")
+
+
 def _room_turn(wid: str):
     try:
         from . import groups
@@ -1525,6 +1535,7 @@ class Manager:
             log.exception("records resync failed")
         if not config.get("workers.detached", True):
             return out
+        todo = []
         for r in db.q("SELECT id FROM workers WHERE status NOT IN ('stopped','gone')"):
             w = self.get_or_load(r["id"])
             if w is None or w.proc_alive() or not w.detached() or w.id in out:
@@ -1532,11 +1543,17 @@ class Manager:
             pos = (db.kv_get(KV_RUNNER_POS, {}) or {}).get(w.id)
             if not pos:
                 continue   # never ran detached
-            try:
-                if await w.reattach():
-                    out.append(w.id)
-            except Exception:
-                log.exception("re-attaching %s failed", w.id)
+            todo.append(w)
+        sem = asyncio.Semaphore(int(config.get("workers.reattach_parallel") or 4))
+
+        async def one(w):
+            async with sem:
+                try:
+                    if await w.reattach():
+                        out.append(w.id)
+                except Exception:
+                    log.exception("re-attaching %s failed", w.id)
+        await asyncio.gather(*(one(w) for w in todo))
         if out:
             db.audit("aetheris", "runner_reattach_all", ", ".join(out))
         return out
@@ -1578,6 +1595,7 @@ class Manager:
                     units.setdefault(u["wid"], []).append(u.get("unit"))
             wids = set(units) | {p["wid"] for p in sc.get("procs") or [] if p.get("wid")}
             seen[t] = wids
+            todo: list = []
             for wid in sorted(wids):
                 r = db.one("SELECT * FROM workers WHERE id=?", wid)
                 if r is None:
@@ -1607,18 +1625,27 @@ class Manager:
                     continue
                 if not w.detached():
                     continue
-                try:
-                    ok = await w.reattach()
-                except Exception as e:
-                    ok = False
-                    log.exception("resync: re-attaching %s", wid)
-                    rep["errors"].append(f"{wid}: {type(e).__name__}")
+                todo.append((w, wid, lab))
+            # re-attach in parallel (a few at a time): one by one took 10-15 s each on a loaded host, minutes for
+            # ten agents, all listed as not running meanwhile (live 12-26)
+            sem = asyncio.Semaphore(int(config.get("workers.reattach_parallel") or 4))
+
+            async def adopt(w, wid, lab):
+                async with sem:
+                    try:
+                        ok = await w.reattach()
+                    except Exception as e:
+                        ok = False
+                        log.exception("resync: re-attaching %s", wid)
+                        rep["errors"].append(f"{wid}: {type(e).__name__}")
                 if ok:
                     rep["adopted"].append(wid)
                     db.audit("aetheris", "resync_adopt", f"{wid} ({w.project}) on {lab} ({why}): re-attached, "
                              f"status {w.status}")
                 else:
                     db.audit("aetheris", "resync_adopt_failed", f"{wid} ({w.project}) on {lab} ({why})")
+            await asyncio.gather(*(adopt(*x) for x in todo))
+            todo.clear()
         for r in db.q("SELECT id, status FROM workers WHERE status IN ('running','idle')"):
             w = self.get_or_load(r["id"])
             if w is None or w.busy or w.proc_alive() or w.relaying():
@@ -1639,16 +1666,21 @@ class Manager:
         return rep
 
     def load(self):
-        # workers mid-turn when Aetheris went down: the proactive loop resumes them once their session is free
-        cut = {r["id"]: time.time() for r in db.q("SELECT id FROM workers WHERE status='running'")}
-        if cut:
+        # A detached agent (one with a runner position) outlives our restart on its host: its record keeps saying
+        # running/idle until the startup resync re-attaches it or finds nothing there (-> exited). Live 12-26 every
+        # open record was set 'suspended' here and marked interrupted, so after each restart the list flipped to
+        # "all suspended" for the minutes the serial re-attach took, and the loop later "resumed" agents that had
+        # never stopped ("Aetheris restarted mid-turn" sent into a session that was fine).
+        pos = db.kv_get(KV_RUNNER_POS, {}) or {}
+        cut = {r["id"]: time.time() for r in db.q("SELECT id FROM workers WHERE status='running'") if r["id"] not in pos}
+        if cut:   # mid-turn and not detached: the proactive loop resumes them once their session is free
             db.kv_set("interrupted_workers", {**(db.kv_get("interrupted_workers", {}) or {}), **cut})
         for r in db.q("SELECT * FROM workers WHERE status NOT IN ('stopped','gone')"):
             w = Worker(r)
             self.workers[w.id] = w
-            # no process survives our restart: 'suspended' (was 'idle', which claimed a live process)
-            if r["status"] != "new":
-                db.ex("UPDATE workers SET status='suspended' WHERE id=?", w.id)
+            if r["status"] == "new" or (r["id"] in pos and r["status"] in ("running", "idle")):
+                continue
+            db.ex("UPDATE workers SET status='suspended' WHERE id=?", w.id)
 
     def create(self, project: str, cwd: str, kind: str, thread_id: int, task: str,
                extra_dirs: list[str] | None = None, host: str | None = None) -> Worker:

@@ -166,7 +166,11 @@ TOOLS = [
         "rule: never state a thread's state from memory or records, run this first) | rename (project + text=new "
         "name: renames the project and its thread) | budget (the weekly Claude usage governor; text = status | "
         "refresh | 'set N%' (the owner's own usage figure) | override [hours] (with project: never throttled) | "
-        "clear-override | queue | clear-queue) | restart_self (text = why: restart your own service to apply a fix; "
+        "clear-override | queue | clear-queue) | focus (the owner's 'only these agents' mode: text = comma-separated "
+        "project keys, or 'off', or 'status'; while on, the proactive loop never resumes, nudges or reviews any other "
+        "project) | resume_policy (text = status | 'key=value ...' with max_concurrent (live agents the loop may "
+        "auto-resume up to), wave_size (auto-resumes per tick), backoff_minutes, backoff_max_minutes; 'key=default' "
+        "drops an override; set them when the owner states a budget or limit) | restart_self (text = why: restart your own service to apply a fix; "
         "it happens once no turn is running, never mid-turn; do it yourself when a fix needs it, don't ask first) | "
         "hold (text = status | stop [reason] | clear: the owner's Stop switch. While on, nothing starts or resumes "
         "and nothing proactive is sent; clear it ONLY when the owner says go) | stop_all (stop every running agent: "
@@ -187,7 +191,8 @@ TOOLS = [
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
-                                                             "budget", "restart_self", "hold", "stop_all",
+                                                             "budget", "focus", "resume_policy",
+                                                             "restart_self", "hold", "stop_all",
                                                              "hosts", "move", "ping"]},
                        "project": NSTR, "cwd": NSTR, "text": NSTR, "worker_id": NSTR, "thread_id": NINT,
                        "host": NSTR},
@@ -477,6 +482,8 @@ def _g_workers(i):
         return "restart_self", {"reason": (i.get("text") or "").strip() or "the brain restarted itself"}
     if a == "budget":
         return "budget", {"text": i.get("text") or "status", "project": i.get("project")}
+    if a in ("focus", "resume_policy"):
+        return a, {"text": (i.get("text") or "status").strip()}
     if a == "rename":
         return "rename_project", {"project": i.get("project") or "", "title": i.get("text") or ""}
     if a == "mark":
@@ -1471,6 +1478,9 @@ class Brain:
             if not api.answer_question(inp["qid"], inp["text"], by=config.NAME.lower()):
                 return f"ERROR: no pending question {inp['qid']}"
             return f"answered {inp['qid']}"
+        if name in ("focus", "resume_policy"):
+            from . import resume_policy as rp
+            return rp.command(name, inp.get("text") or "status")
         if name == "budget":
             from . import governor
             return await governor.command(inp.get("text") or "status", inp.get("project"))

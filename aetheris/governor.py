@@ -441,9 +441,12 @@ async def resume_at_green(bot, manager, now: float | None = None) -> list[str]:
         return []
     cap = int(st["policy"]["max_running"])
     done = []
+    from . import resume_policy
     for p in todo:
         if len(running(manager)) >= cap:
             break
+        if not resume_policy.in_focus(p):
+            continue   # the owner's focus mode: budget-paused projects outside it stay paused
         try:
             out = await bot.resume_project(p)
         except Exception as e:
