@@ -7,7 +7,8 @@ cd "$(dirname "$0")/.."
 unset PYTHONPATH
 PY=${1:-$( [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3 )}
 fail=0
-for t in tests/test_*.py tests/chaos/test_*.py; do
+export AETHERIS_REGRESSION_STRICT=1   # every catalogued failure (tests/regression) must have its guard
+for t in tests/test_*.py tests/chaos/test_*.py tests/regression/test_*.py; do
   if "$PY" -m pytest -q -p no:cacheprovider "$t" >/tmp/aetheris-test.$$ 2>&1; then
     echo "pass $t"
   else

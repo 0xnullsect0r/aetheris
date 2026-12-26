@@ -263,6 +263,12 @@ def is_bare(text: str) -> bool:
     return not t or bool(DONE_RX.match(t))
 
 
+RAW_ERROR_RX = re.compile(r"error_max_turns|subscription turn failed|Traceback \(most recent call last\)|"
+                          r"Reached maximum number of turns")
+RAW_ERROR_TEXT = ("That turn stopped on an internal error before I could finish (it ran out of steps or crashed). "
+                  "Ask again and I'll pick it up from where it stopped.")
+
+
 def presend(text: str | None, evidence: list[str] | None, *, check_claims: bool = True,
             agents: list[str] | None = None, where: str = "") -> str:
     """The one check every outgoing text passes before it is sent: fixes what it can, '' = send nothing."""
@@ -277,6 +283,10 @@ def presend(text: str | None, evidence: list[str] | None, *, check_claims: bool 
             db.audit("enforce", "presend_claims_removed",
                      f"{where}: {len(parts) - len(kept)} unsupported sentence(s) removed from {orig[:200]!r}")
             t = " ".join(kept).strip() if "\n" not in t else "\n".join(kept).strip()
+    if RAW_ERROR_RX.search(t):
+        # an internal error never reaches the owner verbatim (FAILURE-CATALOG F7: "error_max_turns", tracebacks)
+        db.audit("enforce", "presend_raw_error", f"{where}: {orig[:200]!r}")
+        t = RAW_ERROR_TEXT
     if is_bare(t):
         if orig:
             db.audit("enforce", "presend_dropped", f"{where}: {orig[:200]!r}")

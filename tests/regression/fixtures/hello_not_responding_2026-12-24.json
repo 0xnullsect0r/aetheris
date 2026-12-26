@@ -27,7 +27,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": "ta55276",
-   "text": "I need to correct one line. I said load was low \"because almost nothing is running\", and that was wrong. I've now checked.\n\n**What AriPC shows at 21:21:**\n- **Load:** 2.6, so it is low.\n- **Agent processes:** 8 `claude` processes are still alive. That is far fewer than the 18 users and 9 claude processes I saw before, but it is not nothing.\n- **Other load:** a QEMU virtual machine is using about 173% CPU, plus a Python process, headless Chrome, a Java process and a C# compiler. Some of that may "
+   "text": "I need to correct one line. I said load was low \"because almost nothing is running\", and that was wrong. I've now checked.\n\n**What WorkPC shows at 21:21:**\n- **Load:** 2.6, so it is low.\n- **Agent processes:** 8 `claude` processes are still alive. That is far fewer than the 18 users and 9 claude processes I saw before, but it is not nothing.\n- **Other load:** a QEMU virtual machine is using about 173% CPU, plus a Python process, headless Chrome, a Java process and a C# compiler. Some of that may "
   },
   {
    "id": 112450,

@@ -27,7 +27,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": "t7b81ce",
-   "text": "I checked the repo again, and the email is fine to send.\n\nThat line in the email is a request to your <family>, not a claim about status. It matches the project plan, PLAN.md line 366: \"The 6-in-1 `.fmp12` files as deployed, plus a recent backup set (anonymised or a test client).\"\n\nThe email I typed out above is the final version. Copy it from \"Subject:\" to \"Ari\"."
+   "text": "I checked the repo again, and the email is fine to send.\n\nThat line in the email is a request to your <family>, not a claim about status. It matches the project plan, PLAN.md line 366: \"The 6-in-1 `.fmp12` files as deployed, plus a recent backup set (anonymised or a test client).\"\n\nThe email I typed out above is the final version. Copy it from \"Subject:\" to \"Alex\"."
   },
   {
    "id": 75595,
@@ -81,7 +81,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 75614,

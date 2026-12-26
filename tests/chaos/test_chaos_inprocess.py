@@ -1,4 +1,4 @@
-"""Chaos scenarios against a local brain + app backend (tests/chaos/harness.py). Each test asserts what Ari would see:
+"""Chaos scenarios against a local brain + app backend (tests/chaos/harness.py). Each test asserts what Alex would see:
 an acknowledgement within 5 s, Stop works, nothing context-free leaks into chat, state recovers by itself.
 Run: .venv/bin/python -m pytest -q tests/chaos/test_chaos_inprocess.py"""
 import asyncio
@@ -28,7 +28,7 @@ def ack_after(sse, t0):
 
 
 def test_flood_of_worker_events_and_proactive_ticks_while_ari_writes(model):
-    """200 worker events + 50 proactive ticks in flight; Ari sends 5 messages. Each gets an ack < 5 s, all are
+    """200 worker events + 50 proactive ticks in flight; Alex sends 5 messages. Each gets an ack < 5 s, all are
     answered (batched), the background turns don't block or leak."""
     model.delay = 0.02
 
@@ -39,21 +39,21 @@ def test_flood_of_worker_events_and_proactive_ticks_while_ari_writes(model):
             await asyncio.sleep(0.05)
             t0s = []
             for i in range(5):
-                st, t0 = await h.post(srv.port, f"ari message {i}")
+                st, t0 = await h.post(srv.port, f"alex message {i}")
                 assert st == 202
                 t0s.append(t0)
                 await asyncio.sleep(0.02)
             assert await sse.wait(lambda: len(sse.acks()) >= 5, ACK_S)
             first_ack = min(t for t, _ in sse.acks()) - t0s[0]
             assert first_ack < ACK_S
-            assert await sse.wait(lambda: "ari message 4" in sse.chat_text() and
+            assert await sse.wait(lambda: "alex message 4" in sse.chat_text() and
                                   any("reply to" in str(e.get("data")) for _, e in sse.events), 20)
             await asyncio.wait_for(asyncio.gather(*bg), 30)
             assert h.LEAK not in sse.chat_text()
             return first_ack
     first = h.run(go())
     owner = [c for c in model.calls if not c["where"].startswith("background")]
-    assert owner, "Ari's messages were never read"
+    assert owner, "Alex's messages were never read"
     assert first < ACK_S
 
 
@@ -118,8 +118,8 @@ def test_network_drop_mid_turn_reconnect_replays_the_reply(model):
 
 
 def test_ack_survives_a_network_blip(model):
-    """The link drops right as Ari sends: the ack must still be visible after the app reconnects (it was a
-    live-only event: lost on any reconnect, so Ari saw nothing for a whole long turn)."""
+    """The link drops right as Alex sends: the ack must still be visible after the app reconnects (it was a
+    live-only event: lost on any reconnect, so Alex saw nothing for a whole long turn)."""
     model.mode = "block"
 
     async def go():
@@ -137,7 +137,7 @@ def test_ack_survives_a_network_blip(model):
 
 
 def test_twenty_fake_workers_flood_the_worker_api(model):
-    """20 workers each post 25 notes through the worker API at once while Ari writes: the API stays responsive."""
+    """20 workers each post 25 notes through the worker API at once while Alex writes: the API stays responsive."""
     import aiohttp
 
     async def go():
@@ -177,7 +177,7 @@ def test_slow_reader_is_dropped_not_waited_on_and_memory_stays_bounded(model):
 
 def test_expired_token_closes_open_streams(model):
     """The app token is rotated/expired: new requests get 401 and an already open stream is closed too (it kept
-    streaming Ari's chat to whoever held the old token)."""
+    streaming Alex's chat to whoever held the old token)."""
     async def go():
         async with h.Server() as srv:
             sse = h.Sse(srv.port, reconnect=False)
@@ -215,7 +215,7 @@ REAL_DISPATCH = brain_mod.Brain._dispatch_turn
 
 
 def test_expired_login_says_what_to_do(model, monkeypatch):
-    """Both the subscription and the API refuse the login: Ari gets the ack, then a reply that says the login
+    """Both the subscription and the API refuse the login: Alex gets the ack, then a reply that says the login
     expired and how to fix it (before: "Something went wrong on my side: RuntimeError: Error code: 401 ...")."""
     _real_dispatch(monkeypatch)
 

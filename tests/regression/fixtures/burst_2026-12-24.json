@@ -9,7 +9,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Archived **jobrythm-inbox** (answered: Archive it by marking jobrythm-inbox done. Its agent has reported \"already done and retired\" three times with nothing changed, so the work is finished and #80/#144 call for retiring it. Ari already ga). Write in its thread to reopen it."
+   "text": "Archived **jobrythm-inbox** (answered: Archive it by marking jobrythm-inbox done. Its agent has reported \"already done and retired\" three times with nothing changed, so the work is finished and #80/#144 call for retiring it. Alex already ga). Write in its thread to reopen it."
   },
   {
    "id": 113807,
@@ -18,7 +18,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Archived **lapboard** (answered: Archive it by marking lapboard done. The project is shipped (v0.18.1, then v0.19.3 with sim racing) and was already archived under #141. Ari twice told us to retire the lapboard planner, and it gets r). Write in its thread to reopen it."
+   "text": "Archived **tabletop** (answered: Archive it by marking tabletop done. The project is shipped (v0.18.1, then v0.19.3 with sim racing) and was already archived under #141. Alex twice told us to retire the tabletop planner, and it gets r). Write in its thread to reopen it."
   },
   {
    "id": 113818,
@@ -36,7 +36,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Grace Proxmox, Nginx Proxy Manager, source.nullsect0r.dev and aricummings.com all return 200 from here. I don't know why they were down.\n\nThree agents are running, and I only started one of them. The Aetheris builder is on its 13th step. It's now checking how a cancelled turn kills its ssh and subprocess calls, which is the hard-kill Stop. It hasn't reported a subagent count. The other two are the lapboard-simracing builder and the jobrythm planner. The jobrythm planner is marking its open items"
+   "text": "Nodeb Proxmox, Nginx Proxy Manager, source.example.org and example.com all return 200 from here. I don't know why they were down.\n\nThree agents are running, and I only started one of them. The Aetheris builder is on its 13th step. It's now checking how a cancelled turn kills its ssh and subprocess calls, which is the hard-kill Stop. It hasn't reported a subagent count. The other two are the tabletop-simracing builder and the jobrythm planner. The jobrythm planner is marking its open items"
   },
   {
    "id": 113824,
@@ -45,7 +45,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 113827,
@@ -108,7 +108,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Archived **lapboard-simracing**. Write in its thread to reopen it."
+   "text": "Archived **tabletop-simracing**. Write in its thread to reopen it."
   },
   {
    "id": 113886,
@@ -180,7 +180,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Archived **lapboard**. Write in its thread to reopen it."
+   "text": "Archived **tabletop**. Write in its thread to reopen it."
   },
   {
    "id": 113915,
@@ -189,7 +189,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": "tdc92fe",
-   "text": "Only the Aetheris builder is running. I checked the live worker list, and every other agent is suspended with no process.\n\nHere is what I did:\n- **Stopped:** lapboard-simracing, jobrythm and the share planner. They were the only other running agents. redwagon and the five USB stick and Lackner agents were already stopped.\n- **Archived:** I marked 11 projects done, which archives them: redwagon, jobrythm, lapboard-simracing, share, soc2-tenancy, usb-stick, ironkey, edex-os, sixinone-docker, lackn"
+   "text": "Only the Aetheris builder is running. I checked the live worker list, and every other agent is suspended with no process.\n\nHere is what I did:\n- **Stopped:** tabletop-simracing, jobrythm and the share planner. They were the only other running agents. redwagon and the five USB stick and Lackner agents were already stopped.\n- **Archived:** I marked 11 projects done, which archives them: redwagon, jobrythm, tabletop-simracing, share, soc2-tenancy, usb-stick, ironkey, edex-os, sixinone-docker, lackn"
   },
   {
    "id": 113916,
@@ -234,7 +234,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 113923,
@@ -261,7 +261,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: proactive loop tick, not a message from Ari. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
+   "text": "(system: proactive loop tick, not a message from Alex. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
   },
   {
    "id": 113938,
@@ -288,7 +288,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Only the Aetheris builder is running, and I just checked the live list. It's on step 39 and reading the control components in the app's UI code, ahead of moving the Stop buttons. The audit's \"resumed\" notes for jobrythm, redwagon, lapboard-simracing and share were from before I stopped them. Those four are suspended again with no process.\n\nThe audit dropped five promises that went unactioned after three reminders. They were the <family>/Lackner groups fix, the Agent SDK migration, per-agent host"
+   "text": "Only the Aetheris builder is running, and I just checked the live list. It's on step 39 and reading the control components in the app's UI code, ahead of moving the Stop buttons. The audit's \"resumed\" notes for jobrythm, redwagon, tabletop-simracing and share were from before I stopped them. Those four are suspended again with no process.\n\nThe audit dropped five promises that went unactioned after three reminders. They were the <family>/Lackner groups fix, the Agent SDK migration, per-agent host"
   },
   {
    "id": 113968,
@@ -297,7 +297,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 113969,
@@ -333,7 +333,7 @@
    "kind": "message",
    "role": "user",
    "turn": null,
-   "text": "I'm still seeingn - INISOnline\n- Ghostkit\n- Enclave\n- eDEX-Link\n- Slate Rain\n- eDEX-DE\n- Ari Cummings site\n- Aetheris app\n- CEI\n- Red Wagon Rentals\n- something called Lackner LGI Room, which I don't know why that exists\nBut archive all of those. Also, <family> Room"
+   "text": "I'm still seeingn - INISOnline\n- Ghostkit\n- Vaulthost\n- eDEX-Link\n- Moss Harbor\n- eDEX-DE\n- Alex Smith site\n- Aetheris app\n- CEI\n- Red Wagon Rentals\n- something called Lackner LGI Room, which I don't know why that exists\nBut archive all of those. Also, <family> Room"
   },
   {
    "id": 114050,
@@ -369,7 +369,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Archived **enclave-messenger**. Write in its thread to reopen it."
+   "text": "Archived **vaulthost-messenger**. Write in its thread to reopen it."
   },
   {
    "id": 114077,
@@ -387,7 +387,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Archived **Slate Rain**. Write in its thread to reopen it."
+   "text": "Archived **Moss Harbor**. Write in its thread to reopen it."
   },
   {
    "id": 114082,
@@ -423,7 +423,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "Archived **aricummings-site**. Write in its thread to reopen it."
+   "text": "Archived **example-site**. Write in its thread to reopen it."
   },
   {
    "id": 114093,
@@ -450,7 +450,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": "t344c9b",
-   "text": "I've archived all eleven, and every one returned \"marked done\".\n\n- INIS Online\n- Ghost Kit\n- Enclave\n- eDEX Link (the project key is edex-launcher)\n- Slate Rain\n- eDEX-DE\n- Aetheris app\n- CEI\n- the Ari Cummings site\n- Lackner LGI Room\n- <family> Room\n\nI don't know what \"Lackner LGI Room\" is. I guessed the project keys for it, the site, the <family> room and CEI, and the tool accepted them. I haven't looked at the app list to confirm those four match your entries, so check that they're gone.\n\nI'v"
+   "text": "I've archived all eleven, and every one returned \"marked done\".\n\n- INIS Online\n- Ghost Kit\n- Vaulthost\n- eDEX Link (the project key is edex-launcher)\n- Moss Harbor\n- eDEX-DE\n- Aetheris app\n- CEI\n- the Alex Smith site\n- Lackner LGI Room\n- <family> Room\n\nI don't know what \"Lackner LGI Room\" is. I guessed the project keys for it, the site, the <family> room and CEI, and the tool accepted them. I haven't looked at the app list to confirm those four match your entries, so check that they're gone.\n\nI'v"
   },
   {
    "id": 114105,
@@ -549,7 +549,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 114260,
@@ -594,7 +594,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "The Aetheris builder has your order, and the send was verified. It reports that the hard-kill Stop is built and its 9 tests pass. The deploy script's test check still has to pass before it can ship. That's the agent's own word, and I haven't seen it deployed or tried it myself. It hasn't yet said what, if anything, was capping its subagents, or how many it has running.\n\nEarlier I saw 7 subagent calls in its log, and I'm treating that as the only real count until it replies.\n\nThe enclave-messenge"
+   "text": "The Aetheris builder has your order, and the send was verified. It reports that the hard-kill Stop is built and its 9 tests pass. The deploy script's test check still has to pass before it can ship. That's the agent's own word, and I haven't seen it deployed or tried it myself. It hasn't yet said what, if anything, was capping its subagents, or how many it has running.\n\nEarlier I saw 7 subagent calls in its log, and I'm treating that as the only real count until it replies.\n\nThe vaulthost-messenge"
   }
  ]
 }

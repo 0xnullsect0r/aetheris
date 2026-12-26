@@ -76,7 +76,7 @@ def replies(sse, text):
 
 
 def test_sigkill_mid_turn_the_message_is_answered_after_restart(procs):
-    """The brain process dies (SIGKILL/OOM-kill) while answering Ari. Before: the app message was lost for good
+    """The brain process dies (SIGKILL/OOM-kill) while answering Alex. Before: the app message was lost for good
     (only Discord messages were recovered). Now the next process answers it by itself."""
     port = free_port()
 
@@ -138,7 +138,7 @@ def test_sigstop_freeze_then_thaw(procs):
 
 
 def test_memory_pressure_big_messages_under_a_cap(procs):
-    """Under a 1.5 GB address-space cap Ari sends 30 near-limit messages (100 kB each): the backend refuses
+    """Under a 1.5 GB address-space cap Alex sends 30 near-limit messages (100 kB each): the backend refuses
     nothing it shouldn't, stays up, and answers."""
     port = free_port()
 

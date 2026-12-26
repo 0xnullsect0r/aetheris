@@ -9,7 +9,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 190362,
@@ -36,7 +36,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 190369,
@@ -72,7 +72,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "I got that wrong. SOC 2 is running, not idle, and the other three <family> projects are running too. The list I just pulled shows:\n\n- **Running:** eDEX-OS, SOC 2, Red Wagon, 6-in-1 and Lackner boot. That also corrects my earlier line that I hadn't confirmed Red Wagon and 6-in-1.\n- **Idle:** the Aetheris builder, IronKey and passive-income.\n- **Suspended (no process, resumes on a message):** USB stick, CEI, the Aetheris app, the aricummings.com site, Share, Lapboard, Ghost Kit, Minecraft BSL, Min"
+   "text": "I got that wrong. SOC 2 is running, not idle, and the other three <family> projects are running too. The list I just pulled shows:\n\n- **Running:** eDEX-OS, SOC 2, Red Wagon, 6-in-1 and Lackner boot. That also corrects my earlier line that I hadn't confirmed Red Wagon and 6-in-1.\n- **Idle:** the Aetheris builder, IronKey and passive-income.\n- **Suspended (no process, resumes on a message):** USB stick, CEI, the Aetheris app, the example.com site, Share, Tabletop, Ghost Kit, Minecraft BSL, Min"
   },
   {
    "id": 190398,
@@ -81,7 +81,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: proactive loop tick, not a message from Ari. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
+   "text": "(system: proactive loop tick, not a message from Alex. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
   },
   {
    "id": 190399,
@@ -99,7 +99,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+   "text": "(system: worker events, not a message from Alex. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Alex gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
   },
   {
    "id": 190531,
@@ -117,7 +117,7 @@
    "kind": "message",
    "role": "assistant",
    "turn": null,
-   "text": "The SOC 2 agent for <family> has done what it can and is waiting on you. By its report, the rest depends on your decisions about hosting, the Anthropic plan and GitHub. The audit text was cut off, so I don't have the exact wording of its question. I'd settle hosting first, since it blocks the other two.\n\nI also resumed the Aetheris app, the aricummings.com site and CEI. All three sends are verified: each process is alive."
+   "text": "The SOC 2 agent for <family> has done what it can and is waiting on you. By its report, the rest depends on your decisions about hosting, the Anthropic plan and GitHub. The audit text was cut off, so I don't have the exact wording of its question. I'd settle hosting first, since it blocks the other two.\n\nI also resumed the Aetheris app, the example.com site and CEI. All three sends are verified: each process is alive."
   },
   {
    "id": 190533,
@@ -239,7 +239,7 @@
    "kind": "message",
    "role": "user",
    "turn": null,
-   "text": "I'm seeing that all the agents just crashed or something? the ones that were running all suddenly stopped, and even before that jobryuthm, edex launcher, edex, de, slate rain, minecraft-server, minecraft-bsl, ghost-kit, aricummings-site, aetheris-app, and edex-os were all idle. Why is this, they are still idle. If its because we don't have enough compute or hard drive bandwidth or whatever then fine, just run them in order of importance, but otherwise theey should be on"
+   "text": "I'm seeing that all the agents just crashed or something? the ones that were running all suddenly stopped, and even before that jobryuthm, edex launcher, edex, de, moss-harbor, minecraft-server, minecraft-bsl, ghost-kit, example-site, aetheris-app, and edex-os were all idle. Why is this, they are still idle. If its because we don't have enough compute or hard drive bandwidth or whatever then fine, just run them in order of importance, but otherwise theey should be on"
   },
   {
    "id": 190758,
@@ -262,7 +262,7 @@
    "ts": 1798276692.6677837,
    "at": "2026-12-26T01:18:12-08:00",
    "kind": "notice",
-   "text": "Stopped 5 agents. Stopped 0 processes in 2 agent units on AriPC; 0 left. The standby: none running. The Proxmox server: none running."
+   "text": "Stopped 5 agents. Stopped 0 processes in 2 agent units on WorkPC; 0 left. The standby: none running. The Proxmox server: none running."
   },
   {
    "id": 190837,
@@ -276,7 +276,7 @@
    "ts": 1798276721.4377792,
    "at": "2026-12-26T01:18:41-08:00",
    "kind": "notice",
-   "text": "Stopped 1 agent. Stopped 0 processes in 2 agent units on AriPC; 0 left. The standby: none running. The Proxmox server: none running."
+   "text": "Stopped 1 agent. Stopped 0 processes in 2 agent units on WorkPC; 0 left. The standby: none running. The Proxmox server: none running."
   },
   {
    "id": 190853,

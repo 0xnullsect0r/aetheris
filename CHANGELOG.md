@@ -22,7 +22,7 @@ Every commit on `main` is a build: version `<major.minor from pyproject.toml>.<c
 - **0.4.200** `0aefec0` Event loop: the thread list no longer pins the brain at 100% CPU
 - **0.4.199** `00b005c` HANDOFF-workers.md: what killed the brain, why agents looked dead, every state flip with log evidence
 - **0.4.198** `c44057b` Workers survive brain restarts cleanly; resume policy (focus mode, paused, per-project backoff, cap, waves)
-- **0.4.197** `89dd06a` Control watchdog: restart-loop backoff (each restart in 30 min doubles grace and failures needed; after 3 it only reports)
+- **0.4.197** `89dd06a` Control watchdog: restart-loop backoff (each restart in 30 min doubles nodeb and failures needed; after 3 it only reports)
 - **0.4.196** `2d396eb` App thread list no longer freezes the brain: one workers snapshot per answer, alias map cached, (thread, ts) index
 - **0.4.195** `5368752` HANDOFF-ops.md (measurements, fixes, deploy checklist); integrate-five.sh moves TMPDIR off a full /tmp only when needed
 - **0.4.194** `e361d22` vm-memory.sh: journald caps (1 GB disk, 128 MB runtime, per-service rate limit)
@@ -54,7 +54,7 @@ Every commit on `main` is a build: version `<major.minor from pyproject.toml>.<c
 - **0.4.171** `4526a1a` Guests: guest_notify is stored (the web's since-resume covers a push missed while reconnecting; never a chat message); no person push for their own AI's exchange, and the push points at the reply's own event; token names follow the sign rules and always read as an AI; previews and last events pick by time, not id (migrated rows)
 - **0.4.170** `ff7a02f` Aborting a remote command kills its whole process group on Debian/Ubuntu hosts too: dash rejects 'kill -KILL -- -PGID', so use 'kill -KILL -PGID' plus 'pkill -g' (CI on Ubuntu caught it)
 - **0.4.169** `e533587` Agent turns in the app: turn_start only once the agent really runs (input still shown at once); a failed or stopped start closes the turn; a hard kill with no reader and a reattach that finds the host's turn closed close the app's open turn (stale 'working' badges)
-- **0.4.168** `d09f896` Audit: only the owner can archive a project (a triage 'archive it' leaves it waiting and tells the owner once); answered questions are delivered before the closing check, so no second 'what next?' in the same tick; archiving cancels a project's pending questions and closes their cards, reminders skip archived projects; 'waiting on Ari' alerts only for something the owner hasn't been told
+- **0.4.168** `d09f896` Audit: only the owner can archive a project (a triage 'archive it' leaves it waiting and tells the owner once); answered questions are delivered before the closing check, so no second 'what next?' in the same tick; archiving cancels a project's pending questions and closes their cards, reminders skip archived projects; 'waiting on Alex' alerts only for something the owner hasn't been told
 - **0.4.167** `1236652` migrate_rooms_to_threads: --include-archived for rooms the owner deleted in the app before the migration existed (their guests, tokens and history are migrated too)
 - **0.4.166** `85d7da2` Guests talk to agents in each agent's own thread: shared rooms and groups removed
 - **0.4.165** `add5195` Workers on the Agent SDK run inside the detached runtime (agent_runner owns the SDK client, same stream-json protocol, reattach, interrupt keeps the process, hard kill); per-project workers.backend_overrides for a canary; fallback to the CLI with an audit row

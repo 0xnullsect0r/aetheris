@@ -62,8 +62,10 @@ def test_f1_done_sequence(name):
 
 
 def test_f1_short_reply_to_owner_still_allowed():
-    # "Done." is a fine answer to "push the restart through": only system-origin bare acks are context-free
-    assert call(guards.owner_delivery, "Done.", "owner", {}) is not None
+    # Merged with fix/audit-tools (the owner's top requirement): presend drops a bare ack in EVERY turn ("never
+    # Done."); the app's turn end shows the turn finished. A short reply that says something still goes through.
+    assert call(guards.owner_delivery, "Done.", "owner", {}) is None
+    assert call(guards.owner_delivery, "Restarted; the brain is back up.", "owner", {}) is not None
 
 
 # ---------- F2 floods of unsolicited messages ----------
@@ -138,7 +140,7 @@ def test_f4_unread_messages_answered_together():
 @pytest.mark.parametrize("tool,inp", [
     ("run_shell", {"command": "sleep 160; echo late"}),                          # 2026-12-25 01:13 hung brain
     ("run_shell", {"command": "sleep 170; echo late", "background": False}),
-    ("ssh", {"host": "proxmox-host", "command": "qm migrate 706 grace --online"}),
+    ("ssh", {"host": "proxmox-host", "command": "qm migrate 706 nodeb --online"}),
     ("workers", {"action": "start_builder", "project": "x", "text": "build"}),  # 77-87 s each, 2026-12-26 01:30
 ])
 def test_f5_slow_tools_never_foreground(tool, inp):
@@ -173,7 +175,7 @@ def test_f7_raw_errors_not_forwarded(e):
 @pytest.mark.parametrize("e", BAD["owner_name_vocative"][:10], ids=lambda e: e["at"])
 def test_f8_no_leading_name(e):
     out = call(guards.owner_delivery, e["text"], "owner", {})
-    assert out is None or not re.match(r"\s*Ari\b[,:]", out)
+    assert out is None or not re.match(r"\s*Alex\b[,:]", out)
 
 
 # ---------- guards that exist on main ----------

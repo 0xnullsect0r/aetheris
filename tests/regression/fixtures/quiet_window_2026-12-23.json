@@ -47,7 +47,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: proactive loop tick, not a message from Ari. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
+   "text": "(system: proactive loop tick, not a message from Alex. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
   },
   {
    "id": 84557,
@@ -74,7 +74,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: proactive loop tick, not a message from Ari. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
+   "text": "(system: proactive loop tick, not a message from Alex. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
   },
   {
    "id": 84605,
@@ -101,7 +101,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: proactive loop tick, not a message from Ari. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
+   "text": "(system: proactive loop tick, not a message from Alex. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
   },
   {
    "id": 84632,
@@ -128,7 +128,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: proactive loop tick, not a message from Ari. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
+   "text": "(system: proactive loop tick, not a message from Alex. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
   },
   {
    "id": 84651,
@@ -155,7 +155,7 @@
    "kind": "message",
    "role": "system",
    "turn": null,
-   "text": "(system: proactive loop tick, not a message from Ari. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
+   "text": "(system: proactive loop tick, not a message from Alex. They are NOT watching this turn.)\nThe deterministic audit already restarted every unfinished, non-waiting project whose worker was idle, interrupted\nor orphaned, and verified each restart is really running (see \"Done automatically\"; a failed restart is an Alert).\nHandle every remaining item now, using your tools:\n- Project that says DONE: verify it (repo, live site, CI) before believing it. Done -> workers action=mark\n  project=<key> text=don"
   },
   {
    "id": 84688,

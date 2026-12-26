@@ -63,8 +63,8 @@ BRAIN_STOP_AGENTS_TIMEOUT = 3.0
 SWEEP_TIMEOUT = 4.5                # the app waits ~8 s in all: past this the sweep finishes in the background
 RESTART_COOLDOWN = 30.0
 HOLD_DB_BUDGET = 8.0               # the hold's DB write (a busy brain can hold SQLite's write lock for seconds)
-# remote kills over ssh: a fresh login VM -> AriPC over the Tailscale DERP relay (no direct path) measured 4-6 s
-# (AriPC -> VM 10-20 s) on 2026-12-26, so the old 3 s connect / 4 s budget failed every time. The control service
+# remote kills over ssh: a fresh login VM -> WorkPC over the Tailscale DERP relay (no direct path) measured 4-6 s
+# (WorkPC -> VM 10-20 s) on 2026-12-26, so the old 3 s connect / 4 s budget failed every time. The control service
 # can't share the brain's ControlMaster (it dies with the brain's cgroup on a hard restart).
 REMOTE_CONNECT = 10
 REMOTE_TIMEOUT = 15.0
