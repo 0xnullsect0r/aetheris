@@ -1,0 +1,96 @@
+{
+ "name": "hello_not_responding_2026-12-24",
+ "why": "Owner: \"What's the risk of starting up agents again\" then \"hello?\" \"why are you not resopnding\" \"it says you're stalled\" -- 6+ minutes silence.",
+ "events": [
+  {
+   "id": 112436,
+   "ts": 1798176066.965947,
+   "at": "2026-12-24T21:21:06-08:00",
+   "kind": "message",
+   "role": "user",
+   "turn": null,
+   "text": "What's the risk of starting up agents again"
+  },
+  {
+   "id": 112437,
+   "ts": 1798176066.9672346,
+   "at": "2026-12-24T21:21:06-08:00",
+   "kind": "turn_start",
+   "turn": "ta55276",
+   "status": null,
+   "seconds": null
+  },
+  {
+   "id": 112449,
+   "ts": 1798176122.4126754,
+   "at": "2026-12-24T21:22:02-08:00",
+   "kind": "message",
+   "role": "assistant",
+   "turn": "ta55276",
+   "text": "I need to correct one line. I said load was low \"because almost nothing is running\", and that was wrong. I've now checked.\n\n**What AriPC shows at 21:21:**\n- **Load:** 2.6, so it is low.\n- **Agent processes:** 8 `claude` processes are still alive. That is far fewer than the 18 users and 9 claude processes I saw before, but it is not nothing.\n- **Other load:** a QEMU virtual machine is using about 173% CPU, plus a Python process, headless Chrome, a Java process and a C# compiler. Some of that may "
+  },
+  {
+   "id": 112450,
+   "ts": 1798176122.4129202,
+   "at": "2026-12-24T21:22:02-08:00",
+   "kind": "turn_end",
+   "turn": "ta55276",
+   "status": "done",
+   "seconds": 55.45
+  },
+  {
+   "id": 112451,
+   "ts": 1798176205.3923993,
+   "at": "2026-12-24T21:23:25-08:00",
+   "kind": "message",
+   "role": "user",
+   "turn": null,
+   "text": "Order everything by order of importance and start a reasonable number of them.\n\nI also want everything, especially the ones for my USB stick. IronKey, eDEX-OS, OS, Link, and just everything that has to do with anything that's going to go on my USB stick, I want that prioritized as well. Get that all onto my USB stick. Tell me when that's done so I can unplug it.\n\nOther than that, just order things by order of importance and start a reasonable number of ones after the ones that I already said, in"
+  },
+  {
+   "id": 112452,
+   "ts": 1798176205.393992,
+   "at": "2026-12-24T21:23:25-08:00",
+   "kind": "turn_start",
+   "turn": "t9d8330",
+   "status": null,
+   "seconds": null
+  },
+  {
+   "id": 112453,
+   "ts": 1798176333.9247098,
+   "at": "2026-12-24T21:25:33-08:00",
+   "kind": "message",
+   "role": "user",
+   "turn": null,
+   "text": "Order everything by order of importance and start a reasonable number of them.\n\nI also want everything, especially the ones for my USB stick. IronKey, eDEX-OS, OS, Link, and just everything that has to do with anything that's going to go on my USB stick, I want that prioritized as well. Get that all onto my USB stick. Tell me when that's done so I can unplug it.\n\nOther than that, just order things by order of importance and start a reasonable number of ones after the ones that I already said, in"
+  },
+  {
+   "id": 112461,
+   "ts": 1798176421.8308446,
+   "at": "2026-12-24T21:27:01-08:00",
+   "kind": "message",
+   "role": "user",
+   "turn": null,
+   "text": "hello?"
+  },
+  {
+   "id": 112462,
+   "ts": 1798176425.4813159,
+   "at": "2026-12-24T21:27:05-08:00",
+   "kind": "message",
+   "role": "user",
+   "turn": null,
+   "text": "why are you not resopnding"
+  },
+  {
+   "id": 112463,
+   "ts": 1798176429.862226,
+   "at": "2026-12-24T21:27:09-08:00",
+   "kind": "message",
+   "role": "user",
+   "turn": null,
+   "text": "it says you're stalled"
+  }
+ ]
+}
