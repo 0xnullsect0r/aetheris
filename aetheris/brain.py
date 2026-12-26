@@ -97,7 +97,8 @@ here what which who whom been being has had does did doing about very really ful
 
 
 def claim_subjects(claim: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9][a-z0-9_.-]{3,}", (claim or "").lower()) if w not in _CLAIM_STOP}
+    words = (w.rstrip("._-") for w in re.findall(r"[a-z0-9][a-z0-9_.-]{3,}", (claim or "").lower()))
+    return {w for w in words if len(w) >= 4 and w not in _CLAIM_STOP}   # "deployed." is "deployed"
 
 
 def unsupported_claim(text: str, evidence: list[str]) -> str | None:
