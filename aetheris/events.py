@@ -1,5 +1,5 @@
 """Plain-language events to the owner as they happen: an agent exited unexpectedly, a link dropped and was
-re-attached, a host failed over or back, agents found stalled or cut off by a restart (stall_report). Batched (events.batch_seconds) into one app message, capped per hour,
+re-attached, a host failed over or back, agents found stalled or cut off by a restart (stall_report). Batched (events.batch_seconds) into one notice in the app's activity feed (never a chat message), capped per hour,
 held while the owner is waiting for a reply (their messages come first), and still sent while on hold
 (hold.allow_events): those are exactly the things the owner wants to see.
 """
@@ -141,9 +141,10 @@ def flush() -> str:
     if len(lines) > 8:
         lines = lines[:6] + [f"…and {len(lines) - 6} more (the full list is in the audit log)"]
     text = lines[0] if len(lines) == 1 else "What just happened:\n" + "\n".join(f"• {x}" for x in lines)
-    from . import app_hub
+    from . import hygiene
     urgency = "urgent" if any(e.get("urgency") == "urgent" for e in batch) else "normal"
-    app_hub.emit("main", "message", {"role": "assistant", "text": text, "source": "events", "urgency": urgency})
+    # system notices (exited, re-attached, stuck, failed over): the app's activity feed, never a chat message
+    hygiene.activity(text, "warn" if urgency == "urgent" else "info", urgency, kind="events")
     _sent.append(now)
     return text
 

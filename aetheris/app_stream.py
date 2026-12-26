@@ -186,12 +186,14 @@ class BrainTurn:
             if d.type == "thinking_delta":
                 emit(self.thread, "thinking_delta", {"block": self.base + ev.index, "text": d.thinking}, self.turn)
             elif d.type == "text_delta":
+                if self.background:   # a background draft never streams into the chat (aetheris.hygiene)
+                    return
                 out = self._gate.feed(self.base + ev.index, d.text)
                 if out:
                     emit(self.thread, "text_delta", {"block": self.base + ev.index, "text": out}, self.turn)
         elif t == "content_block_stop":
             rest = self._gate.stop(self.base + getattr(ev, "index", 0))
-            if rest:
+            if rest and not self.background:
                 emit(self.thread, "text_delta", {"block": self.base + getattr(ev, "index", 0), "text": rest},
                      self.turn)
             t0 = self._think_t0.pop(getattr(ev, "index", -1), None)
@@ -262,8 +264,8 @@ def brain_input(key: str, text: str, where: str) -> str | None:
     thread = thread_for_key(key)
     if not thread:
         return None
-    if where.startswith("background"):
-        emit(thread, "message", {"role": "system", "text": text, "source": "events"})
+    if where.startswith("background"):   # a background turn's input: the activity feed, not the chat
+        emit(thread, "notice", {"text": text, "level": "info", "source": "activity", "kind": "background_turn"})
     elif o not in ("app", "silent"):
         emit(thread, "message", {"role": "user", "text": text, "source": o or "discord"})
     return thread

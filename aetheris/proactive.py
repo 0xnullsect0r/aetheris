@@ -389,8 +389,8 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
 
 
 def tell_archived(key: str, note: str, by: str) -> bool:
-    """One message to the owner in the app's main thread (pushed to the phone): which project was archived and on
-    what evidence. -> True if the app took it (that counts as told)."""
+    """One notice in the app's activity feed (not a chat message): which project was archived and on what
+    evidence. -> True if the app took it (that counts as told)."""
     from . import app_hub
     if not app_hub.enabled():
         return False
@@ -402,10 +402,9 @@ def tell_archived(key: str, note: str, by: str) -> bool:
     why = note.replace("limbo rule: done verified", "the check passed").strip(" ()") if note else ""
     text = (f"Archived **{threads.title(key)}**" + (f" ({'the audit: ' if by == 'rule' else ''}{why})" if why else "")
             + ". Write in its thread to reopen it.")
-    try:
-        app_hub.emit("main", "message", {"role": "assistant", "text": text, "source": "aetheris"})
-    except Exception:
-        log.exception("telling the owner about %s failed", key)
+    from . import hygiene
+    if not hygiene.activity(text, kind="archived"):   # a system notice: the activity feed, never the chat
+        log.warning("telling the owner about %s failed", key)
         return False
     db.audit("aetheris", "archive_told", f"{key}: {text}"[:400])
     return True
@@ -1377,7 +1376,8 @@ async def tick(bot, use_llm: bool = True) -> Audit:
             if not judged and not note:
                 note = "brain step failed (main conversation error)"
             from . import app_stream as _as
-            if judged and out and not out.upper().startswith("NOTHING") and _as.stands_alone(out):
+            from . import hygiene
+            if judged and out and not hygiene.is_nothing(out) and _as.stands_alone(out):
                 digest = out   # never a failed turn's error text (live: 'budget spent' every 3 min)
     if judged:
         note_nags(a.nag_ids)
@@ -1400,7 +1400,7 @@ async def tick(bot, use_llm: bool = True) -> Audit:
     if digest:
         last = db.kv_get("proactive_last_digest", {}) or {}
         if last.get("text") != digest or time.time() - last.get("ts", 0) > DIGEST_REPEAT_S:
-            sent = await bot.deliver(digest, "normal") or []
+            sent = await bot.deliver_background(digest, "normal", "proactive loop") or []   # aetheris.hygiene
             ids = [str(getattr(m, "id", "")) for m in sent if getattr(m, "id", None)]
             to_app = any(getattr(m, "app_event", None) is not None or type(m).__name__ == "AppSent" for m in sent)
             if ids or to_app:  # a confirmed Discord message or app delivery counts as sent (else retried next tick)

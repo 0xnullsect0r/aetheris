@@ -147,7 +147,8 @@ def test_batched_into_one_main_message():
     asyncio.run(run())
     assert len(SENT) == 1
     thread, kind, data = SENT[0]
-    assert thread == "main" and kind == "message" and data["source"] == "events" and data["role"] == "assistant"
+    # system notices: the app's activity feed (a notice), never a chat message (aetheris.hygiene)
+    assert thread == "main" and kind == "notice" and data["source"] == "activity" and data["kind"] == "events"
     assert data["text"].startswith("What just happened:\n")
     assert data["text"].count("• ") == 3 and "web failed over" in data["text"]
     assert events._buf == []

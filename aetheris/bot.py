@@ -14,7 +14,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from . import api, app_hub, app_stream, availability as av, config, db, failover, host, jobs, llm, outgoing, prompts, relay, threads, voice
+from . import api, app_hub, app_stream, availability as av, config, db, failover, host, hygiene, jobs, llm, outgoing, prompts, relay, threads, voice
 from .community import CommunityWatcher
 from .guard import SendBlocked, install_guard, is_readonly_guild
 from . import voice_listen  # noqa: F401  (patches discord.py voice for DAVE receive)
@@ -1649,8 +1649,12 @@ class AetherisBot(discord.Client, Sink):
         if stale:
             lines = "\n".join(f"• {relay.sanitize(' '.join(e['text'].split()))[:600]}" for e in stale)
             top = max((av.URGENCIES.index(e["urgency"]) for e in stale if e["urgency"] in av.URGENCIES), default=1)
-            sent = await self.deliver(f"(Relayed without {NAME}'s brain, which could not run: agents' notes as "
-                                      f"logged, unedited)\n{lines}", av.URGENCIES[max(top, 1)])
+            # raw agent notes are system notices: the activity feed, never the chat
+            note = f"Relayed without {NAME}'s brain, which could not run (agents' notes as logged, unedited):\n{lines}"
+            sent = hygiene.activity(note, "warn", av.URGENCIES[max(top, 1)], kind="relay")
+            if not sent and not app_hub.enabled():   # no app: the audit channel is the activity feed
+                await self.audit_post(note)
+                sent = True
             if sent:
                 db.audit(NAME.lower(), "event_relayed", f"{len(stale)} queued event(s) relayed without the brain")
                 q = [e for e in q if e not in stale]
@@ -1687,17 +1691,43 @@ class AetherisBot(discord.Client, Sink):
         # it itself): only now does its card appear in the app
         for e in qs:
             api.show_question_card(e["qid"])
-        if not reply or reply.upper().startswith("NOTHING") or not app_stream.stands_alone(reply):
-            if reply and not reply.upper().startswith("NOTHING"):
-                db.audit(NAME.lower(), "reply_dropped", f"trivial background reply not posted: {reply[:200]}")
-            return
+        top = max((av.URGENCIES.index(e["urgency"]) for e in batch if e["urgency"] in av.URGENCIES), default=1)
         view = None
         if len(qs) == 1 and qs[0]["options"]:
             view = QuestionView(qs[0]["qid"], qs[0]["options"])
-        top = max((av.URGENCIES.index(e["urgency"]) for e in batch if e["urgency"] in av.URGENCIES), default=1)
-        sent = await self.deliver(reply, av.URGENCIES[top], view=view)
+        pending = [e for e in qs if (db.one("SELECT status FROM questions WHERE id=?", e["qid"]) or
+                                     {"status": ""})["status"] == "pending"]
+        sent = await self.deliver_background(reply, av.URGENCIES[top], "worker events", view=view,
+                                             question=bool(pending))
         if len(qs) == 1:
             self._remember_question_msgs(qs[0]["qid"], sent or [])
+
+    async def deliver_background(self, text: str, urgency: str = "normal", source: str = "background",
+                                 view=None, question: bool = False) -> list:
+        """What a background turn (worker events, the proactive loop, the welcome-back brief, a notify from one of
+        them) may post to the owner: only a decision/question or a finished result, standalone, one summary per
+        window (aetheris.hygiene). Everything else is dropped or held, audited. -> the sent messages."""
+        out = hygiene.gate(text, urgency, source, question)
+        if not out:
+            return []
+        sent = await self.deliver(out, urgency, view=view)
+        if sent:
+            hygiene.sent_now()
+        return sent or []
+
+    async def flush_held_summaries(self) -> None:
+        """Each tick: summaries held in the last window go out as one bundled message once it has passed."""
+        from . import hold
+        if av.route("normal") == "queue" or hold.active():
+            return
+        text = hygiene.take_due()
+        if not text:
+            return
+        sent = await self.deliver(text, "normal")
+        if sent:
+            hygiene.sent_now()
+        else:
+            hygiene.restore(text)
 
     def _remember_question_msgs(self, qid: str, msgs: list):
         m = db.kv_get("question_msgs", {}) or {}
@@ -2291,14 +2321,19 @@ class AetherisBot(discord.Client, Sink):
                 except Exception:
                     log.exception("welcome-back brief failed")
                 if brief and not brain.failed.get("main"):
-                    if app_stream.stands_alone(brief):
-                        await self.deliver(brief, av.URGENCIES[max(top, 1)])
+                    if not await self.deliver_background(brief, av.URGENCIES[max(top, 1)], "welcome-back"):
+                        # nothing in it needs the owner: the held events are kept as activity, not chat
+                        hygiene.activity("While you were away:\n" + lines, kind="welcome_back")
                     api.show_pending_cards()      # the questions held while the owner was away
                 else:  # only the main context speaks: keep them held and retry next tick
                     db.ex("UPDATE outbox SET delivered=0 WHERE id IN (%s)" % ",".join("?" * len(queued)),
                           *[r["id"] for r in queued])
         if not held and not inbox.owner_waiting():   # no reminders while on hold or while the owner waits on a reply
             await self.remind_questions()
+            try:
+                await self.flush_held_summaries()   # one bundled summary once the window has passed
+            except Exception:
+                log.exception("held summaries failed")
         await manager.suspend_idle(int(60 * float(config.get("workers.idle_suspend_minutes") or 30)))
         if time.time() - getattr(self, "_last_archive", 0) > 1800:
             self._last_archive = time.time()

@@ -195,5 +195,5 @@ def test_failed_brain_turn_is_never_a_digest_and_app_delivery_counts_as_sent():
     became the proactive digest, and an app delivery (no Discord id) never counted as sent, so it was retried."""
     import inspect
     src = inspect.getsource(proactive.tick)
-    assert "if judged and out and not out.upper().startswith(\"NOTHING\")" in src
+    assert "if judged and out and not hygiene.is_nothing(out)" in src
     assert "if ids or to_app:" in src
