@@ -492,7 +492,21 @@ def _wait(fn, t=10.0):
     return fn()
 
 
-@pytest.mark.skipif(not _user_systemd(), reason="needs a user systemd with busctl")
+def _lanes_capable() -> bool:
+    """A user systemd whose manager has the cpu and memory controllers delegated (lane slices need them). CI runners
+    often have a user systemd without delegation: the moves can't happen there."""
+    if not _user_systemd():
+        return False
+    uid = os.getuid()
+    f = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers")
+    try:
+        ctl = f.read_text().split()
+    except OSError:
+        return False
+    return "cpu" in ctl and "memory" in ctl
+
+
+@pytest.mark.skipif(not _lanes_capable(), reason="needs a user systemd with cpu+memory delegated (lane slices)")
 def test_real_shim_lane_move_queue_resume_bind_and_stop_all(tmp_path, monkeypatch):
     from aetheris import procscan
     import asyncio
