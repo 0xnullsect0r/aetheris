@@ -41,7 +41,7 @@ _pin_checkout()
 CONFIG = """
 assistant: {name: Aetheris}
 owner: {name: Alex, timezone: America/Los_Angeles}
-workers: {host_label: the workstation, backend: sdk}   # workers run only on the Agent SDK
+workers: {host_label: the workstation, backend: sdk, login_check: false}   # SDK only; login check off (tests opt in)
 discord: {bridged_channels: [4242]}
 ssh:
   enabled: true
