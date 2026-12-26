@@ -50,7 +50,7 @@ def test_unchecked_claim_sent_back_once_then_answer_from_tools():
     b._run_tool = tool
     b._load = lambda key: []
     b._save = lambda key, msgs: None
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     try:
         out = asyncio.run(b._turn("main", "is INIS running?", "Discord DM", None))
     finally:

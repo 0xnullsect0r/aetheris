@@ -44,7 +44,7 @@ def make_brain(script, log):
     sub_brain._client_factory = lambda options: FakeClient(options, script, log)
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     return b
 
 

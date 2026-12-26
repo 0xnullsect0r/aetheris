@@ -81,7 +81,7 @@ def run_turn(script, text="how many jobs are there?", key="t1", mode="subscripti
     sub_brain._client_factory = lambda options: FakeClient(options, script, log)
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     try:
         out = asyncio.run(b._dispatch_turn(key, text, "test", None, False, None))
     finally:
@@ -136,7 +136,7 @@ def test_no_fallback_when_disabled():
     sub_brain._client_factory = lambda o: FakeClient(o, [[ResultMessage("usage limit reached", is_error=True)]], log)
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     try:
         out = asyncio.run(b._dispatch_turn("k3", "hi", "test", None, False, None))
     finally:
@@ -161,7 +161,7 @@ def test_api_backend_never_touches_the_sdk():
         backend("api")
         b = B.Brain.__new__(B.Brain)
         B.Brain.__init__(b)
-        b.context_block = lambda where: "<context/>"
+        b.context_block = lambda where, *a, **k: "<context/>"
         b._load, b._save = (lambda key: []), (lambda key, m: None)
         asyncio.run(b._dispatch_turn("k4", "hi", "test", None, False, None))
     finally:
@@ -239,7 +239,7 @@ def test_app_owner_turn_gets_its_reply_and_turn_end():
     sub_brain._client_factory = lambda o: FakeClient(o, [[ResultMessage("Three agents have open tasks.")]], log)
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     b.__dict__.setdefault("app_turns", {})["main"] = em
     try:
         out = asyncio.run(b._dispatch_turn("main", "Status?", "Aetheris app", None, False, None))
@@ -258,7 +258,7 @@ def test_placeholder_final_is_no_reply_in_the_app():
                                                            ResultMessage("No response requested.")]], log)
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     b.__dict__.setdefault("app_turns", {})["k9"] = em
     try:
         asyncio.run(b._dispatch_turn("k9", "ok thanks", "Aetheris app", None, False, None))
@@ -292,7 +292,7 @@ def test_images_ride_on_the_subscription_as_content_blocks():
     sub_brain._client_factory = lambda options: ImgClient(options, script, log)
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     try:
         out = asyncio.run(b._dispatch_turn("k-img", "what is this?", "test", None, False, [meta["id"]]))
     finally:
@@ -365,7 +365,7 @@ def test_no_safe_mode_text_while_the_subscription_works_and_honest_when_it_fails
     sub_brain._client_factory, llm.create = Down, capped
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     b._load, b._save = (lambda key: []), (lambda key, m: None)
     try:
         out = asyncio.run(b._dispatch_turn("k-sm2", "hi", "test", None, False, None))
@@ -397,7 +397,7 @@ def test_a_lost_session_reruns_fresh_instead_of_failing_the_turn():
     sub_brain._client_factory = lambda options: Client(options, script, log)
     b = B.Brain.__new__(B.Brain)
     B.Brain.__init__(b)
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     try:
         out = asyncio.run(b._dispatch_turn("k-lost", "go ahead and restart", "test", None, False, None))
     finally:

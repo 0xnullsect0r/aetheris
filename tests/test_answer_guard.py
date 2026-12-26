@@ -57,7 +57,7 @@ def _turn(script, text):
     b._run_tool = tool
     b._load = lambda key: []
     b._save = lambda key, msgs: None
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, *a, **k: "<context/>"
     try:
         out = asyncio.run(b._turn("main", text, "Discord DM", None))
     finally:

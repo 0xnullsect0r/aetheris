@@ -23,7 +23,7 @@ import time
 import types
 from pathlib import Path
 
-from . import config, db
+from . import config, ctxmem, db
 
 log = logging.getLogger("aetheris.sub_brain")
 
@@ -251,7 +251,9 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         permission_mode="bypassPermissions", model=model,
         resume=sid, setting_sources=[], cwd=str(config.DATA / "sub-brain"),
         max_turns=int(config.get("models.max_tool_rounds") or 14) * 2, cli_path=_cli_wrapper())
-    prompt = brain.context_block(where) + "\n\n" + take_side_notes(brain, key, sk) + (text or "")
+    if not sid:   # a fresh session has seen no <context> yet: send the memories in full
+        ctxmem.reset(sk)
+    prompt = brain.context_block(where, text, session=sk) + "\n\n" + take_side_notes(brain, key, sk) + (text or "")
     if not sid:
         prompt = _seed(brain, key) + prompt
     first: str | list = prompt
@@ -365,13 +367,13 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         if "resume" in msg.lower() or "session" in msg.lower() or LOST_SESSION_RX.search(msg):
             _set_session(sk, None)   # a lost session: the next turn starts a fresh one (seeded from records)
         raise Unavailable(msg[:300])
+    final = B.tidy_reply(final)
     if key == "main" and not owner_turn and final and B.worker_echo(final):
         db.audit("aetheris", "dm_echo_blocked", f"{key}: reply repeats a worker (subscription)")
         final = ""
     # mirror the exchange into Aetheris's own history (transcripts, recall, API fallback context)
     msgs = brain._load(key)
-    msgs.append({"role": "user", "content": [{"type": "text", "text": brain.context_block(where)},
-                                             {"type": "text", "text": text or "(no text)"}]})
+    msgs.append({"role": "user", "content": [{"type": "text", "text": text or "(no text)"}]})
     msgs.append({"role": "assistant", "content": [{"type": "text", "text": final or "(no reply)"}]})
     brain._save(key, msgs)
     brain._last_text[sk] = "\n".join(sent | ({final} if final else set()))
@@ -387,7 +389,7 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         em.end("done", final)   # ended with no reply and no turn_end; nothing to say = no reply (not "Done.")
     if final and final in sent:
         return ""
-    return final or "Done."
+    return final   # nothing said = nothing sent (never a context-free "Done.")
 
 
 def _note_context(sk: str, msg) -> None:
@@ -434,6 +436,7 @@ async def precompact(key: str, timeout: float = 300) -> bool:
 
     async def go():
         async with _client_factory(opts) as client:
+            ctxmem.reset(key)   # the compacted session no longer holds the last full memories section
             await client.query("/compact")
             async for msg in client.receive_response():
                 if type(msg).__name__ == "ResultMessage" and getattr(msg, "session_id", None):

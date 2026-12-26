@@ -46,7 +46,7 @@ def test_render_and_possessive():
 def test_system_prompt_is_built_from_config():
     s = prompts.system_prompt()
     assert s.startswith("You are Aetheris Orchestrator, Alex's personal orchestrator agent (\"Aetheris\" for short)")
-    for rule in ("HARD RULE: never leave Alex waiting", "Proactive", "memory action=promise", "Memory lifetimes",
+    for rule in ("never leave them waiting in silence", "Proactive", "memory action=promise", "Memory lifetimes",
                  "One agent per repository", "Never paste secrets", "lapses after 72 hours"):
         assert rule in s, rule
     assert "web (web server)" in s                      # ssh hosts from config
