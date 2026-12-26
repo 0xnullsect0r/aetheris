@@ -39,11 +39,12 @@ What was closed before the other agents resume, what was not, and why.
    - from pstack: before each commit, read your own diff once as a reviewer (no debug prints, dead code,
      speculative abstractions, unrelated edits).
 
-## Not done, and why
+## Deployed
 
-- **Not deployed.** The relink fix and the builder-prompt rules are on main but not on the brain: a restart would
-  cut off the agents the owner is about to resume. They ship with the next `deploy/self-deploy.sh` (it waits for idle and
-  rolls back on its own).
+5b2f7c7 went out with `deploy/self-deploy.sh`. The restart waited for idle and for the workers' turns, up to the
+10 min cap. Over the 180 s stability window: 7% CPU, 3.1 GB, no restart.
+
+## Not done, and why
 
 - **Installing gstack / pstack / mattpocock/skills into the workers.** That is third-party code and prompts running
   with the owner's full authority in every agent session (a supply-chain decision). It needs a review of each repo and the owner's
