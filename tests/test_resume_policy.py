@@ -152,14 +152,14 @@ def test_sdk_agents_without_a_session_flag_count_as_live():
     from aetheris import bgprobe
     db.ex("INSERT INTO workers(id,project,cwd,kind,status,created,session_id) VALUES(?,?,?,?,?,?,?)",
           "wab12", "live-one", "/tmp/x", "builder", "running", time.time(), "11111111-2222-3333-4444-555555555555")
-    procs = ("/home/u/.local/bin/claude --output-format stream-json --verbose\n"
+    procs = ("/home/user/.local/bin/claude --output-format stream-json --verbose\n"
              "AETHERIS_WORKER_ID=wab12\n"
-             "/home/u/.local/bin/claude --resume 99999999-2222-3333-4444-555555555555 -p\n")
+             "/home/user/.local/bin/claude --resume 99999999-2222-3333-4444-555555555555 -p\n")
     assert proactive.sessions_in(procs) == {"11111111-2222-3333-4444-555555555555",
                                             "99999999-2222-3333-4444-555555555555"}
     ps = ("  10     1 /venv/bin/python -m aetheris.agent_runner serve wab12 1798277386660\n"
-          "  11    10 /home/u/.local/bin/claude --output-format stream-json --verbose\n"
-          "  20     1 /home/u/.local/bin/claude --output-format stream-json\n")   # no runner: not ours
+          "  11    10 /home/user/.local/bin/claude --output-format stream-json --verbose\n"
+          "  20     1 /home/user/.local/bin/claude --output-format stream-json\n")   # no runner: not ours
     found = bgprobe.parse_ps(ps)
     assert found == {"wid:wab12": []}
     assert bgprobe.by_session(found, []) == {"11111111-2222-3333-4444-555555555555": []}

@@ -987,9 +987,9 @@ class Brain:
         db.audit("aetheris", "turn_preempted", f"{key} ({'owner' if cur.get('owner') else 'background'} turn): {why}")
         # A cancelled subscription turn still has to close its Claude Code CLI; if that hangs (a tool call or a
         # model call in flight), the owner's turn would wait behind it. Kill the CLI if it isn't gone shortly.
-        grace = float(config.get("inbox.preempt_kill_after_s") or 2)
+        wait_s = float(config.get("inbox.preempt_kill_after_s") or 2)
         try:
-            asyncio.get_running_loop().call_later(grace, self._kill_if_running, key, t)
+            asyncio.get_running_loop().call_later(wait_s, self._kill_if_running, key, t)
         except RuntimeError:
             pass
         return True

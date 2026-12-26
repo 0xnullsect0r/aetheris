@@ -205,7 +205,7 @@ for i in $(seq 1 24); do
 done
 
 # Stability window (AETHERIS_DEPLOY_SOAK seconds, default 180; 0 = off). A brain can answer /health once and then
-# wedge: on 2026-12-26 each restart came up healthy, then spun at 100% CPU once the 120 s startup grace ended (the
+# wedge: on 2026-12-26 each restart came up healthy, then spun at 100% CPU once the 120 s startup allowance ended (the
 # app's /threads polls) and the watchdog restarted it again and again. So the new build must stay up for the window:
 # /health answering within 3 s, no systemd restart (NRestarts unchanged, same MainPID), memory under MemoryHigh and
 # average CPU under AETHERIS_DEPLOY_MAX_CPU percent (default 90). Any miss is UNHEALTHY: the rollback below runs.

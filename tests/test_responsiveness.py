@@ -121,9 +121,9 @@ def test_lane_notes_cross_between_main_and_background():
         def background_lane_on(self, key):
             return True
     b = Fake()
-    b.lane_notes = {"main:bg": ["[10:00 chat] Ari: hi / you: hello"], "main": ["[10:01 background] (ev) / you: x"]}
+    b.lane_notes = {"main:bg": ["[10:00 chat] Alex: hi / you: hello"], "main": ["[10:01 background] (ev) / you: x"]}
     to_bg = sub_brain.take_side_notes(b, "main", "main:bg")
-    assert "<other-lane>" in to_bg and "Ari: hi" in to_bg and "main lane" in to_bg
+    assert "<other-lane>" in to_bg and "Alex: hi" in to_bg and "main lane" in to_bg
     to_main = sub_brain.take_side_notes(b, "main", "main")
     assert "<other-lane>" in to_main and "background lane" in to_main and "(ev)" in to_main
     assert sub_brain.take_side_notes(b, "main", "main") == ""          # once
@@ -193,7 +193,7 @@ def test_watchdog_status_is_a_control_event_and_clears(env, monkeypatch):
         b = B.Brain()
         t = asyncio.create_task(asyncio.sleep(10))
         b.turn_tasks["main"] = {"task": t, "owner": True, "since": time.time()}
-        b.activity["main"] = "ssh on aripc: df -h"
+        b.activity["main"] = "ssh on workpc: df -h"
         w = asyncio.create_task(b._watchdog_loop())
         await asyncio.sleep(0.2)
         t.cancel()
@@ -202,7 +202,7 @@ def test_watchdog_status_is_a_control_event_and_clears(env, monkeypatch):
         w.cancel()
     run(go())
     status = [d["status"] for (th, k, d) in env if k == "control" and "status" in d]
-    assert status and status[0]["key"] == "main" and status[0]["text"].startswith("Still working on: ssh on aripc")
+    assert status and status[0]["key"] == "main" and status[0]["text"].startswith("Still working on: ssh on workpc")
     assert status[-1] == {"key": "main", "clear": True}
     assert not [1 for (th, k, d) in env if k in ("message", "notice")]          # never chat
 

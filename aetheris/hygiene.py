@@ -52,7 +52,7 @@ def is_nothing(text: str | None) -> bool:
 
 # ---------------------------------------------------------------- the owner's name
 def strip_name_opening(text: str | None) -> str:
-    """Never start with the owner's name: "Ari, the build is done" -> "The build is done"."""
+    """Never start with the owner's name: "Alex, the build is done" -> "The build is done"."""
     t = text or ""
     names = {n for n in (config.OWNER, (config.OWNER or "").split(" ")[0]) if n}
     for n in sorted(names, key=len, reverse=True):

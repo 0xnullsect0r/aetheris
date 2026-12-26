@@ -29,11 +29,11 @@ CORRECTIONS = [
     "host couldn't be checked, so that status is unverified. - **Jobrythm:** the list shows it running with 0 steps "
     "this turn.",
     # 23:30 [normal]
-    "I've rewritten my last message to say only what I've checked. - **Earlier check:** that AriPC check was an "
+    "I've rewritten my last message to say only what I've checked. - **Earlier check:** that WorkPC check was an "
     "earlier tool result, not one from this turn. It showed an empty project folder and no matching process.",
     # 23:40 [normal]
-    "I've rewritten my last message to say only what I've checked. - **Slow AriPC:** I haven't re-confirmed the "
-    "cause. The Slate Rain release build was my likely explanation, based on an earlier check.",
+    "I've rewritten my last message to say only what I've checked. - **Slow WorkPC:** I haven't re-confirmed the "
+    "cause. The Moss Harbor release build was my likely explanation, based on an earlier check.",
     # 00:58
     "Correction: I haven't verified that claim, and part of it looks wrong. In `~/Projects/edex-os`, the latest "
     "commit is `38c9714` and there is no v2.1.0 tag.",
@@ -43,7 +43,7 @@ CORRECTIONS = [
 ]
 CHATTER = [
     # 23:29 [normal]: progress with no decision and nothing finished, leaning on context
-    "Still no confirmation. The AriPC check is running in the background, because the machine is slow right now. "
+    "Still no confirmation. The WorkPC check is running in the background, because the machine is slow right now. "
     "The agent's last recorded message is still the old login error, so I'm treating it as not yet working.",
     # 00:51
     "The two resume messages are sending now as background jobs. I haven't seen the results yet, so IronKey and "
@@ -56,8 +56,8 @@ CHATTER = [
     "The send went through. The result says it was delivered to the SDK builder and its process is alive (pid "
     "108621). I haven't yet seen the builder act on it.",
     # 23:38 [normal]
-    "AriPC is disk-bound: its disk I/O pressure reads about 93%. The top processes are the Slate Rain GitHub "
-    "Actions runner, a `gh run view` call from the Slate Rain agent, and the Android emulator's network daemon.",
+    "WorkPC is disk-bound: its disk I/O pressure reads about 93%. The top processes are the Moss Harbor GitHub "
+    "Actions runner, a `gh run view` call from the Moss Harbor agent, and the Android emulator's network daemon.",
 ]
 # system notices that reached the chat as messages: they belong in the activity feed
 NOTICES = [
@@ -76,7 +76,7 @@ RESULTS = [
     "I have the transcript of the reel. It's a short three-step walkthrough. First, enable Developer Mode on the "
     "glasses by tapping a settings entry five times.",
     # 00:43 [normal]
-    "All four sites are back up. Grace Proxmox, Nginx Proxy Manager, source.nullsect0r.dev and aricummings.com each "
+    "All four sites are back up. Home Proxmox, Nginx Proxy Manager, git.example.org and example.com each "
     "answered 200 from the aetheris VM and from the proxy.",
 ]
 DECISIONS = [
@@ -119,7 +119,7 @@ def test_decisions_are_posted(text):
 
 def test_hedged_done_is_not_a_result():
     assert hygiene.carries("The SDK migration is partly done. It isn't finished or live yet.") is None
-    assert hygiene.carries("The transcript is not done. The install and download job on AriPC is still running.") \
+    assert hygiene.carries("The transcript is not done. The install and download job on WorkPC is still running.") \
         is None
 
 
@@ -138,12 +138,12 @@ def test_nothing_only_as_its_own_line():
 
 # ---------------------------------------------------------------- rule 5: name, window
 def test_never_opens_with_the_owners_name(monkeypatch):
-    monkeypatch.setattr(config, "OWNER", "Ari")
-    assert hygiene.strip_name_opening("Ari, eDEX-DE 4.16.0 is released.") == "EDEX-DE 4.16.0 is released."
-    assert hygiene.strip_name_opening("Ari — the SOC 2 report is ready.") == "The SOC 2 report is ready."
-    assert hygiene.strip_name_opening("Hey Ari, the build is done.") == "The build is done."
-    assert hygiene.strip_name_opening("Ariane's laptop is up.") == "Ariane's laptop is up."
-    assert hygiene.gate("Ari, the SOC 2 report is ready for your review: approve it?") == \
+    monkeypatch.setattr(config, "OWNER", "Alex")
+    assert hygiene.strip_name_opening("Alex, eDEX-DE 4.16.0 is released.") == "EDEX-DE 4.16.0 is released."
+    assert hygiene.strip_name_opening("Alex — the SOC 2 report is ready.") == "The SOC 2 report is ready."
+    assert hygiene.strip_name_opening("Hey Alex, the build is done.") == "The build is done."
+    assert hygiene.strip_name_opening("Alexandra's laptop is up.") == "Alexandra's laptop is up."
+    assert hygiene.gate("Alex, the SOC 2 report is ready for your review: approve it?") == \
         "The SOC 2 report is ready for your review: approve it?"
 
 
@@ -251,8 +251,8 @@ def test_fact_check_retry_in_a_background_turn_is_silent():
 def test_fact_check_meta_sentences_are_removed_from_owner_replies():
     out = brain_mod.after_fact_check(
         "I've rewritten my last message to say only what I've checked. The slowdown is confirmed: Unreal's cook of "
-        "SlateRain.uproject is using 226% CPU.", ["SlateRain.uproject 226%"], False, "main")
-    assert out == "The slowdown is confirmed: Unreal's cook of SlateRain.uproject is using 226% CPU."
+        "MossHarbor.uproject is using 226% CPU.", ["MossHarbor.uproject 226%"], False, "main")
+    assert out == "The slowdown is confirmed: Unreal's cook of MossHarbor.uproject is using 226% CPU."
     assert "correction" in brain_mod.fact_check_nudge("x is done.", False)   # "never call it a correction"
 
 
