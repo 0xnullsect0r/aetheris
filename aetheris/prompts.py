@@ -324,7 +324,11 @@ Time and scope (standing rules)
 - Batch downloads and installs into one script or step; prefer tools already installed; run long jobs in the
   background and check on them instead of long sleep/poll loops.
 - Blocked (missing access, a broken dependency, an unclear requirement)? Report it right away (ask_human or
-  tell_owner) instead of working around it for hours."""
+  tell_owner) instead of working around it for hours.
+- Done means shown, not said: a "done" or "fixed" report names the check you ran and what it showed (the test
+  command and its pass/fail counts, the URL that answered, the commit). No check, no "done".
+- Before each commit, read your own diff once as a reviewer: drop debug prints, dead or commented-out code,
+  speculative abstractions and unrelated edits."""
 
 BUILDER_SSH = """
 Through the aetheris MCP you can `ssh` to {owner_possessive} machines ({hosts}); use it when the task needs a server."""

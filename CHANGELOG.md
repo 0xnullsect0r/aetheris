@@ -5,35 +5,56 @@ Every commit on `main` is a build: version `<major.minor from pyproject.toml>.<c
 
 ## 2026-12-26
 
-- **0.4.214** `36f37a9` Public-repo hygiene for the merge: HANDOFF notes stay on the fix branches (not in the public tree); private names/hosts in new tests and comments replaced with placeholders (check_public: 0 findings)
-- **0.4.213** `192221c` integ: merge fix/ops-tests (handoff)
-- **0.4.212** `60d140a` HANDOFF-ops: five-branch integration results (plain merge conflicts; integ/five-resolved passes the strict test and soak: /threads 4.3 s -> 8.5 ms, loop lag p99 8.6 s -> 7 ms); integrate-five.sh --ours (+ undefined-name lint)
-- **0.4.211** `d516e01` integ: test_resume_policy no longer asserts worker-stability's _SNAP internals (connection's worker_index won the merge; the bounded-reads assertion stays)
-- **0.4.210** `3af761b` integ: drop worker-stability's kv_set -> threads.drop_alias_cache() hook (its alias cache lost to connection's in the merge; KV_VERSION invalidates instead)
-- **0.4.209** `082c182` integ: merge fix/ops-tests (conflicts: earlier side)
-- **0.4.208** `e0aca6e` integ: merge fix/chat-hygiene (conflicts: earlier side)
-- **0.4.207** `fb86740` integ: merge fix/stop-control (conflicts: earlier side)
-- **0.4.206** `c636866` integ: merge fix/responsiveness (conflicts: earlier side)
-- **0.4.205** `7d03304` integ: merge fix/worker-stability (conflicts: earlier side)
-- **0.4.204** `8e0e58c` integ: merge fix/connection (conflicts: earlier side)
-- **0.4.203** `6b367a7` HANDOFF-workers.md: test baseline
-- **0.4.202** `a791065` HANDOFF-responsiveness.md: causes, changes, tests, rollback
-- **0.4.201** `3b8645b` Brain turn pipeline: the owner's newest message comes first
-- **0.4.200** `0aefec0` Event loop: the thread list no longer pins the brain at 100% CPU
-- **0.4.199** `00b005c` HANDOFF-workers.md: what killed the brain, why agents looked dead, every state flip with log evidence
-- **0.4.198** `c44057b` Workers survive brain restarts cleanly; resume policy (focus mode, paused, per-project backoff, cap, waves)
-- **0.4.197** `89dd06a` Control watchdog: restart-loop backoff (each restart in 30 min doubles nodeb and failures needed; after 3 it only reports)
-- **0.4.196** `2d396eb` App thread list no longer freezes the brain: one workers snapshot per answer, alias map cached, (thread, ts) index
-- **0.4.195** `5368752` HANDOFF-ops.md (measurements, fixes, deploy checklist); integrate-five.sh moves TMPDIR off a full /tmp only when needed
-- **0.4.194** `e361d22` vm-memory.sh: journald caps (1 GB disk, 128 MB runtime, per-service rate limit)
-- **0.4.193** `27f4327` Drop the app_events indexes here (fix/connection adds the same ones); the integration test checks last_message uses an index; self-deploy: post-restart stability window (health, no restart, memory, CPU) that rolls back on a miss, and AETHERIS_DEPLOY_DRY_RUN
-- **0.4.192** `caf0f18` Five-branch integration: tests/test_ops_integration.py (one scenario: /threads linear + loop lag, no stale list, SSE reconnect replay/reset, Stop on a busy worker, chat-hygiene notices; strict under AETHERIS_INTEGRATION_STRICT=1, xfail on a lone branch) and scripts/integrate-five.sh (throwaway worktree, merges, suite, strict test, soak); the /threads memo is dropped here (fix/responsiveness owns that fix)
-- **0.4.191** `457a11c` HANDOFF-connection.md: root cause, fix, measurements, open items
-- **0.4.190** `ffda152` app_events: (thread, kind, ts) and (thread, ts) indexes for the thread list's last_message/last_ts (102 ms -> 5 ms per /threads at 96 projects / 50k events); scripts/soak.py load and soak harness (worker streams, SSE clients with Last-Event-ID reconnect, /threads pollers; reports loop lag, latency, RSS, reconnects, drops; --legacy-threads baseline; --url for a live brain)
-- **0.4.189** `a04e8a4` HANDOFF-hygiene.md: test counts
-- **0.4.188** `f6f009b` HANDOFF-hygiene.md: what changed, why, knobs, app follow-up
-- **0.4.187** `42a5ef0` Chat hygiene: background turns post only decisions, questions or finished results
-- **0.4.186** `44f64f5` App stream lag: the thread list no longer blocks the event loop for seconds
+- **0.4.235** `c21086f` PROOFS.md: every guard on main and the test that proves it
+- **0.4.234** `a9f3c9c` integ: regression guards wired to the real code (enforce.presend/fg_window/bundle gap, inbox ack/preempt/combine, kill_turn); presend rewrites leaked raw internal errors (F7); tests/regression strict in scripts/test.sh; public scrub (placeholders in fixtures/chaos tests; AUDIT-config/CHAOS-REPORT/FAILURE-CATALOG notes kept out of the public tree)
+- **0.4.233** `811bbd1` integ: merge fix/critic-archive
+- **0.4.232** `f838600` integ: merge fix/chaos
+- **0.4.231** `20f6fac` integ: merge fix/audit-config (main's thread list and watchdog backoff win; its 10 s/15 s remote-kill ssh budget, standby limits and watchdog_hot_fails (3) are kept; canonical() takes a pre-read alias map)
+- **0.4.230** `98ef839` integ: merge fix/audit-prompts (its turn-aware ctxmem memory selection + dedupe replaces main's _memory_section; presend then tidy_reply; the background-events prompt keeps chat hygiene's rules plus the audit's wording)
+- **0.4.229** `15ade28` integ: audit-tools x chat-hygiene: a background notify passes the hygiene gate, then enforce's one bundle (chatter was reaching the bundle); tests follow the enforced behaviour (no fact-check resend, deliver_background is a filter in front of deliver)
+- **0.4.228** `a56c745` integ: merge fix/audit-tools (its enforce limits win every conflict: 5 s foreground cap, one bundled background channel, presend instead of the fact-check resend; main's leftover inline-cap note dropped)
+- **0.4.227** `36f37a9` Public-repo hygiene for the merge: HANDOFF notes stay on the fix branches (not in the public tree); private names/hosts in new tests and comments replaced with placeholders (check_public: 0 findings)
+- **0.4.226** `ce435c2` AUDIT-config.md: follow-up with Ari's decisions (caps, /tmp, standby limits; UDP forward deferred)
+- **0.4.225** `e15061f` workers.standby.limits: agent limits override while failed over (the standby is the brain VM)
+- **0.4.224** `192221c` integ: merge fix/ops-tests (handoff)
+- **0.4.223** `60d140a` HANDOFF-ops: five-branch integration results (plain merge conflicts; integ/five-resolved passes the strict test and soak: /threads 4.3 s -> 8.5 ms, loop lag p99 8.6 s -> 7 ms); integrate-five.sh --ours (+ undefined-name lint)
+- **0.4.222** `d516e01` integ: test_resume_policy no longer asserts worker-stability's _SNAP internals (connection's worker_index won the merge; the bounded-reads assertion stays)
+- **0.4.221** `8afbbb2` AUDIT-tools.md capability table; tests follow the enforced limits; selftest probes web and runs each probe as its own turn
+- **0.4.220** `3af761b` integ: drop worker-stability's kv_set -> threads.drop_alias_cache() hook (its alias cache lost to connection's in the merge; KV_VERSION invalidates instead)
+- **0.4.219** `082c182` integ: merge fix/ops-tests (conflicts: earlier side)
+- **0.4.218** `e0aca6e` integ: merge fix/chat-hygiene (conflicts: earlier side)
+- **0.4.217** `fb86740` integ: merge fix/stop-control (conflicts: earlier side)
+- **0.4.216** `c636866` integ: merge fix/responsiveness (conflicts: earlier side)
+- **0.4.215** `7d03304` integ: merge fix/worker-stability (conflicts: earlier side)
+- **0.4.214** `8e0e58c` integ: merge fix/connection (conflicts: earlier side)
+- **0.4.213** `61b0e50` AUDIT-prompts.md and scripts/prompt_audit.py: before/after token counts, latency per turn type, contradiction list
+- **0.4.212** `680fb85` Brain context: turn-type-aware memory selection, no stale snapshots, reconciled prompt rules
+- **0.4.211** `1cb7613` Chaos tests (tests/chaos/) + CHAOS-REPORT.md; fixes: app messages survive a crash/restart, ack replayed on reconnect, open streams close when the token changes, escaped turn errors and expired logins are said plainly
+- **0.4.210** `6b367a7` HANDOFF-workers.md: test baseline
+- **0.4.209** `a791065` HANDOFF-responsiveness.md: causes, changes, tests, rollback
+- **0.4.208** `3b8645b` Brain turn pipeline: the owner's newest message comes first
+- **0.4.207** `0aefec0` Event loop: the thread list no longer pins the brain at 100% CPU
+- **0.4.206** `00b005c` HANDOFF-workers.md: what killed the brain, why agents looked dead, every state flip with log evidence
+- **0.4.205** `c44057b` Workers survive brain restarts cleanly; resume policy (focus mode, paused, per-project backoff, cap, waves)
+- **0.4.204** `89dd06a` Control watchdog: restart-loop backoff (each restart in 30 min doubles grace and failures needed; after 3 it only reports)
+- **0.4.203** `2d396eb` App thread list no longer freezes the brain: one workers snapshot per answer, alias map cached, (thread, ts) index
+- **0.4.202** `5368752` HANDOFF-ops.md (measurements, fixes, deploy checklist); integrate-five.sh moves TMPDIR off a full /tmp only when needed
+- **0.4.201** `679325c` AUDIT-config.md: config/runtime audit of the brain VM, AriPC and the Proxmox host (2026-12-26)
+- **0.4.200** `2b8e401` control service: remote kills get a 10 s ssh connect / 15 s budget (3 s / 4 s always failed over the DERP relay)
+- **0.4.199** `e361d22` vm-memory.sh: journald caps (1 GB disk, 128 MB runtime, per-service rate limit)
+- **0.4.198** `27f4327` Drop the app_events indexes here (fix/connection adds the same ones); the integration test checks last_message uses an index; self-deploy: post-restart stability window (health, no restart, memory, CPU) that rolls back on a miss, and AETHERIS_DEPLOY_DRY_RUN
+- **0.4.197** `13cb33e` FAILURE-CATALOG.md and tests/regression: 15 failure patterns mined from the brain's archive, with replays of real incidents
+- **0.4.196** `caf0f18` Five-branch integration: tests/test_ops_integration.py (one scenario: /threads linear + loop lag, no stale list, SSE reconnect replay/reset, Stop on a busy worker, chat-hygiene notices; strict under AETHERIS_INTEGRATION_STRICT=1, xfail on a lone branch) and scripts/integrate-five.sh (throwaway worktree, merges, suite, strict test, soak); the /threads memo is dropped here (fix/responsiveness owns that fix)
+- **0.4.195** `457a11c` HANDOFF-connection.md: root cause, fix, measurements, open items
+- **0.4.194** `ffda152` app_events: (thread, kind, ts) and (thread, ts) indexes for the thread list's last_message/last_ts (102 ms -> 5 ms per /threads at 96 projects / 50k events); scripts/soak.py load and soak harness (worker streams, SSE clients with Last-Event-ID reconnect, /threads pollers; reports loop lag, latency, RSS, reconnects, drops; --legacy-threads baseline; --url for a live brain)
+- **0.4.193** `a04e8a4` HANDOFF-hygiene.md: test counts
+- **0.4.192** `f6f009b` HANDOFF-hygiene.md: what changed, why, knobs, app follow-up
+- **0.4.191** `42a5ef0` Chat hygiene: background turns post only decisions, questions or finished results
+- **0.4.190** `44f64f5` App stream lag: the thread list no longer blocks the event loop for seconds
+- **0.4.189** `1a94503` tests/test_enforce.py: one bypass test per hard limit; claim subjects ignore trailing punctuation
+- **0.4.188** `e9e869c` control watchdog: back off and give up instead of killing a slow-but-alive brain every 3 minutes
+- **0.4.187** `152372c` app thread list: one read of the workers table per call (was ~50k sqlite queries on the event loop; /health timed out)
+- **0.4.186** `0289702` enforce: hard tool/output limits in code (5 s foreground cap, one bundled background channel, pre-send fix/drop, agent context, owner agent rule)
 - **0.4.185** `06117de` HANDOFF-stop.md: why Stop failed in real use, what changed, how to ship
 - **0.4.184** `38f57e9` Brain hot spots: /threads reads the workers table once per call (was O(projects x workers), 97% of the event loop); recall vector matrix streamed into one array (no 3x copy, heap trimmed)
 - **0.4.183** `67bde6f` End-to-end Stop test with a frozen brain (real control service process, SIGSTOPped fake brain, fake systemctl); scripts/stop-aetheris: the out-of-band ssh Stop that retries until it gets through
@@ -54,7 +75,7 @@ Every commit on `main` is a build: version `<major.minor from pyproject.toml>.<c
 - **0.4.171** `4526a1a` Guests: guest_notify is stored (the web's since-resume covers a push missed while reconnecting; never a chat message); no person push for their own AI's exchange, and the push points at the reply's own event; token names follow the sign rules and always read as an AI; previews and last events pick by time, not id (migrated rows)
 - **0.4.170** `ff7a02f` Aborting a remote command kills its whole process group on Debian/Ubuntu hosts too: dash rejects 'kill -KILL -- -PGID', so use 'kill -KILL -PGID' plus 'pkill -g' (CI on Ubuntu caught it)
 - **0.4.169** `e533587` Agent turns in the app: turn_start only once the agent really runs (input still shown at once); a failed or stopped start closes the turn; a hard kill with no reader and a reattach that finds the host's turn closed close the app's open turn (stale 'working' badges)
-- **0.4.168** `d09f896` Audit: only the owner can archive a project (a triage 'archive it' leaves it waiting and tells the owner once); answered questions are delivered before the closing check, so no second 'what next?' in the same tick; archiving cancels a project's pending questions and closes their cards, reminders skip archived projects; 'waiting on Alex' alerts only for something the owner hasn't been told
+- **0.4.168** `d09f896` Audit: only the owner can archive a project (a triage 'archive it' leaves it waiting and tells the owner once); answered questions are delivered before the closing check, so no second 'what next?' in the same tick; archiving cancels a project's pending questions and closes their cards, reminders skip archived projects; 'waiting on Ari' alerts only for something the owner hasn't been told
 - **0.4.167** `1236652` migrate_rooms_to_threads: --include-archived for rooms the owner deleted in the app before the migration existed (their guests, tokens and history are migrated too)
 - **0.4.166** `85d7da2` Guests talk to agents in each agent's own thread: shared rooms and groups removed
 - **0.4.165** `add5195` Workers on the Agent SDK run inside the detached runtime (agent_runner owns the SDK client, same stream-json protocol, reattach, interrupt keeps the process, hard kill); per-project workers.backend_overrides for a canary; fallback to the CLI with an audit row

@@ -1183,6 +1183,8 @@ class Worker:
                 self._rt_offset = getattr(self, "_rt_offset", 0) + len(raw)
                 self._save_pos(force=ev.get("type") == "result")
             await self._handle_event(ev)
+        if getattr(self, "_via_runner", False):
+            self._save_pos(force=True)   # the end of a stream is a checkpoint: a relink or restart resumes from here
         rc = await proc.wait()
         err = ""
         if proc.stderr:

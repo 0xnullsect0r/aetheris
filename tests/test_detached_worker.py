@@ -293,9 +293,9 @@ def test_no_relink_when_ending(env):
     assert not [c for c in env["sh"] if "status" in c] and not any(c[0] == "exit" for c in env["sink"].calls)
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: a dead-agent header (alive=false, rc=N, no offset) read by _read_stream "
-                   "after a relink race resets the read offset to 0 and its rc is ignored (exit reported as 255)")
 def test_relink_race_dead_header_keeps_offset_and_rc(env):
+    """A dead-agent header (alive=false, rc=N, no offset) read after a relink race keeps the read position (saved at
+    every stream end) and the agent's rc (not 255)."""
     w = mk(env)
     w.started_at = 0
     a = assistant("half", "u30")

@@ -214,7 +214,10 @@ def _user_systemd() -> bool:
 def test_live_systemd_unit_is_scanned_and_killed_whole():
     unit = "aetheris-agent-zzscan-1"
     subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=20)
-    r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "bash", "-c",
+    # env -u: run from inside an agent, the unit would inherit that agent's AETHERIS_WORKER_ID and every untagged
+    # process here would be counted as the outer agent's, not zzscan's
+    r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "env",
+                        "-u", "AETHERIS_WORKER_ID", "bash", "-c",
                         "sleep 300 & sleep 300 & AETHERIS_WORKER_ID=zzscan sleep 300; wait"],
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
