@@ -176,11 +176,14 @@ inbox:                             # the owner's messages (aetheris/inbox.py): i
   enabled: true
   ack: true                        # "Got it" from code at once, before any model work
   preempt_background: true         # an owner message interrupts a background turn (it reruns after the reply)
-  preempt_owner_turns: false       # true = a new owner message also interrupts the reply being written
+  preempt_owner_turns: true        # the newest owner message also interrupts the reply being written (re-read together)
+  preempt_kill_after_s: 2          # an interrupted turn whose Claude Code CLI hasn't stopped by then is killed
 
 tools:                             # brain tool calls
   background_after_s: 5            # a call still running after this many seconds goes on as a background job
-  never_background: [memory, notify, job_status]   # tools that always run inline
+  never_background: [memory, notify, job_status]   # tools that always run inline (only with force_background: false)
+  force_background: true           # no exemptions: every call still running after background_after_s becomes a job
+  max_inline_per_turn: 8           # after this many calls in one turn, slower calls go to the background at once
 
 events:                            # plain-language events to the owner (an agent exited, a host failed over)
   enabled: true
@@ -427,6 +430,13 @@ brain:                             # long conversations: compaction (the full hi
   voice_model: ""                  # model for voice-assistant turns ("" = subscription_model / the brain's model)
   voice_session_tokens: 50000      # the voice side session starts fresh above this context size (stays fast)
   precompact_tokens: 120000        # main's subscription session is compacted while idle above this size
+  background_lane: true            # worker-event/proactive turns run in their own lane + side session (main:bg)
+  status_after_s: 10               # turn watchdog: app status "Still working on: X" after this long (never chat)
+  watchdog_s: 5                    # ... checked this often
+  slow_turn_s: 120                 # a turn longer than this is logged and audited once (slow_turn)
+  context_full_every: 10           # memories go into a Claude Code session in full only when changed / every N turns
+  nudge_deadline_s: 45             # owner turns: no guard resend (answer/fact-check nudge) after this long
+  fact_check_resend_owner: false   # owner turns: an unverified claim is labelled instead of sent back
 
 selfcheck:                         # self-correction audit (docs/SELF_CORRECTION.md); also archive action=selfcheck
   enabled: true                    # nightly: find admitted failures in new history, escalate recurring patterns

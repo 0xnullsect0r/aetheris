@@ -33,7 +33,10 @@ def _resp(text, tool=False):
     return types.SimpleNamespace(content=blocks, stop_reason="tool_use" if tool else "end_turn")
 
 
-def test_unchecked_claim_sent_back_once_then_answer_from_tools():
+def test_unchecked_claim_sent_back_once_then_answer_from_tools(monkeypatch):
+    # owner turns label instead of resending by default (test_responsiveness.py); the resend mode is opt-in
+    from aetheris import config
+    monkeypatch.setitem(config.C, "brain", {**config.C["brain"], "fact_check_resend_owner": True})
     calls = []
     script = [_resp("INIS is running again."), _resp("Checking.", tool=True), _resp("Checked: INIS is idle.")]
 
@@ -50,7 +53,7 @@ def test_unchecked_claim_sent_back_once_then_answer_from_tools():
     b._run_tool = tool
     b._load = lambda key: []
     b._save = lambda key, msgs: None
-    b.context_block = lambda where: "<context/>"
+    b.context_block = lambda where, **k: "<context/>"
     try:
         out = asyncio.run(b._turn("main", "is INIS running?", "Discord DM", None))
     finally:

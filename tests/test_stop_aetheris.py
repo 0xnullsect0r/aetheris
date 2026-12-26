@@ -59,6 +59,9 @@ class Gate:
 
 @pytest.fixture
 def env(monkeypatch):
+    inb = dict(config.C.get("inbox") or {})
+    inb["preempt_owner_turns"] = False     # queued owner messages (the queue mode) are what Stop drops here
+    monkeypatch.setitem(config.C, "inbox", inb)
     for d in (inbox._pending, inbox._drainers, inbox._owner_turn, inbox._idle):
         d.clear()
     db.kv_set(hold.KV, {})

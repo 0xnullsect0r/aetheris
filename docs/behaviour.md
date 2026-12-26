@@ -31,11 +31,21 @@ environment come from `config.yaml`; you can add your own with `environment.stan
   writing to an agent themself is still delivered.
 - **Stop agents**: per agent (thread control `stop`) and all at once (`POST /app/v1/control/stop-agents`; more
   than two need `confirm: true`, so the app warns first). Both end the agent on its host.
-- **Inbox** (`aetheris/inbox.py`): each owner message gets an instant ack from code; a background turn is
-  preempted (it runs again after the reply); messages arriving while Aetheris answers are queued and answered
-  together in one reply; **Read now** (`POST /app/v1/control/read-now`) interrupts and answers the queue at once.
-  While the owner waits for that reply no question cards, event messages or reminders are sent.
-- **Long tool calls** (`tools.background_after_s`, 5 s) continue as background jobs, so the chat is never blocked.
+- **Inbox** (`aetheris/inbox.py`): each owner message gets an instant ack from code (an app notice and the
+  status line); the newest owner message preempts everything: a running reply is interrupted and re-read together
+  with the new message in one reply (`inbox.preempt_owner_turns`), and an interrupted turn whose Claude Code CLI
+  doesn't stop within `inbox.preempt_kill_after_s` is killed. **Read now** (`POST /app/v1/control/read-now`)
+  interrupts and answers the queue at once. While the owner waits for that reply no question cards, event messages
+  or reminders are sent.
+- **Background lane** (`brain.background_lane`): worker-event and proactive turns of main run in their own lane (own
+  lock, own Claude Code side session `main:bg`), so they never queue an owner message; each lane hears what the
+  other did at its next turn. Without the subscription backend they take main's lane (preemptable) as before.
+- **Long tool calls** (`tools.background_after_s`, 5 s) continue as background jobs, with no exemptions
+  (`tools.force_background`); after `tools.max_inline_per_turn` calls in one turn, slower calls go to the
+  background at once. The chat is never blocked.
+- **Turn watchdog**: a turn running longer than `brain.status_after_s` shows "Still working on: X" in the app's status
+  line (a `control` event `{status: {key, text, elapsed, activity, background}}`, cleared with
+  `{status: {key, clear: true}}`), never as chat; a turn longer than `brain.slow_turn_s` is audited (`slow_turn`).
 - **Events** (`aetheris/events.py`): an agent exiting unexpectedly or a host failing over is posted to the owner in
   plain words as it happens, batched (`events.batch_seconds`), at most `events.max_per_hour`.
 - Every message that reaches the owner in the app is logged (audit action `delivered`).

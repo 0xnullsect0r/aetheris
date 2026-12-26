@@ -251,7 +251,8 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         permission_mode="bypassPermissions", model=model,
         resume=sid, setting_sources=[], cwd=str(config.DATA / "sub-brain"),
         max_turns=int(config.get("models.max_tool_rounds") or 14) * 2, cli_path=_cli_wrapper())
-    prompt = brain.context_block(where) + "\n\n" + take_side_notes(brain, key, sk) + (text or "")
+    prompt = brain.context_block(where, session=sk, fresh=not sid) + "\n\n" + take_side_notes(brain, key, sk) \
+        + (text or "")
     if not sid:
         prompt = _seed(brain, key) + prompt
     first: str | list = prompt
@@ -325,10 +326,20 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         final = last
         return last
 
+    t0 = time.time()
+    deadline = float(config.get("brain.nudge_deadline_s") or 0)
+    owner_waits = owner_turn and not sk.endswith(B.BG_SESSION_SUFFIX)
+
     async def _guarded(client) -> None:
+        nonlocal final
         await run(client, first)
-        # the same guards as the API path, as follow-up messages in the same session
+        # the same guards as the API path, as follow-up messages in the same session. The owner never waits
+        # through another round trip once the turn has run nudge_deadline_s; a fact-check of an owner turn
+        # labels the claim instead of resending (brain.fact_check_resend_owner)
         while sum(nudges.values()) < MAX_NUDGES:
+            if owner_waits and deadline and time.time() - t0 > deadline:
+                db.audit("aetheris", "nudge_skipped", f"{key}: turn ran {time.time() - t0:.0f} s; no resend")
+                break
             if key == "main" and not owner_turn and final and nudges["echo"] < 1:
                 who = B.worker_echo(final)
                 if who:
@@ -343,6 +354,10 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
                 continue
             if config.get("behaviour.fact_check", True) and nudges["fact"] < 1:
                 claim = B.unsupported_claim(final, evidence)
+                if claim and owner_waits and not config.get("brain.fact_check_resend_owner", False):
+                    db.audit("aetheris", "fact_check_labelled", f"{key}: {claim!r} (owner turn, no resend)")
+                    final += f"\n-# (not verified this turn: {claim[:120]})"
+                    break
                 if claim:
                     nudges["fact"] += 1
                     db.audit("aetheris", "fact_check", f"{key}: unverified claim {claim!r} sent back (subscription)")
@@ -370,12 +385,24 @@ async def _turn_once(brain, key: str, text: str, where: str, on_progress=None, a
         final = ""
     # mirror the exchange into Aetheris's own history (transcripts, recall, API fallback context)
     msgs = brain._load(key)
-    msgs.append({"role": "user", "content": [{"type": "text", "text": brain.context_block(where)},
+    msgs.append({"role": "user", "content": [{"type": "text", "text": brain.context_stub(where)},
                                              {"type": "text", "text": text or "(no text)"}]})
     msgs.append({"role": "assistant", "content": [{"type": "text", "text": final or "(no reply)"}]})
     brain._save(key, msgs)
     brain._last_text[sk] = "\n".join(sent | ({final} if final else set()))
-    if sk != key:
+    lane_notes = brain.__dict__.setdefault("lane_notes", {})
+    if sk.endswith(B.BG_SESSION_SUFFIX):
+        # main's own session didn't see this background exchange: it hears about it at its next turn
+        notes = lane_notes.setdefault(key, [])
+        notes.append(f"[{time.strftime('%H:%M')} background] {(text or '')[:400]} / you: {(final or '(no reply)')[:600]}")
+        del notes[:-20]
+    elif key == "main" and bg_lane_on(brain, key):
+        # ... and the background lane hears about the owner's chat (and voice) the same way
+        notes = lane_notes.setdefault(key + B.BG_SESSION_SUFFIX, [])
+        notes.append(f"[{time.strftime('%H:%M')} {'by voice' if sk != key else 'chat'}] {config.OWNER}: "
+                     f"{(text or '')[:400]} / you: {(final or '(no reply)')[:600]}")
+        del notes[:-20]
+    if sk != key and not sk.endswith(B.BG_SESSION_SUFFIX):
         # The main session didn't see this exchange: it hears about it at its next turn.
         brain.__dict__.setdefault("side_notes", {}).setdefault(key, []).append(
             f"[{time.strftime('%H:%M')} by voice] {config.OWNER}: {(text or '')[:500]} / you: {(final or '(no reply)')[:800]}")
@@ -400,15 +427,29 @@ def _note_context(sk: str, msg) -> None:
         _context[sk] = total // calls
 
 
+def bg_lane_on(brain, key: str) -> bool:
+    f = getattr(brain, "background_lane_on", None)
+    return bool(f and f(key))
+
+
 def take_side_notes(brain, key: str, sk: str) -> str:
-    """What was said by voice (in main's side session) since main's own session last ran, once."""
+    """What was said by voice (in main's side session) since main's own session last ran, once; and what the other
+    lane (main's chat <-> the background lane) did since this session last ran."""
+    out = ""
+    lane = brain.__dict__.get("lane_notes", {}).pop(sk, None)
+    if lane:
+        what = ("worker events and proactive checks handled in your background lane" if sk == key
+                else f"{config.OWNER}'s chat with you in the main lane")
+        out += (f"<other-lane>\n({what} since your last turn here; news to this session)\n"
+                + "\n".join(lane[-20:]) + "\n</other-lane>\n\n")
     if sk != key:
-        return ""
+        return out
     notes = brain.__dict__.get("side_notes", {}).pop(key, None)
     if not notes:
-        return ""
-    return ("<said-by-voice>\n(said in the voice assistant since your last turn here; you answered from a side "
-            "session, so this is news to this conversation)\n" + "\n".join(notes[-20:]) + "\n</said-by-voice>\n\n")
+        return out
+    return out + ("<said-by-voice>\n(said in the voice assistant since your last turn here; you answered from a "
+                  "side session, so this is news to this conversation)\n" + "\n".join(notes[-20:])
+                  + "\n</said-by-voice>\n\n")
 
 
 def needs_precompact(key: str) -> bool:

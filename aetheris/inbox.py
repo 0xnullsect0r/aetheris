@@ -87,7 +87,9 @@ def _ack(key: str, brain, n_before: int) -> None:
     if not config.get("inbox.ack", True) or key != "main":
         return
     running = brain.turn_tasks.get(key) if hasattr(brain, "turn_tasks") else None
-    if running and running.get("owner"):
+    if running and running.get("owner") and config.get("inbox.preempt_owner_turns", True):
+        text = "Got it — reading this together with your earlier message now."
+    elif running and running.get("owner"):
         text = (f"Got it — I'm still answering your earlier message; I'll read this together with "
                 f"{'the others' if n_before else 'it'} right after (or press Read now).")
     elif running:
@@ -97,6 +99,9 @@ def _ack(key: str, brain, n_before: int) -> None:
     try:
         from . import app_hub
         app_hub.emit("main", "notice", {"text": text, "level": "info", "ack": True}, persist=False)
+        # ... and in the status line, so it shows even if the live notice was missed
+        app_hub.emit("main", "control", {"status": {"key": key, "text": text, "ack": True}}, persist=False)
+        brain.__dict__.setdefault("_status_shown", set()).add(key)   # the turn watchdog replaces/clears it
     except Exception:
         pass
     db.audit("aetheris", "inbox_ack", f"{key}: {text[:120]} (queued {n_before + 1})")
