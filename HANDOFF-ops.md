@@ -55,17 +55,17 @@ dupes and HTTP errors. It exits 1 on a threshold miss. `--url/--token` runs read
 
 Measured (96 projects, 201 workers, 50k events, 12 streams at 20 ev/s, 20 SSE clients, 10 pollers every 2 s, 40 s):
 
-| | main (pre-fix) | fix (memo + indexes) |
+| | main (pre-fix) | **five merged** (`integ/five-resolved`) |
 |---|---|---|
-| /threads p50 / p99 | **4 298 / 4 773 ms** | 120 / 293 ms (memo only); profile with the indexes too: 102 ms → **4.6 ms** per call |
-| event-loop lag p99 / max | **8 593 / 8 593 ms** | 272 / 507 ms |
-| SSE events delivered | 1 635 (stalled) | 14 755 |
-| emitted by worker streams | 110 (the loop starved them) | 765 |
+| /threads p50 / p99 | **4 298 / 4 773 ms** | **8.5 / 9.6 ms** |
+| event-loop lag p99 / max | **8 593 / 8 593 ms** | **6.8 / 15.5 ms** |
+| SSE events delivered (20 clients) | 1 635 (stalled) | 16 140 |
+| emitted by worker streams | 110 (the loop starved them) | 827 |
 | reconnects / drops / dupes / HTTP errors | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
-| harness brain RSS peak | 407 MB | 404 MB |
+| harness brain RSS peak | 407 MB | 408 MB |
 
-(Measured on AriPC under load from other agents. The "fix" column is my memo version, now replaced by the
-responsiveness/connection versions; re-run `scripts/integrate-five.sh` once they're committed.)
+(40 s runs on AriPC while other agents were busy. The harness RSS is the API process alone, without the
+recall/voice models.)
 
 ## 4. Integration of the five branches
 
@@ -82,14 +82,31 @@ worker-stability, responsiveness, stop-control, chat-hygiene and ops-tests (comm
 with uncommitted work), then runs the full suite, the strict integration test and a soak. It says READY / NOT READY
 and leaves nothing behind.
 
-Run at 01:49 (see "Integration run" below for the result).
+### Integration run (02:00–02:05)
+- **Plain merge** (`scripts/integrate-five.sh`): connection, stop-control, chat-hygiene and ops-tests merge clean.
+  **worker-stability and responsiveness conflict with connection** in `app_api.py` / `threads.py` (+ `db.py`):
+  all three fixed the same thread-list hot spot their own way. With the two left out, the strict integration test
+  and a 30 s soak **pass** (connection's fix alone is enough for /threads).
+- **Resolved tree**: local branch **`integ/five-resolved`** (worktree `~/.cache/aetheris-integ/five-resolved`,
+  not pushed). All six merged with `-X ours` (connection's thread-list version wins; every non-conflicting hunk of
+  the others is kept). It needed two fix-ups, both committed there:
+  1. worker-stability's `db.kv_set` called `threads.drop_alias_cache()`, which the merge dropped (AttributeError
+     on every alias write). Removed it; connection's `KV_VERSION` invalidates the alias cache instead.
+  2. worker-stability's `test_resume_policy` asserted its `_SNAP` internals. That assertion is removed; its
+     bounded-reads assertion stays and passes.
+  Result: **strict test_ops_integration PASS**, **soak PASS** (table above), full suite PASS except
+  `test_procscan::test_live_systemd_unit_is_scanned_and_killed_whole`. That one **fails on plain main on AriPC too**
+  (a live-systemd test that depends on the host), so it isn't from these branches.
+- Re-run any time: `scripts/integrate-five.sh --ours --keep` (it lints for undefined names; the tests catch dropped
+  attributes).
+- Owners should agree on **one** implementation. My suggestion: connection's `worker_index()` + `KV_VERSION`,
+  plus responsiveness's debounced `threads_changed` and the owner-message-first pipeline, plus worker-stability's
+  resume policy and watchdog backoff. `integ/five-resolved` is exactly that.
 
 ### Deploy checklist (in order)
-1. Each of the five owners has **committed** (responsiveness and worker-stability were uncommitted at 01:50).
-2. `scripts/integrate-five.sh` → READY (all merges clean, suite pass, strict integration pass, soak pass).
-   Expect overlaps: connection, responsiveness and worker-stability all touch `app_api.py` / `threads.py`
-   (`_worker_rows`, the alias cache, `activity()`). Merge one into the others first; keep **one** alias cache
-   (connection's `KV_VERSION` or responsiveness's `db.gen()`, not both).
+1. All five are committed (true at 02:00). Review `integ/five-resolved` (or rebuild it:
+   `scripts/integrate-five.sh --ours --keep`): suite + strict integration + soak must pass. It keeps **one**
+   thread-list cache: connection's `worker_index()` + `KV_VERSION`.
 3. Merge the integration branch to main, push, CI green.
 4. On the VM, once: `sudo bash deploy/vm-memory.sh --dry-run`, then for real (journald caps); set
    `deploy.memory_high/memory_max` (section 2).
@@ -114,6 +131,8 @@ Added:
 
 ## Not done / open
 - The stability window and dry run were syntax-checked only, not run against the VM (no deploys allowed in this task).
-- The integration verdict depends on the two uncommitted branches. Re-run `scripts/integrate-five.sh` once they commit.
+- `integ/five-resolved` is local and unpushed. If any of the five branches gets new commits, rebuild it.
+- `db.gen()` (responsiveness) also came along in the merge but nothing calls it after the resolution: dead code to
+  drop when the owners settle on one cache.
 - AriPC's /tmp tmpfs (31 GB) was full at 01:42 (/tmp/calatest 11 GB, /tmp/aa-cell-* ~10 GB, not mine). Tests
   failed with ENOSPC until I moved TMPDIR. I reported it, but nothing was deleted.
