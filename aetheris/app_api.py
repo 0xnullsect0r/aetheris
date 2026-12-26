@@ -29,11 +29,19 @@ def auth_error(request: web.Request) -> web.Response | None:
     """None = allowed. No token configured: 404 (the app is off). Wrong/missing Bearer: 401. Constant-time."""
     if not config.APP_TOKEN:
         return err(404, "not found")
-    h = request.headers.get("Authorization", "")
-    tok = h[7:].strip() if h[:7].lower() == "bearer " else ""
-    if not tok or not hmac.compare_digest(tok.encode(), config.APP_TOKEN.encode()):
+    if not token_still_valid(_bearer(request)):
         return err(401, "unauthorized")
     return None
+
+
+def _bearer(request: web.Request) -> str:
+    h = request.headers.get("Authorization", "")
+    return h[7:].strip() if h[:7].lower() == "bearer " else ""
+
+
+def token_still_valid(tok: str) -> bool:
+    """tok is (still) the configured app token. Constant-time."""
+    return bool(tok and config.APP_TOKEN and hmac.compare_digest(tok.encode(), config.APP_TOKEN.encode()))
 
 
 def err(status: int, text: str) -> web.Response:
@@ -209,6 +217,58 @@ def _track(bot, coro) -> asyncio.Task:
             log.error("app turn failed: %r", x.exception())
     t.add_done_callback(done)
     return t
+
+
+INFLIGHT_KV = "inflight_app"     # app messages to main whose turn hasn't finished: re-run after a crash/restart
+RECOVER_MAX_AGE = 3 * 3600       # like bot.RECOVER_MAX_AGE (Discord's restart recovery)
+
+
+def _inflight_track(task: asyncio.Task, eid, text: str, where: str, ids: list[str]) -> None:
+    """Record the message until its turn ends. A turn cut off by the process dying (SIGKILL, OOM, a restart that
+    cancelled it) stays recorded and recover_inflight answers it on the next start; before, an app message whose
+    turn died with the process was never answered (only Discord messages were recovered)."""
+    if eid is None:
+        return
+    key = str(eid)
+    d = db.kv_get(INFLIGHT_KV, {}) or {}
+    d[key] = {"text": text, "where": where, "ids": ids, "ts": time.time()}
+    db.kv_set(INFLIGHT_KV, dict(list(d.items())[-50:]))
+
+    def done(x: asyncio.Task):
+        if x.cancelled():
+            return          # cut off by a shutdown: answer it after the restart
+        try:
+            cur = db.kv_get(INFLIGHT_KV, {}) or {}
+            if cur.pop(key, None) is not None:
+                db.kv_set(INFLIGHT_KV, cur)
+        except Exception:
+            log.exception("inflight_app cleanup failed")
+    task.add_done_callback(done)
+
+
+async def recover_inflight(bot, delay: float = 1.0) -> int:
+    """On startup: answer the owner's app messages whose turn was cut off by the previous process dying. They are
+    re-read together in ONE reply (the inbox batches them), once (cleared first: a crash loop never repeats them).
+    -> number of messages re-run."""
+    pend = db.kv_get(INFLIGHT_KV, {}) or {}
+    if not pend:
+        return 0
+    db.kv_set(INFLIGHT_KV, {})
+    now = time.time()
+    todo = [v for _, v in sorted(pend.items(), key=lambda kv: kv[1].get("ts", 0))
+            if isinstance(v, dict) and v.get("text") is not None and now - v.get("ts", 0) < RECOVER_MAX_AGE]
+    if not todo:
+        return 0
+    await asyncio.sleep(delay)
+    log.warning("recovering %d unanswered app message(s) after a restart", len(todo))
+    db.audit("aetheris", "recover_app_msgs", " | ".join(v["text"][:80] for v in todo)[:500])
+    hub.emit("main", "notice", {"text": f"Back after a restart — answering your "
+                                        f"{'message' if len(todo) == 1 else f'{len(todo)} messages'} from before.",
+                                "level": "info"})
+    for v in todo:
+        _track(bot, brain_turn("main", v["text"], v["where"], v.get("ids") or None))
+        await asyncio.sleep(0)   # in order: the inbox queues them and answers them together
+    return len(todo)
 
 
 async def brain_turn(key: str, text: str, where: str, images: list[str] | None = None) -> str:
@@ -527,7 +587,9 @@ def add_routes(app: web.Application, bot) -> None:
             data["attachments"] = [attachments.public(m) for m in metas]
         ev = hub.emit(t, "message", data)
         if t == "main":
-            _track(bot, brain_turn("main", text, main_where(surf, inferred, locked, dev_label), ids))
+            where = main_where(surf, inferred, locked, dev_label)
+            task = _track(bot, brain_turn("main", text, where, ids))
+            _inflight_track(task, ev["id"] if ev else None, text, where, ids)
         else:
             _track(bot, to_project(bot, t[8:], text, to, ids, surf, inferred))
         return web.json_response({"ok": True, "event_id": ev["id"] if ev else None}, status=202)
@@ -724,6 +786,7 @@ def add_routes(app: web.Application, bot) -> None:
             return err(422, "since must be an integer")
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
                                            "X-Accel-Buffering": "no"})
+        tok = _bearer(req)
         sub = hub.subscribe()   # before the replay, so nothing falls between replay and live
         try:
             await resp.prepare(req)
@@ -741,10 +804,17 @@ def add_routes(app: web.Application, bot) -> None:
                     for ev in hub.since(since_id, app_hub.REPLAY_MAX):
                         await resp.write(sse(ev))
                         last = ev["id"]
+            # A reconnect after a network blip lost the live-only ack: if the owner is still waiting for a reply, say
+            # so again (otherwise the app shows nothing until the whole turn ends).
+            from . import inbox
+            if inbox.owner_waiting("main"):
+                await resp.write(sse({"ts": time.time(), "thread": "main", "kind": "notice",
+                                      "data": {"text": "Got it — I'm on it.", "level": "info", "ack": True,
+                                               "replayed": True}}))
             while True:
                 ev = await sub.get(PING_S)
-                if sub.dropped:
-                    break
+                if sub.dropped or not token_still_valid(tok):
+                    break   # too slow, or the app token was rotated/expired: an open stream must not outlive it
                 if ev is None:
                     await resp.write(b": ping\n\n")
                     continue
