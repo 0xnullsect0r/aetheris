@@ -290,7 +290,7 @@ class _Resp:
         self.stop_reason = "end_turn"
 
 
-def test_owner_turn_fact_check_labels_instead_of_resending(monkeypatch):
+def test_owner_turn_fact_check_no_resend(monkeypatch):
     calls = []
 
     async def create(**kw):
@@ -300,10 +300,11 @@ def test_owner_turn_fact_check_labels_instead_of_resending(monkeypatch):
     monkeypatch.setattr(B.Brain, "context_block", lambda self, where, **k: "<context/>")
     out = run(B.Brain()._turn("fc-owner", "how is the deploy?", "app chat", None))
     assert len(calls) == 1                         # no second round trip
-    assert "not verified this turn" in out
+    # merged with fix/audit-tools: enforce.presend removes the unchecked claim instead of labelling it
+    assert "site is live" not in (out or "")
 
 
-def test_background_turn_fact_check_still_resends(monkeypatch):
+def test_background_turn_fact_check_no_resend_either(monkeypatch):
     calls = []
 
     async def create(**kw):
@@ -312,4 +313,4 @@ def test_background_turn_fact_check_still_resends(monkeypatch):
     monkeypatch.setattr(B.llm, "create", create)
     monkeypatch.setattr(B.Brain, "context_block", lambda self, where, **k: "<context/>")
     run(B.Brain()._turn("fc-bg", "(system: worker w1 says the deploy finished)", BG_WHERE, None))
-    assert len(calls) == 2
+    assert len(calls) == 1      # fix/audit-tools: presend fixes/drops in code, no rewrite round trip

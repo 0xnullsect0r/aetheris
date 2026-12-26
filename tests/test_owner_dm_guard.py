@@ -178,7 +178,10 @@ DM_ALLOWED = {
 }
 DELIVER_CALLERS = {"_main_reports", "_tick", "tick", "_tool",  # main-conversation output only, plus:
                    "flush",  # enforce.flush: the ONE bundled channel for every background message
-                   "retry_undelivered"}  # the owner asked: agents' notes the brain could not report (safe mode)
+                   "retry_undelivered",
+                   # chat hygiene's gate in front of deliver(): deliver() itself sends every non-owner turn into
+                   # enforce's ONE bundle, so these add a filter, not a channel
+                   "deliver_background", "flush_held_summaries"}  # the owner asked: agents' notes the brain could not report (safe mode)
 #                                          are relayed without it, clearly labelled as such, never in its voice
 
 

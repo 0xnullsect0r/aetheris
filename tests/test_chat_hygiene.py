@@ -268,10 +268,16 @@ def test_notify_from_a_background_turn_goes_through_the_gate(monkeypatch):
             return await br._tool("notify", {"text": text, "urgency": "normal", "image_path": None}, "main")
         finally:
             hygiene.BACKGROUND.reset(tok)
+    # merged with fix/audit-tools: a background notify never messages directly; it goes into enforce's one bundle,
+    # which drops what doesn't stand alone and keeps a finished result for the next bundled update
+    from aetheris import enforce
+    db.kv_set(enforce.BUNDLE_KV, [])
     r = asyncio.run(go(CHATTER[0]))
-    assert r.startswith("not sent") and out == []
+    assert r.startswith("not sent") and out == []      # the hygiene gate still runs in front of the bundle
     r = asyncio.run(go(RESULTS[2]))
-    assert out == [RESULTS[2]]
+    assert r.startswith("queued") and out == []
+    texts = [i["text"] for i in enforce.pending()]
+    assert CHATTER[0] not in texts and any(RESULTS[2][:40] in t for t in texts), texts
 
 
 # ---------------------------------------------------------------- the app: background drafts never stream

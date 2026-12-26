@@ -1994,7 +1994,15 @@ class Brain:
                                               inp["urgency"])
                 return "handed to the main conversation (it tells the owner in its own words)"
             if not enforce.may_deliver():   # background turn: the one bundled channel, never a direct DM
-                enforce.bundle(inp["text"], inp["urgency"], bot=self.bot, source=f"{key}:notify")
+                text = inp["text"]
+                if hygiene.BACKGROUND.get() and not img:
+                    # chat hygiene first: only a decision/question or a finished result, standalone, goes in
+                    text = hygiene.gate(text, inp["urgency"], "notify (background turn)")
+                    if not text:
+                        return ("not sent: this carries no decision, question or finished result (or one summary "
+                                "already went out this window; it is held and bundled). Do not retry; reply NOTHING "
+                                "unless something needs the owner.")
+                enforce.bundle(text, inp["urgency"], bot=self.bot, source=f"{key}:notify")
                 return "queued for the owner's next bundled update (background turns never message directly)"
             atts = None
             if img:
