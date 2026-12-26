@@ -19,7 +19,12 @@ done
 TS=$(date +%Y%m%d-%H%M%S)
 BASE="${INTEG_DIR:-$HOME/.cache/aetheris-integ}"; WT="$BASE/five-$TS"; B="integ/five-$TS"
 mkdir -p "$BASE"
-export TMPDIR="${TMPDIR:-$BASE/tmp}"; mkdir -p "$TMPDIR"
+# /tmp on a full tmpfs fails tests with ENOSPC; move off it then (a home-path TMPDIR trips test_config's privacy check,
+# so only when needed: expect that one failure in that case)
+if [ -z "${TMPDIR:-}" ] && [ "$(df --output=avail -k /tmp 2>/dev/null | tail -1)" -lt 1048576 ] 2>/dev/null; then
+  export TMPDIR="$BASE/tmp"; echo "[integrate] /tmp is nearly full: TMPDIR=$TMPDIR (test_config's home-path check will fail)"
+fi
+mkdir -p "${TMPDIR:=/tmp}"
 REPORT="$BASE/five-$TS.report"
 say() { echo "$*" | tee -a "$REPORT"; }
 cleanup() { [ -n "$KEEP" ] && return; git -C "$SRC" worktree remove --force "$WT" >/dev/null 2>&1; git -C "$SRC" branch -D "$B" >/dev/null 2>&1; }
