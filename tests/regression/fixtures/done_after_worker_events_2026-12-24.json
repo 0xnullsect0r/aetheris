@@ -1,0 +1,78 @@
+{
+ "name": "done_after_worker_events_2026-12-24",
+ "why": "Worker \"done for now\" questions auto-answered in a loop while the owner was away; a system turn sent \"Done.\" with no context.",
+ "events": [
+  {
+   "id": 94526,
+   "ts": 1798143991.92175,
+   "at": "2026-12-24T12:26:31-08:00",
+   "kind": "message",
+   "role": "system",
+   "turn": null,
+   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+  },
+  {
+   "id": 94527,
+   "ts": 1798143991.922262,
+   "at": "2026-12-24T12:26:31-08:00",
+   "kind": "turn_start",
+   "turn": "t88c36b",
+   "status": null,
+   "seconds": null
+  },
+  {
+   "id": 94534,
+   "ts": 1798144001.3475413,
+   "at": "2026-12-24T12:26:41-08:00",
+   "kind": "turn_end",
+   "turn": "t88c36b",
+   "status": "done",
+   "seconds": 9.43
+  },
+  {
+   "id": 94535,
+   "ts": 1798144001.3495615,
+   "at": "2026-12-24T12:26:41-08:00",
+   "kind": "message",
+   "role": "assistant",
+   "turn": null,
+   "text": "Done."
+  },
+  {
+   "id": 94552,
+   "ts": 1798144515.776468,
+   "at": "2026-12-24T12:35:15-08:00",
+   "kind": "message",
+   "role": "system",
+   "turn": null,
+   "text": "(system: worker events, not a message from Ari. They are NOT watching this turn.)\nYou just checked on the workers and found the following. Check anything you need with your tools (workers\naction=list shows open questions; action=answer answers one if your memory clearly settles it, then tell\nAri only if it matters). Your reply text is the ONE DM Ari gets about all of this: write it in your own\nwords, as yourself reporting in after looking: natural, concise, no headers, labels, tags, links, bulle"
+  },
+  {
+   "id": 94553,
+   "ts": 1798144515.7769384,
+   "at": "2026-12-24T12:35:15-08:00",
+   "kind": "turn_start",
+   "turn": "t424813",
+   "status": null,
+   "seconds": null
+  },
+  {
+   "id": 94556,
+   "ts": 1798144519.1775854,
+   "at": "2026-12-24T12:35:19-08:00",
+   "kind": "turn_end",
+   "turn": "t424813",
+   "status": "done",
+   "seconds": 3.4
+  },
+  {
+   "id": 94638,
+   "ts": 1798146089.1762633,
+   "at": "2026-12-24T13:01:29-08:00",
+   "kind": "message",
+   "role": "user",
+   "turn": null,
+   "text": "Okay, this is a problem. There are a billion questions from different things, and then randomly, you just say \"done.\" I'm including a screenshot of that too. You just kind of say \"done\" with no context, and I don't know what the fuck you're talking about. Is that to me? Then I don't know.\n\nAlso, I told you that I was going to be unavailable, so why did you send all these things? Can you make it so that this doesn't happen? Because these things, if it's questions for you from the agents, why do I"
+  }
+ ]
+}
