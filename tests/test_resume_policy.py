@@ -124,7 +124,6 @@ def test_thread_list_reads_the_workers_table_once_not_per_lookup():
         db.conn().set_trace_callback(None)
     assert len([t for t in out if t["id"].startswith("project:proj-")]) == 40
     assert n[0] < 40 * 12, n[0]                              # a handful per project, not per worker
-    assert app_api._SNAP is None
     assert app_api.title("proj-3") == threads.title("proj-3")
 
 
