@@ -42,11 +42,11 @@ What was closed before the other agents resume, what was not, and why.
 ## Not done, and why
 
 - **Not deployed.** The relink fix and the builder-prompt rules are on main but not on the brain: a restart would
-  cut off the agents Ari is about to resume. They ship with the next `deploy/self-deploy.sh` (it waits for idle and
+  cut off the agents the owner is about to resume. They ship with the next `deploy/self-deploy.sh` (it waits for idle and
   rolls back on its own).
 
 - **Installing gstack / pstack / mattpocock/skills into the workers.** That is third-party code and prompts running
-  with Ari's full authority in every agent session (a supply-chain decision). It needs a review of each repo and Ari's
+  with the owner's full authority in every agent session (a supply-chain decision). It needs a review of each repo and the owner's
   OK. Only the ideas were taken.
 - **Karpathy-style LLM Wiki per project.** Aetheris already has long-term recall (recall.db) and memories. A
   per-project wiki that builders keep up to date (a `docs/WIKI.md` that every builder reads first and updates last)
@@ -55,5 +55,5 @@ What was closed before the other agents resume, what was not, and why.
   `test_without_the_token_nothing_is_sent_and_the_log_names_no_secret`). It passed on rerun and 8 of 8 local runs,
   so it couldn't be reproduced. Probably a wake task from an earlier test racing the patched `_post`. Left
   for a focused look if it recurs.
-- **The v0.5.47 Play release** is on the closed `alpha` track only; promoting it beyond alpha is Ari's call in the
+- **The v0.5.47 Play release** is on the closed `alpha` track only; promoting it beyond alpha is the owner's call in the
   Play Console.
