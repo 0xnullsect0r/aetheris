@@ -90,9 +90,10 @@ def test_old_history_is_hidden_at_startup():
     for i, (k, turn, data) in enumerate(rows):
         db.ex("INSERT INTO app_events(ts,thread,kind,turn,data) VALUES(?,?,?,?,?)", t0 + i * 0.5 if i < 5 else t0 + 60 + i,
               "main", k, turn, data)
+    db.kv_set(app_hub.HIDE_KV, 0)
     assert app_hub.hide_internal_history() > 0
     evs = visible()
     kinds = [(e["kind"], e.get("turn")) for e in evs]
     assert kinds == [("message", None), ("turn_start", "to"), ("message", "to"), ("turn_end", "to")], kinds
-    assert app_hub.hide_internal_history() == 0                    # idempotent
+    assert app_hub.hide_internal_history() == 0 and app_hub.hide_internal_history(force=True) == 0   # once; idempotent
     assert hub.since(0) == [e for e in hub.since(0) if not e["kind"].startswith("internal:")]

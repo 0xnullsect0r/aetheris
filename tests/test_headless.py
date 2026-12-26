@@ -97,7 +97,7 @@ def test_headless_boot_message_and_delivery():
                     break
             msgs = [e["data"] for e in hub.page("main")[0] if e["kind"] == "message"]
             notes = [e["data"] for e in hub.page("main")[0] if e["kind"] == "notice"]
-            assert notes[-1]["source"] == "activity" and notes[-1]["kind"] == "background_turn"   # not chat
+            assert not any(n.get("kind") == "background_turn" for n in notes)   # the injected input never shows
             assert msgs[-1] == {"role": "assistant", "text": "The TestProject builder finished; tests pass.",
                                 "source": "aetheris", "urgency": "normal"}
             sent = await b.deliver("Quick note", "normal")

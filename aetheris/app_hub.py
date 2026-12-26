@@ -58,37 +58,56 @@ def is_internal(kind: str, data: dict | None) -> bool:
     return False
 
 
-def hide_internal_history() -> int:
-    """Once per start (idempotent): tag stored internal rows, and the turn events of background turns (a turn whose
-    start follows a background input within 3 s and that has no message of its own), as internal. -> rows tagged."""
+HIDE_KV = "app_internal_hidden_v1"
+
+
+def hide_internal_history(force: bool = False) -> int:
+    """Once (kv flag; force = again): tag stored internal rows, and the turn events of background turns (a turn that
+    starts within 3 s after an internal input and has no message or question of its own), as internal. One scan of
+    the table, updates by id. -> rows tagged."""
+    import bisect
+    if not force and db.kv_get(HIDE_KV):
+        return 0
     n = 0
     try:
-        rows = db.q(f"SELECT id, kind, data FROM app_events WHERE {_VISIBLE} AND kind IN ('message', 'notice') "
-                    "AND (data LIKE '%(system:%' OR data LIKE '%\"role\":\"system\"%' OR data LIKE '%background_turn%' "
-                    "OR data LIKE '%<other-lane>%' OR data LIKE '%ackground job%')")
         marks = []
-        for r in rows:
+        for r in db.q(f"SELECT id, kind, data FROM app_events WHERE {_VISIBLE} AND kind IN ('message', 'notice') "
+                      "AND (data LIKE '%(system:%' OR data LIKE '%\"role\":\"system\"%' OR data LIKE "
+                      "'%background_turn%' OR data LIKE '%<other-lane>%' OR data LIKE '%ackground job%')"):
             try:
                 d = json.loads(r["data"] or "{}")
             except ValueError:
                 continue
             if is_internal(r["kind"], d):
                 marks.append(r["id"])
-        for i in marks:
-            db.ex(f"UPDATE app_events SET kind='{INTERNAL_PREFIX}' || kind WHERE id=? AND {_VISIBLE}", i)
+        db.conn().executemany(f"UPDATE app_events SET kind='{INTERNAL_PREFIX}' || kind WHERE id=?",
+                              [(i,) for i in marks])
         n += len(marks)
-        # background turns: turn_start within 3 s after an internal input, and no message/question in that turn
-        turns = db.q(f"""SELECT DISTINCT t.turn, t.thread FROM app_events t JOIN app_events i
-            ON i.thread = t.thread AND i.kind LIKE '{INTERNAL_PREFIX}%' AND t.ts BETWEEN i.ts AND i.ts + 3
-            WHERE t.kind = 'turn_start' AND t.turn IS NOT NULL AND NOT EXISTS (
-              SELECT 1 FROM app_events m WHERE m.turn = t.turn AND m.thread = t.thread
-              AND m.kind IN ('message', 'question'))""")
-        for r in turns:
-            db.ex(f"UPDATE app_events SET kind='{INTERNAL_PREFIX}' || kind WHERE thread=? AND turn=? AND {_VISIBLE}",
-                  r["thread"], r["turn"])
-        n += len(turns)
-        if n:
-            log.info("app history: %d internal rows/turns hidden", n)
+        inputs: dict[str, list[float]] = {}
+        for r in db.q(f"SELECT thread, ts FROM app_events WHERE kind LIKE '{INTERNAL_PREFIX}%' ORDER BY ts"):
+            inputs.setdefault(r["thread"], []).append(r["ts"])
+        turns: dict[tuple, dict] = {}
+        for r in db.q(f"SELECT id, ts, thread, kind, turn FROM app_events WHERE turn IS NOT NULL AND {_VISIBLE}"):
+            t = turns.setdefault((r["thread"], r["turn"]), {"start": None, "said": False, "ids": []})
+            t["ids"].append(r["id"])
+            if r["kind"] == "turn_start":
+                t["start"] = r["ts"]
+            elif r["kind"] in ("message", "question"):
+                t["said"] = True
+        hide = []
+        for (thread, _turn), t in turns.items():
+            ts = inputs.get(thread)
+            if t["start"] is None or t["said"] or not ts:
+                continue
+            i = bisect.bisect_right(ts, t["start"]) - 1
+            if i >= 0 and t["start"] - ts[i] <= 3:
+                hide += t["ids"]
+        db.conn().executemany(f"UPDATE app_events SET kind='{INTERNAL_PREFIX}' || kind WHERE id=? AND {_VISIBLE}",
+                              [(i,) for i in hide])
+        n += len(hide)
+        db.kv_set(HIDE_KV, time.time())
+        log.info("app history: %d internal rows hidden (%d inputs, %d background-turn events)", n, len(marks),
+                 len(hide))
     except Exception:
         log.exception("hiding internal app history failed")
     return n
