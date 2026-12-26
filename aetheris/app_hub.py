@@ -274,6 +274,10 @@ class Hub:
         r = db.one("SELECT MAX(ts) ts FROM app_events WHERE thread=?", thread)
         return (r["ts"] or 0.0) if r else 0.0
 
+    def last_ts_all(self) -> dict[str, float]:
+        """{thread: its newest event time} for every thread, in one indexed pass (ix_app_events_thread_ts)."""
+        return {r["thread"]: r["ts"] or 0.0 for r in db.q("SELECT thread, MAX(ts) ts FROM app_events GROUP BY thread")}
+
     def threads_with_events(self) -> list[str]:
         return [r["thread"] for r in db.q("SELECT DISTINCT thread FROM app_events")]
 

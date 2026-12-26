@@ -19,6 +19,7 @@ log = logging.getLogger("aetheris.app")
 
 PREFIX = "/app/v1"
 PING_S = 15.0
+RETRY_MS = 1000                 # SSE reconnect delay the stream asks clients for
 STT_MAX = 10 * 1024 * 1024      # an audio upload for POST stt
 MAX_TEXT = 100_000
 MAIN_WHERE = "Aetheris app"
@@ -49,12 +50,23 @@ async def body(req: web.Request) -> dict | None:
 
 
 # ---------------------------------------------------------------- views
-def _worker_rows(project: str) -> list:
+def worker_index() -> dict[str, list]:
+    """Every worker row grouped by canonical project, oldest first: one table read for a whole thread list (it was
+    read once per project, several times over)."""
+    out: dict[str, list] = {}
+    for r in db.q("SELECT * FROM workers ORDER BY created"):
+        out.setdefault(threads.canonical(r["project"]), []).append(r)
+    return out
+
+
+def _worker_rows(project: str, index: dict | None = None) -> list:
     key = threads.canonical(project)
+    if index is not None:
+        return index.get(key, [])
     return [r for r in db.q("SELECT * FROM workers ORDER BY created") if threads.canonical(r["project"]) == key]
 
 
-def project_worker(project: str):
+def project_worker(project: str, index: dict | None = None):
     """The project's worker: one with a turn in flight; else one whose session still runs on the worker host (cut
     off from us by a restart but working, e.g. a builder while the project's canonical record is its suspended
     planner); else its canonical open worker. -> Worker | None."""
@@ -64,7 +76,7 @@ def project_worker(project: str):
     busy = [w for w in manager.workers.values() if w.busy and threads.canonical(w.project) == key]
     if busy:
         return busy[-1]
-    rows = _worker_rows(project)
+    rows = _worker_rows(project, index)
     live = [r for r in rows if r["status"] not in ("stopped", "gone") and bgprobe.is_live(r["session_id"] or "")]
     if live:
         w = manager.get_or_load(live[-1]["id"])
@@ -97,9 +109,9 @@ def _row_worker_obj(r) -> dict:
             "last_activity": (r["last_activity"] if "last_activity" in r.keys() else 0) or 0, "task": r["task"] or ""}
 
 
-def title(project: str) -> str:
+def title(project: str, index: dict | None = None) -> str:
     """Display name: the configured/stored title, else the project name as its workers spell it."""
-    rows = _worker_rows(project)
+    rows = _worker_rows(project, index)
     return threads.title(rows[-1]["project"] if rows else project)
 
 
@@ -161,7 +173,8 @@ def is_known(thread: str) -> bool:
     return p in known_projects() or bool(_worker_rows(p)) or bool(threads.thread_for(p))
 
 
-def thread_obj(thread: str, pending: dict | None = None) -> dict:
+def thread_obj(thread: str, pending: dict | None = None, index: dict | None = None, found: dict | None = None) -> dict:
+    """One thread for the list. index: worker_index() shared across a list; found: gets {thread id: its Worker}."""
     pending = _pending_by_project() if pending is None else pending
     if thread == "main":
         from . import governor
@@ -169,8 +182,10 @@ def thread_obj(thread: str, pending: dict | None = None) -> dict:
                 "paused": False, "pending_questions": sum(pending.values()), "last": _last("main"),
                 "usage": governor.status_obj()}   # weekly subscription usage governor (week %, pace, level, cap)
     p = threads.canonical(thread.split(":", 1)[1])
-    w = project_worker(p)
-    rows = _worker_rows(p)
+    w = project_worker(p, index)
+    rows = _worker_rows(p, index)
+    if found is not None:
+        found["project:" + p] = w
     if w is not None:
         wo, cwd = worker_obj(w), w.cwd
     elif rows:
@@ -178,19 +193,26 @@ def thread_obj(thread: str, pending: dict | None = None) -> dict:
     else:
         wo, cwd = None, (_paused().get(p) or {}).get("cwd")
     st = project_state(p)
-    return {"id": "project:" + p, "kind": "project", "title": title(p), "project": p,
+    return {"id": "project:" + p, "kind": "project", "title": title(p, index), "project": p,
             "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": st == "paused",
             "state": st, "archived": st == "done", "pending_questions": pending.get(p, 0),
             "last": _last("project:" + p)}
 
 
 def thread_list() -> list[dict]:
+    """Every thread for the app. Runs on the event loop (the shared SQLite connection lives there), so it reads the
+    workers table and the per-thread times once each instead of per project: it used to block the loop for seconds
+    on every call, and the app calls it after nearly every event (the SSE stream stalled, the app showed
+    'reconnecting')."""
     pending = _pending_by_project()
-    projects = [thread_obj("project:" + p, pending) for p in known_projects()]
+    index = worker_index()
+    found: dict = {}
+    projects = [thread_obj("project:" + p, pending, index, found) for p in known_projects()]
+    last_ts = hub.last_ts_all()
 
     def activity(t):
-        w = project_worker(t["project"])
-        return max(hub.last_ts(t["id"]), (getattr(w, "last_activity", 0) or 0) if w else 0)
+        w = found.get(t["id"])
+        return max(last_ts.get(t["id"], 0.0), (getattr(w, "last_activity", 0) or 0) if w else 0)
     projects.sort(key=activity, reverse=True)
     projects.sort(key=lambda t: t["archived"])   # stable: archived ones after the rest, each by activity
     return [thread_obj("main", pending)] + projects
@@ -722,6 +744,9 @@ def add_routes(app: web.Application, bot) -> None:
             since_id = int(since) if since not in (None, "") else None
         except ValueError:
             return err(422, "since must be an integer")
+        # ping=1: keep-alives as `event: ping` frames instead of comments, so an EventSource client can see them and
+        # tell a stalled link (no frame for 2-3 pings) from a quiet one, then reconnect without a page refresh
+        named_ping = req.query.get("ping") == "1"
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
                                            "X-Accel-Buffering": "no"})
         sub = hub.subscribe()   # before the replay, so nothing falls between replay and live
@@ -729,7 +754,8 @@ def add_routes(app: web.Application, bot) -> None:
             await resp.prepare(req)
             # Bytes at once: until the first ping (15 s) a proxy may hold the headers back, and the voice assistant
             # waits for this stream before it sends.
-            await resp.write(b": connected\n\n")
+            # retry: EventSource reconnects after 1 s instead of the browser default (3-5 s) when the link drops
+            await resp.write(b": connected\nretry: %d\n\n" % RETRY_MS)
             last = 0
             if since_id is not None:
                 top = hub.max_id()
@@ -746,7 +772,7 @@ def add_routes(app: web.Application, bot) -> None:
                 if sub.dropped:
                     break
                 if ev is None:
-                    await resp.write(b": ping\n\n")
+                    await resp.write(b"event: ping\ndata: {}\n\n" if named_ping else b": ping\n\n")
                     continue
                 if ev.get("id") is not None and ev["id"] <= last:
                     continue   # already sent in the replay
@@ -775,6 +801,9 @@ def add_routes(app: web.Application, bot) -> None:
         d = _device(req)
         if d is None:
             return err(400, "device channel: no device (open it through /api/device/channel)")
+        # ping=1: keep-alives as `event: ping` frames instead of comments, so an EventSource client can see them and
+        # tell a stalled link (no frame for 2-3 pings) from a quiet one, then reconnect without a page refresh
+        named_ping = req.query.get("ping") == "1"
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
                                            "X-Accel-Buffering": "no"})
         c = dhub.connect(d["id"], d["name"], d["kind"], d["scopes"], d["caps"])
