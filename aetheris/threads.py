@@ -12,6 +12,8 @@ import logging
 import os
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 
@@ -32,9 +34,35 @@ TITLES = {str(f["key"]): str(f["title"]) for f in (config.get("threads.families"
           if isinstance(f, dict) and f.get("key") and f.get("title")}
 
 
+# canonical() memo for one bulk read (the app's thread list folds every worker row of every project: without it each
+# call re-read and re-parsed kv 'project_aliases', ~80k queries per /threads and the brain's event loop pinned)
+_memo: ContextVar[dict | None] = ContextVar("threads_canonical_memo", default=None)
+
+
+@contextmanager
+def canonical_memo():
+    """Within this block canonical() reads the aliases once and caches its answers (one synchronous read only)."""
+    tok = _memo.set({}) if _memo.get() is None else None
+    try:
+        yield
+    finally:
+        if tok is not None:
+            _memo.reset(tok)
+
+
 def canonical(project: str) -> str:
+    m = _memo.get()
+    if m is None:
+        return _canonical(project, db.kv_get("project_aliases", {}) or {})
+    if project not in m:
+        if "\0aliases" not in m:
+            m["\0aliases"] = db.kv_get("project_aliases", {}) or {}
+        m[project] = _canonical(project, m["\0aliases"])
+    return m[project]
+
+
+def _canonical(project: str, al: dict) -> str:
     p = (project or "").strip().lower()
-    al = db.kv_get("project_aliases", {}) or {}
     if p in al:
         return al[p]
     for rx, key in FAMILIES:
