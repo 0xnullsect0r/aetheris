@@ -43,9 +43,9 @@ New `aetheris/hygiene.py` holds the rules; call sites use it.
    Prompts (events + proactive briefs) say the same rules.
 
 ## Tests
-`tests/test_chat_hygiene.py` (52 cases) uses the real messages above verbatim plus the two Ari quoted. Existing
+`tests/test_chat_hygiene.py` (53 cases) uses the real messages above verbatim plus the two Ari quoted. Existing
 tests updated where the old behaviour was asserted (events/archive were chat messages, background input was a
-system message, the brainless relay went to the DM). Full suite: see the commit message.
+system message, the brainless relay went to the DM). Full suite passes except test_procscan::test_live_systemd_unit_is_scanned_and_killed_whole, which also fails on the previous commit (environment).
 
 ## App follow-up (not done here, other repo)
 The app renders `notice` events inline in the timeline. To get a real separate activity feed, the clients
