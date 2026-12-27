@@ -34,6 +34,7 @@ ARCHIVE_ANSWER_RX = re.compile(r"^\W*(archive|mark (it )?done|close it)\b", re.I
 
 DONE_RX = re.compile(r"(^|\n)\W*(done|complete|completed|finished)\b", re.I)
 OWNER_RX = re.compile(r"(^|\n)\s*OWNER[- ]ONLY\s*:", re.I)
+RESUME_AT_RX = re.compile(r"^\W*RESUME-AT\W*:\W*(\d{4}-\d\d-\d\d[T ]\d\d:\d\d\S*)", re.M)   # done until then (timed_pause)
 DONE_LINE_RX = re.compile(r"(^|\n)\W*DONE\s*:")   # the explicit "DONE: <evidence>" line the loop asks for, anywhere
 FOLLOWUP_RX = re.compile(r"\b(next step|todo|to do|still (?:need|to)|remaining|not (?:yet|done)|pending|blocked|"
                          r"follow[- ]up|will (?:continue|finish)|in progress|wip)\b", re.I)
@@ -247,8 +248,10 @@ def judge(ev: dict, result: str, now: float, url_status: int | None = None) -> t
     """(pass | fail | inconclusive, reasons, evidence line). Pure: tests drive it with evidence dicts."""
     reasons, notes = [], []
     repo = ev.get("repo", "missing")
+    if repo == "missing":   # says nothing about the work: never a pass (it archived projects on another worker host)
+        return "inconclusive", ["the project directory was not found on the agent's host"], ""
     if repo != "git":
-        notes.append("no repo (one-off task)" if repo == "none" else "project directory not found")
+        notes.append("no repo (one-off task)")
         if FOLLOWUP_RX.search(result or ""):
             reasons.append("its result still mentions follow-up work")
     else:
@@ -279,10 +282,15 @@ def judge(ev: dict, result: str, now: float, url_status: int | None = None) -> t
     return ("fail" if reasons else "pass"), reasons, "; ".join(notes)
 
 
-async def verify(cwd: str, key: str, result: str, now: float) -> tuple[str, list[str], str]:
+def agent_host(w) -> dict:
+    """host.sh kwargs for the machine this agent and its project directory are on."""
+    return w._on() if hasattr(w, "_on") else {}
+
+
+async def verify(cwd: str, key: str, result: str, now: float, on: dict | None = None) -> tuple[str, list[str], str]:
     from . import host
     try:
-        rc, out = await host.sh(EVIDENCE_CMD.format(q=shlex.quote(config.expand(cwd))), 60)
+        rc, out = await host.sh(EVIDENCE_CMD.format(q=shlex.quote(config.expand(cwd))), 60, **(on or {}))
     except Exception as e:
         return "inconclusive", [f"the check could not run ({type(e).__name__})"], ""
     if rc != 0 and "repo=" not in (out or ""):
@@ -296,6 +304,23 @@ async def verify(cwd: str, key: str, result: str, now: float) -> tuple[str, list
         except Exception:
             code = 0
     return judge(parse_evidence(out), result, now, code)
+
+
+def timed_pause(key: str, result: str, now: float) -> str:
+    """A finished agent whose result has a "RESUME-AT: <ISO time>" line in the future has work due then: the
+    project is paused until that time (proactive.pauses_ended resumes it) instead of archived. -> the time, or ""."""
+    from . import availability as av, proactive
+    m = RESUME_AT_RX.search(result or "")
+    if not m:
+        return ""
+    try:
+        until = av.parse_time(m.group(1).rstrip(".,;)*`"))
+    except (ValueError, OverflowError):
+        return ""
+    if not until or until <= now:
+        return ""
+    proactive.mark_project(key, "paused", f"its agent resumes at {av.fmt_ts(until)}", until=until, by="rule")
+    return av.fmt_ts(until)
 
 
 # ---------------------------------------------------------------- decision (pure)
@@ -675,7 +700,7 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     verdict, reasons, evidence = None, [], ""
     e = _state().get(key) or {}
     if kind == "done":
-        verdict, reasons, evidence = await verify(w.cwd, key, raw, now)
+        verdict, reasons, evidence = await verify(w.cwd, key, raw, now, agent_host(w))
         if verdict == "inconclusive" and any("CI run is still" in r for r in reasons):
             verdict = "ci_wait"     # CI is running: wait for it, never send the agent back for that
     choice = decide(kind, verdict, resumes_of(key), idle_s, now)
@@ -685,6 +710,10 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         a.review.append(f"{title}: limbo rule would {choice} ({kind}{', ' + verdict if verdict else ''})")
         return "dry:" + choice
     from . import runstate
+    if choice == "archive" and (when := timed_pause(key, raw, now)):
+        a.actions.append(f"paused {title} until {when}: done for now, its agent has work due then")
+        note(key, "paused", now)
+        return "paused"
     if choice == "archive":
         runstate.archive(key, f"limbo rule: done verified ({evidence})", "new work for it")
         a.actions.append(f"archived {title}: its agent reported done and the check passed ({evidence or 'ok'})")

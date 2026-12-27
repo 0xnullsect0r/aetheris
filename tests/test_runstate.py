@@ -175,7 +175,7 @@ def _tick(monkeypatch, ws, results, refuse=None, verdict="pass", now=NOW):
         a.started.append(w)
         return True
 
-    async def verify(cwd, key, result, now_):
+    async def verify(cwd, key, result, now_, on=None):
         return verdict, ([] if verdict == "pass" else ["1 uncommitted file(s)"]), "head abc"
 
     async def next_step(w, result):

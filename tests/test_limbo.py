@@ -77,7 +77,7 @@ def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, r
         db.kv_set(limbo.KV, {"proj": {"resumes": resumes}})
     marks, sent, questions = [], [], []
 
-    async def verify(cwd, key, result_, now):
+    async def verify(cwd, key, result_, now, on=None):
         return check
 
     async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
@@ -338,3 +338,27 @@ def test_never_two_questions_for_one_project_in_one_tick():
     assert q4 != q1 and n_questions() == 3
 
 
+
+
+def test_the_check_runs_on_the_agents_host_and_a_missing_directory_is_never_a_pass(monkeypatch):
+    from aetheris import host
+    seen = []
+
+    async def sh(cmd, timeout=60, **kw):
+        seen.append(kw)
+        return 0, "repo=missing"
+    monkeypatch.setattr(host, "sh", sh)
+    w = W()
+    w._on = lambda: {"target": "user@other-host"}
+    verdict, reasons, _ = asyncio.run(limbo.verify(w.cwd, "proj", "DONE: ok", NOW, limbo.agent_host(w)))
+    assert seen == [{"target": "user@other-host"}] and verdict == "inconclusive" and "not found" in reasons[0]
+    assert limbo.agent_host(W()) == {}
+
+
+def test_done_with_a_later_resume_time_is_paused_until_then(monkeypatch):
+    iso = time.strftime("%Y-%m-%dT%H:%M+00:00", time.gmtime(NOW + 86400))
+    out, marks, sent, *_ = run_handle(f"DONE: first part\nRESUME-AT: {iso}", monkeypatch)
+    assert out == "paused" and marks[0][:2] == ("proj", "paused") and not sent
+    old = time.strftime("%Y-%m-%dT%H:%M+00:00", time.gmtime(NOW - 86400))
+    for line in (f"RESUME-AT: {old}", "RESUME-AT: 2099-99-99T10:00"):
+        assert run_handle("DONE: first part\n" + line, monkeypatch)[0] == "archived"

@@ -226,7 +226,8 @@ def owner_continue_message(items: str) -> str:
     return (f"({config.NAME}) Noted the items only {config.OWNER} can do ({items[:300]}); they are bundled for "
             f"{config.OWNER}. Don't wait for them: continue now with everything else in the project, assuming your "
             "recommended option where a decision is pending. If truly nothing else is left, reply with one line "
-            "starting DONE: and the restore trigger (what must happen before work can resume).")
+            "starting DONE: and the restore trigger (what must happen before work can resume). If work is due at a "
+            "known time, add a line RESUME-AT: with its ISO date, time and UTC offset: you are resumed then.")
 
 
 # ---------------------------------------------------------------- owner bundle, restore triggers
@@ -447,7 +448,11 @@ async def enforce(open_keys: dict, busy_keys: set, manager, a, now: float, sessi
                 continue
             try:
                 if kind == "done":
-                    verdict, reasons, ev = await limbo.verify(w.cwd, key, raw, now)
+                    verdict, reasons, ev = await limbo.verify(w.cwd, key, raw, now, limbo.agent_host(w))
+                    if verdict == "pass" and (when := limbo.timed_pause(key, raw, now)):
+                        a.actions.append(f"paused {threads.title(key)} until {when}: its agent has work due then")
+                        snap[key]["paused"] = f"until {when}"
+                        continue
                     if verdict == "pass":
                         archive(key, f"done, verified ({ev or 'ok'})", "new work for it")
                         a.actions.append(f"archived {threads.title(key)}: done and verified ({ev or 'ok'})")

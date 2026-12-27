@@ -29,7 +29,7 @@ def reset():
 
 
 def handle(monkeypatch, result, key="proj", check=("pass", [], "head abc")):
-    async def verify(cwd, key_, result_, now):
+    async def verify(cwd, key_, result_, now, on=None):
         verify.n += 1
         return check
     verify.n = 0
@@ -133,7 +133,7 @@ def test_no_open_project_is_left_unexplained_after_a_tick(monkeypatch):
     m = Manager()
     old = time.time() - 3 * 3600
 
-    async def verify(cwd, key, result, now):
+    async def verify(cwd, key, result, now, on=None):
         return "pass", [], "head abc; CI completed/success"
     monkeypatch.setattr(limbo, "verify", verify)
 
@@ -192,7 +192,7 @@ def test_no_flip_flop_when_ci_is_running_or_the_agent_is_mid_turn(monkeypatch):
     # 2. CI still running: wait (explained), never resume
     sent = []
 
-    async def verify(cwd, key, result, now):
+    async def verify(cwd, key, result, now, on=None):
         return "inconclusive", ["the latest CI run is still queued"], "head abc"
 
     async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
