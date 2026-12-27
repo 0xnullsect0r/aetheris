@@ -34,6 +34,7 @@ ARCHIVE_ANSWER_RX = re.compile(r"^\W*(archive|mark (it )?done|close it)\b", re.I
 
 DONE_RX = re.compile(r"(^|\n)\W*(done|complete|completed|finished)\b", re.I)
 OWNER_RX = re.compile(r"(^|\n)\s*OWNER[- ]ONLY\s*:", re.I)
+DONE_LINE_RX = re.compile(r"(^|\n)\W*DONE\s*:")   # the explicit "DONE: <evidence>" line the loop asks for, anywhere
 FOLLOWUP_RX = re.compile(r"\b(next step|todo|to do|still (?:need|to)|remaining|not (?:yet|done)|pending|blocked|"
                          r"follow[- ]up|will (?:continue|finish)|in progress|wip)\b", re.I)
 
@@ -204,7 +205,7 @@ def classify(result: str) -> str:
     text = (result or "").strip()
     if OWNER_RX.search(text) or WAITING_RX.search(text[-800:]):
         return "owner"
-    if DONE_RX.search(text[:400]):
+    if DONE_RX.search(text[:400]) or DONE_LINE_RX.search(text):
         return "done"
     return "unfinished"
 

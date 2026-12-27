@@ -479,3 +479,13 @@ def test_open_items_ignore_report_prose_and_ledgers():
     assert runstate.open_items("", report) == []
     assert runstate.open_items("", "Shipped v2. Next step: wire the export.") == ["Next step: wire the export"]
     assert "private/LEDGER.md" not in runstate.OPEN_FILES
+
+
+def test_a_done_line_at_the_end_counts_and_quoted_markers_are_not_items():
+    """Live 12-26: a report ending in "DONE: ..." was read as unfinished, and its sentence describing the markers
+    ('"next step:" or "still need" in a result') came back as an open item."""
+    report = ("Long report first.\n" * 40 + 'It now reads only real to-do markers: unchecked boxes and "next step:" '
+              'or "still need" in a result.\n\nDONE: guard deployed (a009db7)')
+    assert limbo.classify(report) == "done"
+    assert runstate.open_items("", report) == []
+    assert runstate.open_items("", "Shipped. Next step: docs.") == ["Next step: docs"]

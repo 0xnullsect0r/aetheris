@@ -190,6 +190,9 @@ def open_items(file_lines: str, result: str) -> list[str]:
             items.append(line[:200])
     for m in _FOLLOW_RX.finditer(result or ""):
         s = m.group(0).strip()
+        pre = s[:s.lower().find(m.group(1).lower())]
+        if pre.count('"') % 2 or pre.count("`") % 2 or pre.count("“") > pre.count("”"):
+            continue     # the marker is quoted (the agent describing markers), not an open item
         if s and s not in items:
             items.append(s[:200])
     return items[:6]
