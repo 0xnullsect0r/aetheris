@@ -469,3 +469,13 @@ def test_spare_work_never_restarts_excluded_projects(monkeypatch):
     started.clear()
     assert asyncio.run(runstate.govern(FakeManager(ws), proactive.Audit(), now=NOW)) == [] and started == []
     config.C["runstate"]["never_restart"] = []
+
+
+def test_open_items_ignore_report_prose_and_ledgers():
+    """Live 12-26: a finished report ("4 projects got their next step", "Each next step now also checks ...") and an
+    old ledger line were sent back to the agent as its open items."""
+    report = ("On the first tick after the restart, 4 projects got their next step. Each next step now also checks "
+              "the agent's own host, not just whether any host has room.")
+    assert runstate.open_items("", report) == []
+    assert runstate.open_items("", "Shipped v2. Next step: wire the export.") == ["Next step: wire the export"]
+    assert "private/LEDGER.md" not in runstate.OPEN_FILES
