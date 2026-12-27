@@ -525,4 +525,168 @@ async def govern(manager, a, sessions=None, now: float | None = None) -> list[st
                        "note": f"restore deferred; restore when: {e.get('trigger', '')}"[:300]}
             db.kv_set("project_state", ps)
     db.kv_set(KV_RESTORE, rs)
+    slots = wave - len(revived)
+    if slots > 0 and cfg("spare_work", True) and budget_margin_ok(now):
+        try:
+            revived += await spare_work(manager, a, sessions, now, slots)
+        except Exception:
+            log.exception("runstate: spare work failed")
     return revived
+
+
+def budget_margin_ok(now: float | None = None) -> bool:
+    """Room for extra work: weekly usage at least runstate.spare_margin_points under the pace line."""
+    from . import governor
+    try:
+        st = governor.state(now)
+    except Exception:
+        return False
+    if not st.get("known"):
+        return False
+    return float(st["used"]) + float(cfg("spare_margin_points", 2) or 0) <= float(st["budget"])
+
+
+# ---------------------------------------------------------------- overload: pull the newest agents back
+KV_THROTTLED = "runstate_throttled"   # wid -> {"host", "at", "why"}
+
+
+def overloaded(ld: dict) -> str | None:
+    """Hard overload (pure): load per CPU or memory over the start limits by runstate.throttle_factor / margin.
+    Starts stop at the plain limits, running agents are pulled back only here (hysteresis, no flapping)."""
+    from . import placement
+    if not ld:
+        return None
+    max_load, max_mem = placement._limits()
+    f = float(cfg("throttle_factor", 1.5) or 1.5)
+    per = ld["load1"] / max(1, ld["cpus"])
+    if per > max_load * f:
+        return f"load {ld['load1']:.0f} on {ld['cpus']} CPUs"
+    if ld["mem_percent"] > min(99.0, max_mem + float(cfg("throttle_mem_margin", 8) or 8)):
+        return f"memory {ld['mem_percent']:.0f}% used"
+    return None
+
+
+def pick_newest(ws: list):
+    """The agent to pull back first (pure): least important project (governor rank, highest first), then the most
+    recently started turn."""
+    from . import governor
+    cands = [w for w in ws if getattr(w, "busy", False) or w.proc_alive()]
+    if not cands:
+        return None
+    return max(cands, key=lambda w: (governor.rank(w.project), float(getattr(w, "started_at", 0) or 0)))
+
+
+async def throttle(manager, a, now: float | None = None, load_fn=None) -> list[str]:
+    """Each host over the hard limit gets its newest (least important) running agent halted, one per host per
+    tick; it is a `compute` project until its host has headroom again, then the invariant resumes it in the same
+    session. Owner-requested turns are never pulled back. -> the worker ids halted."""
+    from . import governor, hold, placement
+    now = now or time.time()
+    if hold.active() or not cfg("throttle", True):
+        return []
+    load_fn = load_fn or placement.host_load
+    out = []
+    th = db.kv_get(KV_THROTTLED, {}) or {}
+    for h in [h for h in placement.hosts().values() if h.enabled]:
+        try:
+            why = overloaded(await load_fn(h))
+        except Exception:
+            why = None
+        if not why:
+            continue
+        ws = [w for w in list(getattr(manager, "workers", {}).values())
+              if placement.host_id(w) == h.id and not governor.exempt(w.project, now)
+              and now - float(getattr(w, "started_at", 0) or 0) > float(cfg("throttle_min_run_s", 120) or 0)]
+        w = pick_newest(ws)
+        if w is None:
+            continue
+        try:
+            await w.halt(f"{h.label} overloaded ({why}): pulled back until it has headroom")
+        except Exception as e:
+            log.warning("throttle: halting %s failed: %s", w.id, e)
+            continue
+        th[w.id] = {"host": h.id, "at": now, "why": f"{h.label} overloaded ({why})"}
+        out.append(w.id)
+        a.actions.append(f"pulled back {w.id} ({threads.title(w.project)}): {h.label} is overloaded ({why}); it "
+                         "resumes in the same session when the host has headroom")
+        db.audit("aetheris", "runstate_throttle", f"{w.id} ({w.project}) on {h.id}: {why}")
+    db.kv_set(KV_THROTTLED, {k: v for k, v in th.items() if now - float(v.get("at") or 0) < 86400})
+    return out
+
+
+async def host_room(manager, w) -> tuple[bool, str]:
+    """May w start on its own host now (agent cap, load, memory at the plain limits)?"""
+    from . import placement
+    try:
+        h = placement.host_of(w)
+    except Exception:
+        return True, ""
+    live = placement.live_on(manager, h.id, exclude=w)
+    if live >= h.max_agents:
+        return False, f"{h.label} full ({live}/{h.max_agents} agents)"
+    try:
+        why = placement.over_limits(await placement.host_load(h))
+    except Exception:
+        why = None
+    return (False, f"{h.label} {why}") if why else (True, "")
+
+
+# ---------------------------------------------------------------- under pace: spare work
+KV_SPARE = "runstate_spare_checked"   # key -> ts: archived project looked at for open items (no repeat within a day)
+
+
+async def spare_work(manager, a, sessions=None, now: float | None = None, slots: int = 1,
+                     items_fn=None) -> list[str]:
+    """Under budget pace with compute free (after revived projects): restore archived projects whose notes still
+    list open items (unchecked boxes / TODO lines in HANDOFF, PLAN, LOOSE-ENDS, TODO), most recently archived
+    first, never one the owner archived themself. At most `slots` per tick and runstate.spare_max_checks repos
+    looked at per tick (each a quick command on its host). -> the keys restored."""
+    from . import placement, proactive
+    now = now or time.time()
+    if slots <= 0:
+        return []
+    ps = db.kv_get("project_state", {}) or {}
+    checked = db.kv_get(KV_SPARE, {}) or {}
+    max_age = float(cfg("spare_max_age_days", 30) or 30) * 86400
+    cands = sorted(((k, v) for k, v in ps.items()
+                    if (v or {}).get("state") == "done" and v.get("by") not in ("owner", "app")
+                    and now - float(v.get("ts") or 0) < max_age and now - float(checked.get(k, 0)) > 86400),
+                   key=lambda kv: -float(kv[1].get("ts") or 0))
+    out = []
+    looked = 0
+    for key, prev in cands:
+        if len(out) >= slots or looked >= int(cfg("spare_max_checks", 4) or 4):
+            break
+        row = db.one("SELECT * FROM workers WHERE project=? OR project=? ORDER BY created DESC LIMIT 1",
+                     key, threads.title(key))
+        if row is None:
+            continue
+        w = manager.get_or_load(row["id"]) if hasattr(manager, "get_or_load") else manager.get(row["id"])
+        if w is None:
+            continue
+        looked += 1
+        checked[key] = now
+        if items_fn is not None:
+            items = await items_fn(w)
+        else:
+            try:
+                target, _ = placement.target_of(w)
+                _rc, txt = await placement.sh(target, OPEN_CMD.format(q=shlex.quote(config.expand(w.cwd))), 30)
+            except Exception:
+                txt = ""
+            items = open_items(txt, "")
+        if not items:
+            continue
+        proactive.mark_project(key, "active", f"spare work under budget pace: {len(items)} open item(s) in its "
+                               "notes", by="rule")
+        ok, why = await start_next(w, row, key, a, manager, sessions, "spare work under budget pace",
+                                   next_step_message(items))
+        if ok:
+            out.append(key)
+            a.actions.append(f"started spare work on {threads.title(key)} (budget under pace): {items[0][:120]}")
+        else:
+            ps2 = db.kv_get("project_state", {}) or {}   # refused (compute/budget): archived as it was, quietly
+            ps2[key] = dict(prev)
+            db.kv_set("project_state", ps2)
+    db.kv_set(KV_SPARE, {k: v for k, v in checked.items() if now - v < 7 * 86400})
+    return out

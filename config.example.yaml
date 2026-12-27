@@ -547,6 +547,16 @@ runstate:                          # two states only: every project is running (
                                    # option (first option, else "go with your recommendation"); the owner is told
   revive_under_pace: true          # under budget pace with compute free, projects archived unfinished (resume cap)
                                    # are restored, a wave per tick, so the weekly budget is used by the reset
+  throttle: true                   # a host over the hard limit gets its newest (least important) running agent
+                                   # pulled back, one per host per tick; it resumes in the same session with headroom
+  throttle_factor: 1.5             # hard limit = workers.max_load_per_cpu x this (starts stop at the plain limit)
+  throttle_mem_margin: 8           # ... or memory over workers.max_mem_percent + this many points
+  throttle_min_run_s: 120          # an agent started less than this ago is not pulled back
+  spare_work: true                 # under pace (by spare_margin_points) with compute free: restore archived projects
+                                   # whose HANDOFF/PLAN/TODO notes still list open items (never one the owner archived)
+  spare_margin_points: 2
+  spare_max_checks: 4              # archived repos looked at per tick
+  spare_max_age_days: 30           # only projects archived within this many days
 
 limbo:                             # "no suspended limbo": every open project is running, archived (done, verified)
                                    # or waiting on the owner; enforced by the proactive loop every tick

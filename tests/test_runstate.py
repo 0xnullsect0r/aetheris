@@ -306,3 +306,117 @@ def test_a_crash_looping_agent_is_archived_unfinished_not_restarted_forever(monk
     out, a = _tick(monkeypatch, [w], {"loop": "Crashed again; will continue"})
     assert out["loop"][0] == "archived" and not w.busy
     assert db.kv_get(runstate.KV_RESTORE)["loop"]["revive"] is True
+
+
+# ---------------------------------------------------------------- overload: newest agents pulled back
+def _hosts(monkeypatch, loads, cap=6):
+    from aetheris import placement
+    hs = {hid: placement.Host(hid, "", "/x", "/h", hid.upper(), cap) for hid in loads}
+    monkeypatch.setattr(placement, "hosts", lambda: hs)
+    monkeypatch.setattr(placement, "host_id", lambda w: w.host)
+    monkeypatch.setattr(placement, "host_of", lambda w: hs[w.host])
+
+    async def load(h, run=None, max_age=20):
+        return loads[h.id]
+    monkeypatch.setattr(placement, "host_load", load)
+    config.C.setdefault("workers", {}).update(max_load_per_cpu=0.85, max_mem_percent=85)
+    return hs
+
+
+class RunW(FakeW):
+    def __init__(self, wid, project, host, started):
+        super().__init__(wid, project)
+        self.host, self.started_at, self.busy, self.halted = host, started, True, None
+
+    def proc_alive(self):
+        return self.busy
+
+    async def halt(self, why):
+        self.busy, self.halted = False, why
+
+
+def test_overload_has_hysteresis():
+    config.C.setdefault("workers", {}).update(max_load_per_cpu=0.85, max_mem_percent=85)
+    assert runstate.overloaded({"load1": 10, "cpus": 8, "mem_percent": 50}) is None      # 1.25/CPU: starts stop only
+    assert runstate.overloaded({"load1": 12, "cpus": 8, "mem_percent": 50})              # 1.5/CPU > 1.275
+    assert runstate.overloaded({"load1": 1, "cpus": 8, "mem_percent": 95})
+    assert runstate.overloaded({}) is None
+
+
+def test_the_newest_least_important_agent_is_pulled_back_one_per_host(monkeypatch):
+    reset()
+    _hosts(monkeypatch, {"pc": {"load1": 40, "cpus": 16, "mem_percent": 60},
+                         "srv": {"load1": 2, "cpus": 8, "mem_percent": 40}})
+    config.C.setdefault("governor", {})["priority_projects"] = ["vip"]
+    ws = [RunW("a", "old", "pc", NOW - 7200), RunW("b", "new", "pc", NOW - 600),
+          RunW("c", "vip", "pc", NOW - 300), RunW("d", "fresh", "pc", NOW - 30),     # started 30 s ago: left
+          RunW("e", "calm", "srv", NOW - 100)]
+    a = proactive.Audit()
+    out = asyncio.run(runstate.throttle(FakeManager(ws), a, NOW))
+    assert out == ["b"] and ws[1].halted and not ws[0].halted and not ws[2].halted and ws[4].busy
+    assert "PC" in db.kv_get(runstate.KV_THROTTLED)["b"]["why"]
+    assert runstate.classify({"refused": db.kv_get(runstate.KV_THROTTLED)["b"]["why"]})[0] == "compute"
+    config.C["governor"]["priority_projects"] = []
+
+
+def test_a_pulled_back_agent_waits_for_headroom_on_its_own_host(monkeypatch):
+    reset()
+    _hosts(monkeypatch, {"pc": {"load1": 15, "cpus": 16, "mem_percent": 60},
+                         "srv": {"load1": 1, "cpus": 8, "mem_percent": 40}})
+    w = RunW("b", "new", "pc", NOW - 600)
+    w.busy = False
+    ok, why = asyncio.run(runstate.host_room(FakeManager([w]), w))
+    assert not ok and "PC" in why and runstate.cause_of(why) == "compute"
+    _hosts(monkeypatch, {"pc": {"load1": 4, "cpus": 16, "mem_percent": 60}})
+    assert asyncio.run(runstate.host_room(FakeManager([w]), w))[0]
+
+
+# ---------------------------------------------------------------- under pace: spare work
+def test_spare_work_restores_archived_projects_with_open_items(monkeypatch):
+    reset()
+    db.ex("DELETE FROM workers")
+    ws = []
+    for i, (p, by) in enumerate((("todo", "rule"), ("mine", "owner"), ("clean", "rule"))):
+        db.ex("INSERT INTO workers(id, project, cwd, status, created) VALUES(?,?,?,?,?)", f"w{i}", p, f"/tmp/{p}",
+              "idle", NOW)
+        ws.append(FakeW(f"w{i}", p))
+    db.kv_set("project_state", {p: {"state": "done", "by": by, "ts": NOW - 3600 * (i + 1)}
+                                for i, (p, by) in enumerate((("todo", "rule"), ("mine", "owner"), ("clean", "rule")))})
+    monkeypatch.setattr(proactive, "tell_archived", lambda *a, **k: True)
+
+    async def items(w):
+        return ["HANDOFF.md:3:- [ ] wire the export"] if w.project == "todo" else []
+    started = []
+
+    async def start_next(w_, latest, key, a, manager, sessions, why, prompt=None):
+        started.append((key, prompt))
+        return True, ""
+    monkeypatch.setattr(runstate, "start_next", start_next)
+    a = proactive.Audit()
+    out = asyncio.run(runstate.spare_work(FakeManager(ws), a, now=NOW, slots=2, items_fn=items))
+    assert out == ["todo"] and "wire the export" in started[0][1]
+    ps = db.kv_get("project_state")
+    assert ps["todo"]["state"] == "active" and ps["mine"]["state"] == "done" and ps["clean"]["state"] == "done"
+    # nothing is looked at again within a day
+    assert asyncio.run(runstate.spare_work(FakeManager(ws), proactive.Audit(), now=NOW + 600, slots=2,
+                                           items_fn=items)) == []
+
+
+def test_govern_spawns_spare_work_only_with_budget_margin(monkeypatch):
+    reset()
+    from aetheris import governor
+    monkeypatch.setattr(runstate, "budget_state", lambda now=None: ("under", "week 40% used vs 60% pace"))
+
+    async def room(manager):
+        return True, "headroom"
+    monkeypatch.setattr(runstate, "compute_state", room)
+    calls = []
+
+    async def spare(manager, a, sessions=None, now=None, slots=1, items_fn=None):
+        calls.append(slots)
+        return ["x"]
+    monkeypatch.setattr(runstate, "spare_work", spare)
+    monkeypatch.setattr(governor, "state", lambda now=None: {"known": True, "used": 40.0, "budget": 60.0})
+    assert asyncio.run(runstate.govern(FakeManager([]), proactive.Audit(), now=NOW)) == ["x"] and calls == [2]
+    monkeypatch.setattr(governor, "state", lambda now=None: {"known": True, "used": 59.0, "budget": 60.0})
+    assert asyncio.run(runstate.govern(FakeManager([]), proactive.Audit(), now=NOW)) == []

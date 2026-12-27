@@ -680,6 +680,14 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
             a.refused[w.id] = f"no compute headroom: {cwhy}"
             a.info.append(f"{threads.title(w.project)}: {w.id} next step held: {a.refused[w.id]}")
             return False
+        try:
+            room, cwhy = await runstate.host_room(manager, w)
+        except Exception:
+            room, cwhy = True, ""
+        if not room:   # its own host is full or overloaded (e.g. it was just pulled back): wait for headroom there
+            a.refused[w.id] = f"no compute headroom on its host: {cwhy}"
+            a.info.append(f"{threads.title(w.project)}: {w.id} next step held: {a.refused[w.id]}")
+            return False
     held = resume_policy.check(w, manager, len(a.started), ignore_backoff=next_step)
     if held:
         a.info.append(f"{threads.title(w.project)}: {w.id} not restarted ({why}): {held}")
@@ -1165,6 +1173,14 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         except Exception:
             log.exception("limbo: answered questions failed")
         if two_state:
+            try:
+                for wid in await runstate.throttle(manager, a, now):
+                    w_ = manager.get(wid)
+                    if w_ is not None:     # pulled back this tick: a compute project now, not running
+                        busy_keys.discard(threads.canonical(w_.project))
+                        a.refused[wid] = (db.kv_get(runstate.KV_THROTTLED, {}) or {}).get(wid, {}).get("why", "")
+            except Exception:
+                log.exception("runstate: throttle failed")
             await runstate.enforce(open_keys, busy_keys | reattached_live, manager, a, now, sessions=sessions,
                                    owner_paused=owner_paused, explained=explained)
             try:
