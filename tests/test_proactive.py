@@ -38,6 +38,8 @@ def reset(limbo_rule: bool = False):
     config.C.setdefault("limbo", {})["enabled"] = limbo_rule
     # the two-state invariant (aetheris.runstate) has its own tests (test_runstate.py); these cover the legacy path
     config.C.setdefault("runstate", {})["enabled"] = False
+    # next steps check real host headroom (runstate.compute_state reads this machine's load): never the test host's
+    config.C.setdefault("workers", {}).update(max_load_per_cpu=1e6, max_mem_percent=101)
 
 
 def add(m: Manager, project, status="idle", turns=1, kind="builder", result="did things", busy=False,
