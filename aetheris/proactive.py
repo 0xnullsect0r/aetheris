@@ -829,6 +829,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     # its byte offset; else a session-log relay). The outcome is reported, never assumed (the audit used to say
     # "re-attached" for attaches that then timed out, live 12-25)
     owner_lines: list[str] = []
+    reattached_live: set[str] = set()      # re-attached this tick and still running on the host: working
     if acting() and sessions and hasattr(manager, "reattach_orphans"):
         ids = manager.reattach_orphans(sessions)
         res = (await manager.orphan_results(ids, float(config.get("stall.reattach_wait_seconds") or 20))
@@ -840,6 +841,8 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if out == "relay":
                 a.actions.append(f"re-attached the output of the agent in thread '{name}' after a restart")
             elif out == "attached":
+                if w_:
+                    reattached_live.add(threads.canonical(w_.project))
                 a.actions.append(f"re-attached the agent in thread '{name}' after a restart (it kept running)")
                 owner_lines.append(f"{name}: cut off by a restart, still running on its host; re-attached, its "
                                    "output flows again")
@@ -954,6 +957,10 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         state = w.live_state(sessions)
         live_by_project[key] = f"{w.id} {state}"
         res = " ".join((latest["last_result"] or "").split())
+        if key in reattached_live and not any(x.busy for x in ws):
+            a.info.append(f"{threads.title(key)}: working (re-attached this tick, still running on its host)")
+            busy_keys.add(key)
+            continue
         if state == "running" or any(x.busy for x in ws):
             bw = next((x for x in ws if x.busy), w)
             idle = now - (getattr(bw, "last_activity", 0) or now)
@@ -1158,7 +1165,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         except Exception:
             log.exception("limbo: answered questions failed")
         if two_state:
-            await runstate.enforce(open_keys, busy_keys, manager, a, now, sessions=sessions,
+            await runstate.enforce(open_keys, busy_keys | reattached_live, manager, a, now, sessions=sessions,
                                    owner_paused=owner_paused, explained=explained)
             try:
                 await runstate.govern(manager, a, sessions=sessions, now=now)

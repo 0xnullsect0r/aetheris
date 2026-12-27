@@ -400,8 +400,8 @@ def answer_pending(w, text: str, images: list[str] | None = None) -> bool:
     from . import api
     from .bot import resolve_choice
     q = pending_question(w)
-    if not q:
-        return False
+    if not q or (text and not images and junk_answer(text)):
+        return False      # a wordless message ("?", "/") is a message to the agent, never the answer
     ans = resolve_choice(text, json.loads(q["options"] or "[]")) if text else ""
     if images:
         metas = [m for m in (attachments.get(a) for a in images) if m]
