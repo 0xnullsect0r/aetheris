@@ -502,7 +502,7 @@ async def govern(manager, a, sessions=None, now: float | None = None) -> list[st
     for key, e in sorted(rs.items(), key=lambda kv: kv[1].get("at", 0)):
         if len(revived) >= wave:
             break
-        if not e.get("revive"):
+        if not e.get("revive") or never_restart(key):
             continue
         row = db.one("SELECT id FROM workers WHERE project=? OR project=? ORDER BY created DESC LIMIT 1",
                      key, threads.title(key))
@@ -631,6 +631,40 @@ async def host_room(manager, w) -> tuple[bool, str]:
     return (False, f"{h.label} {why}") if why else (True, "")
 
 
+# ---------------------------------------------------------------- never restarted by the loop
+_GIVEN_UP_RX = re.compile(r"\b(scrapped|scrap(?:ped)? it|gave up|give up|given up|abandon(?:ed)?|"
+                          r"(?:do not|don'?t|never) (?:restore|restart|resume|reopen|revive)|stays? archived|"
+                          r"closed testing|testing only|keep (?:it )?closed)\b", re.I)
+
+
+def never_restart(key: str) -> str | None:
+    """Why the loop must never restore this archived project by itself (None = it may): listed in
+    runstate.never_restart (config), archived by the owner (app or the owner's own word, now or ever), or an active
+    memory note that names it with "scrapped", "gave up", "do not restart", "stays archived", "testing only" ..."""
+    key = threads.canonical(key)
+    if key in {threads.canonical(p) for p in cfg("never_restart") or []}:
+        return "listed in runstate.never_restart"
+    st = (db.kv_get("project_state", {}) or {}).get(key) or {}
+    if st.get("state") == "done" and st.get("by") in ("owner", "app"):
+        return f"archived by the owner ({st.get('by')})"
+    if db.one("SELECT 1 FROM audit WHERE action='project_mark' AND (detail LIKE ? OR detail LIKE ?) LIMIT 1",
+              f"{key}: done by owner%", f"{key}: done by app%"):
+        return "archived by the owner before"
+    names = {key, threads.title(key).lower()}
+    try:
+        rows = db.q("SELECT id, text FROM memories WHERE active=1")
+    except Exception:
+        rows = []
+    for r in rows:
+        text = r["text"] or ""
+        if not _GIVEN_UP_RX.search(text):
+            continue
+        low = text.lower()
+        if any(n and re.search(rf"(?<![\w-]){re.escape(n.lower())}(?![\w-])", low) for n in names):
+            return f"memory #{r['id']}: {text[:120]}"
+    return None
+
+
 # ---------------------------------------------------------------- under pace: spare work
 KV_SPARE = "runstate_spare_checked"   # key -> ts: archived project looked at for open items (no repeat within a day)
 
@@ -639,7 +673,7 @@ async def spare_work(manager, a, sessions=None, now: float | None = None, slots:
                      items_fn=None) -> list[str]:
     """Under budget pace with compute free (after revived projects): restore archived projects whose notes still
     list open items (unchecked boxes / TODO lines in HANDOFF, PLAN, LOOSE-ENDS, TODO), most recently archived
-    first, never one the owner archived themself. At most `slots` per tick and runstate.spare_max_checks repos
+    first, never one never_restart() excludes (config list, the owner's archive, a "scrapped"/"gave up" note). At most `slots` per tick and runstate.spare_max_checks repos
     looked at per tick (each a quick command on its host). -> the keys restored."""
     from . import placement, proactive
     now = now or time.time()
@@ -660,6 +694,10 @@ async def spare_work(manager, a, sessions=None, now: float | None = None, slots:
         row = db.one("SELECT * FROM workers WHERE project=? OR project=? ORDER BY created DESC LIMIT 1",
                      key, threads.title(key))
         if row is None:
+            continue
+        why_not = never_restart(key)
+        if why_not:
+            checked[key] = now
             continue
         w = manager.get_or_load(row["id"]) if hasattr(manager, "get_or_load") else manager.get(row["id"])
         if w is None:

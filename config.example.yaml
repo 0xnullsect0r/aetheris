@@ -557,6 +557,10 @@ runstate:                          # two states only: every project is running (
   spare_margin_points: 2
   spare_max_checks: 4              # archived repos looked at per tick
   spare_max_age_days: 30           # only projects archived within this many days
+  never_restart: []                # never restored by the loop (spare work, revival): e.g. scrapped or given-up
+                                   # projects, ones kept closed. Also excluded without listing: projects the owner
+                                   # archived (app or their word), and ones an active memory note calls scrapped,
+                                   # given up, "do not restart", "stays archived" or "testing only"
 
 limbo:                             # "no suspended limbo": every open project is running, archived (done, verified)
                                    # or waiting on the owner; enforced by the proactive loop every tick

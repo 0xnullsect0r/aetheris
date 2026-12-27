@@ -359,7 +359,8 @@ DEFAULTS: dict = {
     # may not run are the owner's pause/hold, compute headroom and the weekly budget pace. Enforced every tick.
     "runstate": {"enabled": True, "auto_answer_minutes": 10, "revive_under_pace": True,
                  "throttle": True, "throttle_factor": 1.5, "throttle_mem_margin": 8, "throttle_min_run_s": 120,
-                 "spare_work": True, "spare_margin_points": 2, "spare_max_checks": 4, "spare_max_age_days": 30},
+                 "spare_work": True, "spare_margin_points": 2, "spare_max_checks": 4, "spare_max_age_days": 30,
+                 "never_restart": []},   # projects the loop never restores by itself (scrapped, given up, on hold)
     "limbo": {"enabled": True, "idle_minutes": 5, "resume_cap": 8, "window_hours": 6, "cooldown_minutes": 30,
               "head_max_age_days": 0, "exempt_projects": [], "live_urls": {}, "pinned_projects": []},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
