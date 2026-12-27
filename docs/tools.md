@@ -198,13 +198,15 @@ Every planner and builder gets the `aetheris` MCP server (`python -m aetheris.wo
 
 ### `ask_human(question: str, options: list[str] | None = None, urgency: str = "normal")`
 
-Ask the owner a question and wait for the answer (can take minutes to hours; they may be away or asleep).
-It goes to the orchestrator, which asks the owner in its own words.
+Ask the owner a question. It never stops you: it waits briefly for a quick answer (often given at once from
+memory), then returns and you carry on with your recommended option and any other work; the real answer then
+arrives as a message (by default the recommendation is confirmed after about 10 minutes). It goes to the
+orchestrator, which asks the owner in its own words.
 
 question: ONE plain, self-contained question (the owner has not seen your terminal), with what you recommend
   and why in a sentence. No "[project]" tag, "Question for ..." header, links or Options:/Recommendation: labels.
 options: 2-4 short choices if it is a pick-one decision (put your recommendation first), else omit.
-urgency: low | normal | urgent | critical. Use urgent only when you are blocked and nothing else can proceed.
+urgency: low | normal | urgent | critical.
 
 ### `request_approval(action: str, summary: str)`
 
