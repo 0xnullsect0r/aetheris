@@ -1554,12 +1554,6 @@ class AetherisBot(discord.Client, Sink):
                 for part in chunks(f"❓ {r['question']}\n-# Answered by {NAME} (triage): **{auto}** (reply here to override)"):
                     await t.send(part)
             return
-        # triage says only the owner can decide: the card goes to the app (and the phone) now, not only after the
-        # main conversation's turn (which used to answer it itself, so the owner never saw it)
-        try:
-            api.show_question_card(qid)
-        except Exception:
-            log.exception("showing question card %s failed", qid)
         if t:
             body = question_text(w.project if w else "worker", r["question"], opts)
             body = body.rsplit("\n", 1)[0] + ("\n-# Pick one, or reply in this thread." if opts
