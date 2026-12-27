@@ -99,12 +99,15 @@ ASK_RX = re.compile(
     r"\?|\b(?:your (?:call|decision|answer|ok|okay|go-ahead|approval|input|choice)|need(?:s)? (?:you|your)|"
     r"waiting (?:on|for) you|do you want|would you (?:like|rather)|should i\b|shall i\b|want me to|"
     r"(?:approve|decide|pick|choose|confirm) (?:it|this|one|which|whether|between)|"
-    r"question (?:to|for) you|asks? you\b|blocked on you)", re.I)
+    r"question (?:to|for) you|asks? you\b|blocked on you|only you\b|left for you|for you to (?:do|decide|check)|"
+    r"waiting on you|when (?:you can|convenient))", re.I)
 RESULT_RX = re.compile(
     r"^\s*(?:\*\*)?done\b|\b(?:is|are|was|were|has been|have been|now)\s+(?:all\s+)?(?:done|finished|complete|completed|"
     r"released|shipped|published|ready|installed|merged|deployed|out|back up|fixed|live|playable|available|passing|green|online)\b|\bfinished\b|\bi have the\b|"
     r"\b(?:published|released|shipped|merged|deployed|installed|completed)\b|\bhere(?:'s| is| are) (?:the|your)\b|\b(?:report|transcript|results?|summary|answer|breakdown|review) "
-    r"(?:is|are) (?:ready|in|done|here)\b|\bcame back\b", re.I)
+    r"(?:is|are) (?:ready|in|done|here)\b|\bcame back\b|\bnow (?:works|reads|shows|runs|answers|passes)\b|"
+    r"\bworks end to end\b|\bis now the latest\b|\b(?:is|are|was|were) (?:now )?fixed\b|\bwas a bug\b|"
+    r"\barrived\b", re.I)
 NOT_DONE_RX = re.compile(
     r"\b(?:not|isn't|aren't|wasn't|hasn't|haven't|never|no longer)\s+(?:yet\s+)?(?:been\s+)?(?:done|finished|"
     r"complete|completed|released|ready|installed|deployed|live|confirmed|verified)\b|\bnot (?:finished|done) yet\b|"

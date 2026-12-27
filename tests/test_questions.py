@@ -249,3 +249,57 @@ def test_redeliver_after_30_minutes_then_stop_at_cap():
     with patched(*p):
         drive(b, b.remind_questions())  # not again right away
     assert len(owner.sent) == 1
+
+
+def test_a_waiting_on_owner_question_reaches_the_app_before_the_main_turn(monkeypatch):
+    """Live 12-26: owner-only questions never reached the owner: the card appeared only if the question was still
+    pending after the main conversation's turn, and that turn answered them itself. Triage's ASK now shows the card
+    in the app (pushed to the phone) at once."""
+    from aetheris import api, app_hub
+    db.ex("DELETE FROM questions")
+    for k in (api.CARDS, api.CARDS_SHOWN):
+        db.kv_set(k, None)
+    cards = []
+    monkeypatch.setattr(app_hub, "enabled", lambda: True)
+    monkeypatch.setattr(app_hub, "emit", lambda thread, kind, data=None, *a, **k: cards.append((thread, kind, data)))
+    monkeypatch.setattr(app_hub, "threads_changed", lambda: None)
+    w, owner, th = worker(), Owner(), Thread(900)
+    add_question("qo", "Only you can create the Stripe account: should I use the sandbox until then?", ["Yes", "No"])
+    api.hold_question_card("qo", {"qid": "qo", "worker_id": "w1", "project": "demo", "question": "Stripe?",
+                                  "options": ["Yes", "No"], "urgency": "normal"})
+    b, p = setup_bot(w, {900: th}, owner)
+    seen_before_main = []
+    orig = brain.handle
+
+    async def main_answers_itself(key, text, where, **kw):
+        seen_before_main.append([c[1] for c in cards])
+        api.answer_question("qo", "Yes", by="aetheris")        # the main turn answering it does not hide it any more
+        return "NOTHING"
+    with patched(*p, (brain, "handle", main_answers_itself)):
+        drive(b, b.post_question("qo"))
+    assert seen_before_main and "question" in seen_before_main[0]
+    q = [c for c in cards if c[1] == "question"]
+    assert q and q[0][2]["qid"] == "qo" and {c[0] for c in q} >= {"main"}
+    assert orig is brain.handle
+
+
+def test_owner_item_bundle_goes_straight_to_the_owner_channel(monkeypatch):
+    from aetheris import enforce, runstate
+    db.kv_set(runstate.KV_OWNER, {})
+    db.kv_set(enforce.BUNDLE_KV, [])
+    runstate.bundle_owner("jobrythm", "create the Stripe account (Connect Express) for the payouts")
+    a = types.SimpleNamespace(info=[], alerts=[])
+    line = runstate.flush_owner_bundle(a)
+    assert line and "Stripe account" in line and not a.alerts      # never handed to the main turn to answer
+    assert any("Stripe account" in i["text"] for i in enforce.pending())
+    assert runstate.flush_owner_bundle(a) is None                  # told once
+
+
+def test_hygiene_lets_finished_results_and_owner_items_through():
+    from aetheris import hygiene
+    for t in ("CEI now works end to end on the dev server: all six sites return 200.",
+              "eDEX-OS v2.1.2 is now the latest release on GitHub; it fixes the installer's boot problems.",
+              "The budget governor going red was a bug and is fixed: 85% vs 99% pace is green now.",
+              "Jobrythm: only you can create its Stripe account; the agent uses the sandbox meanwhile."):
+        assert hygiene.carries(t), t
+    assert hygiene.carries("Still checking the logs.") is None

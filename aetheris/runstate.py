@@ -243,17 +243,32 @@ def bundle_owner(key: str, items: str, now: float | None = None) -> bool:
 
 
 def flush_owner_bundle(a) -> str | None:
-    """One alert line with every owner item not told yet (the tick's digest carries it)."""
+    """One message with every owner item not told yet, straight to the owner's channel (enforce.bundle: the app,
+    pushed to the phone), not through the main conversation: it used to answer them itself, so they never reached
+    the owner (live 12-26). The tick's report keeps a copy."""
     b = db.kv_get(KV_OWNER, {}) or {}
     new = [(k, e) for k, e in b.items() if not e.get("told")]
     if not new:
         return None
+    line = (f"Waiting on you (agents keep working meanwhile): "
+            + "; ".join(f"{threads.title(k)}: {e['items'][:240]}" for k, e in new))[:1500]
+    try:
+        from . import enforce
+        try:
+            from .brain import brain
+            bot = getattr(brain, "bot", None)
+        except Exception:
+            bot = None
+        if not enforce.bundle(line, "normal", bot=bot, source="owner_items"):
+            return None       # refused by the pre-send check: kept untold, tried again next tick
+    except Exception:
+        log.exception("runstate: owner items bundle failed")
+        return None
     for k, e in new:
         e["told"] = True
     db.kv_set(KV_OWNER, b)
-    line = (f"For {config.OWNER} when convenient (agents keep working meanwhile): "
-            + "; ".join(f"{threads.title(k)}: {e['items'][:240]}" for k, e in new))
-    a.alerts.append(line[:1500])
+    a.info.append(line)
+    db.audit("aetheris", "owner_items_sent", line[:400])
     return line
 
 
