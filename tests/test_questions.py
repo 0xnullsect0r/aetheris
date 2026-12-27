@@ -136,7 +136,7 @@ def test_question_goes_to_main_context_not_dm():
     dm = "\n".join(m.content for m in owner.sent)
     assert len(owner.sent) == 1 and dm.startswith("Quick one from me: q1")  # only the main context's words
     assert "Which database" not in dm and th.jump_url not in dm
-    assert owner.sent[-1].view is not None
+    assert owner.sent[-1].view is None          # asked in words: no answer buttons
     assert th.sent == []  # the owner never opened the thread: worker text is not posted anywhere they read
     assert set((db.kv_get("question_msgs") or {}).values()) == {"q1"}
 

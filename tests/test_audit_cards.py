@@ -46,7 +46,7 @@ def worker(wid, project):
           time.time(), "t", 1)
 
 
-def ask(qid, question, wid="w1", project="proj", urgency="normal", by_guest=False):
+def ask(qid, question, wid="w1", project="proj", urgency="normal", by_guest=True):   # cards: guest approvals only
     db.ex("INSERT INTO questions(id,worker_id,question,options,urgency,status,created) VALUES(?,?,?,?,?,?,?)",
           qid, wid, question, json.dumps(["A", "B"]), urgency, "pending", time.time())
     data = {"qid": qid, "worker_id": wid, "project": project, "question": question, "options": ["A", "B"],
@@ -109,27 +109,6 @@ def test_answered_original_does_not_block_new_card():
     api.answer_question("q1", "postgres")
     ask("q2", "Which database should the new service use?")
     assert api.show_question_card("q2")                               # the first one is no longer pending
-
-
-def test_audit_question_repeating_a_recently_answered_one_gets_that_answer_not_a_card():
-    """Live 12-24: the audit re-asked the same owner question under a new id every tick once triage had answered
-    it. A card for an audit (limbo) question that repeats this project's question answered within
-    limbo.repeat_window_hours (ids/numbers/case ignored) is not shown; it gets the earlier answer, by Aetheris."""
-    from aetheris import limbo
-    worker("w1", "proj")
-    ask("q1", "proj: only you can do what is left: enter the 2FA code (idle 30 min)")
-    api.answer_question("q1", "the code is in the vault")
-    ask("q2", "proj: only you can do what is left: enter the 2FA code (idle 95 min)")
-    db.kv_set(limbo.KV_ASKED, {"q2": {"key": "proj", "wid": "w1"}})
-    try:
-        assert not api.show_question_card("q2") and shown_qids() == []
-        r = db.one("SELECT status, answer, answered_by FROM questions WHERE id='q2'")
-        assert (r["status"], r["answer"], r["answered_by"]) == ("answered", "the code is in the vault", "aetheris")
-        ask("q3", "proj: the audit resumed its agent 3 times and it is still not finished; continue?")
-        db.kv_set(limbo.KV_ASKED, {"q3": {"key": "proj", "wid": "w1"}})
-        assert api.show_question_card("q3")                            # a different question is shown
-    finally:
-        db.kv_set(limbo.KV_ASKED, None)
 
 
 def test_unshown_pending_original_does_not_block():

@@ -164,25 +164,22 @@ def test_ask_and_answer_emit_question_events():
         orig_route = av_mod.route
         av_mod.route = lambda urgency, a=None: "dm"
         try:
-            assert api_mod.show_question_card(qid)
+            # never a question box: an agent's question reaches the owner only as the main conversation's words
+            assert not api_mod.show_question_card(qid) and not api_mod.show_question_card(qid, force=True)
         finally:
             av_mod.route = orig_route
-        q = [e for e in hub.page("project:testproject")[0] if e["kind"] == "question"][0]["data"]
-        assert q == {"qid": qid, "worker_id": "w1a2b", "project": "TestProject", "question": "Ship it?",
-                     "options": ["yes", "no"], "urgency": "normal"}
-        assert [e["kind"] for e in hub.page("main")[0]] == ["question"]
+        assert not [e for e in hub.page("project:testproject")[0] if e["kind"] == "question"]
+        assert not [e for e in hub.page("main")[0] if e["kind"] == "question"]
         assert (await c.post(f"/app/v1/questions/{qid}/answer", json={}, headers=H)).status == 422
         assert (await c.post("/app/v1/questions/qnope/answer", json={"answer": "x"}, headers=H)).status == 404
         r = await c.post(f"/app/v1/questions/{qid}/answer", json={"answer": "2"}, headers=H)
         assert r.status == 200 and (await r.json()) == {"ok": True}
         assert db.one("SELECT answer FROM questions WHERE id=?", qid)["answer"] == "no"   # option number
-        ans = [e for e in hub.page("main")[0] if e["kind"] == "question_answered"][0]["data"]
-        assert ans == {"qid": qid, "answer": "no", "by": "owner"}
         assert (await c.post(f"/app/v1/questions/{qid}/answer", json={"answer": "yes"}, headers=H)).status == 409
         await c.post("/notify", json={"worker_id": "w1a2b", "text": "milestone 1 done", "urgency": "low"},
                      headers={"X-Aetheris-Token": WRK})
         n = [e for e in hub.page("project:testproject")[0] if e["kind"] == "notice"][0]["data"]
-        assert n == {"text": "milestone 1 done", "level": "info", "source": "worker_note", "urgency": "low"}
+        assert n == {"text": "milestone 1 done", "level": "info", "source": "activity", "urgency": "low"}
     with_client(go)
 
 

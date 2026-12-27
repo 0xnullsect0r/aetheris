@@ -92,6 +92,11 @@ def show_question_card(qid: str, force: bool = False) -> bool:
     data = (db.kv_get(CARDS, {}) or {}).get(qid)
     if not data:
         return False
+    if not data.get("by_guest"):
+        # the owner's rule: agents never reach the owner directly. An agent's question goes to the main
+        # conversation, which asks in its own words in the DM; it is never shown as a question box or card.
+        # (Guest approvals keep their card: only the owner's answer in the app may approve a guest's action.)
+        return False
     if not force and r["urgency"] != "critical":
         from . import hold, inbox
         if hold.active() or inbox.owner_waiting():
@@ -271,9 +276,11 @@ def make_app(bot) -> web.Application:
         d = await req.json()
         r = db.one("SELECT project FROM workers WHERE id=?", d.get("worker_id"))
         if r:
+            # the agent's own words stay in its thread's activity feed (source activity: never pushed to the
+            # owner's phone); the owner hears of it only from the main conversation (bot.worker_note)
             app_hub.emit(app_hub.project_thread(r["project"]), "notice", {
                 "text": d.get("text", ""), "level": "warn" if d.get("urgency") in ("urgent", "critical") else "info",
-                "source": "worker_note", "urgency": d.get("urgency", "low")})
+                "source": "activity", "urgency": d.get("urgency", "low")})
         asyncio.create_task(bot.worker_note(d.get("worker_id"), d.get("text", ""), d.get("urgency", "low")))
         return web.json_response({"ok": True})
 

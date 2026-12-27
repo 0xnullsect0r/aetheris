@@ -86,31 +86,17 @@ def test_done_after_worker_events_is_not_posted(monkeypatch):
     assert sent == ["The share builder published v0.2.18; the site answers."]
 
 
-def test_question_card_only_when_it_is_for_the_owner(monkeypatch):
+def test_an_agent_question_is_never_a_card(monkeypatch):
+    """The owner's rule (12-27): agents never reach the owner directly. An agent's question goes to the main
+    conversation, which asks in its own words in the DM; no question box or card, before or after its turn."""
     patch_emit(monkeypatch)
     ask("q1")
-    assert CARDS == []                                       # held at ask time
-    b, sent, brain = mkbot("Done.", answer_qid="q1")         # the orchestrator answered it itself
+    assert CARDS == []
+    b, sent, brain = mkbot("The phaser agent needs your pick between two button layouts: A or B?")
     run_reports(b, brain, [{"text": "question", "urgency": "normal", "qid": "q1", "options": ["A", "B"]}], monkeypatch)
-    assert CARDS == [] and sent == []                        # no card, no answered card, no bare reply
-    ask("q2")
-    b, sent, brain = mkbot("The phaser agent needs your pick between two button layouts (A or B).")
-    run_reports(b, brain, [{"text": "question", "urgency": "normal", "qid": "q2", "options": ["A", "B"]}], monkeypatch)
-    assert [c[1] for c in CARDS] == ["question"] and CARDS[0][2]["qid"] == "q2"
-    api.answer_question("q2", "A")
-    assert CARDS[-1][1] == "question_answered"               # the card the owner saw gets its answer
-
-
-def test_no_cards_while_away_then_shown_on_return(monkeypatch):
-    patch_emit(monkeypatch)
-    ask("q3")
-    monkeypatch.setattr(av, "route", lambda urgency, a=None: "queue")
-    assert not api.show_question_card("q3") and CARDS == []
-    assert api.show_question_card("q3", force=True)           # e.g. critical / explicit
-    ask("q4", question="Which colour for the header?")
-    ask("q5")                                                 # the same question as q3 again: never a second card
-    monkeypatch.setattr(av, "route", lambda urgency, a=None: "dm")
-    assert api.show_pending_cards() == ["q4"]
+    assert [c for c in CARDS if c[1] == "question"] == []
+    assert sent and "A or B" in sent[0]                       # the main conversation's own words reach the owner
+    assert not api.show_question_card("q1", force=True)
 
 
 def test_vague_unavailability_lasts_until_back():

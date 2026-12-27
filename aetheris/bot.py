@@ -1562,7 +1562,7 @@ class AetherisBot(discord.Client, Sink):
             try:
                 for p in parts[:-1]:
                     await t.send(p)
-                await t.send(parts[-1], view=QuestionView(qid, opts) if opts else None)
+                await t.send(parts[-1])   # no answer buttons: questions are asked in words
             except Exception:
                 log.exception("posting question %s to its thread failed", qid)
                 t = None
@@ -1692,9 +1692,7 @@ class AetherisBot(discord.Client, Sink):
         for e in qs:
             api.show_question_card(e["qid"])
         top = max((av.URGENCIES.index(e["urgency"]) for e in batch if e["urgency"] in av.URGENCIES), default=1)
-        view = None
-        if len(qs) == 1 and qs[0]["options"]:
-            view = QuestionView(qs[0]["qid"], qs[0]["options"])
+        view = None    # never answer buttons under the DM: the main conversation asks in its own words
         pending = [e for e in qs if (db.one("SELECT status FROM questions WHERE id=?", e["qid"]) or
                                      {"status": ""})["status"] == "pending"]
         sent = await self.deliver_background(reply, av.URGENCIES[top], "worker events", view=view,
