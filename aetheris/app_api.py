@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 
 from aiohttp import web
@@ -206,7 +207,20 @@ def thread_obj(thread: str, pending: dict | None = None, index: dict | None = No
     return {"id": "project:" + p, "kind": "project", "title": title(p, index), "project": p,
             "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": st == "paused",
             "state": st, "archived": st == "done", "pending_questions": pending.get(p, 0),
-            "last": _last("project:" + p)}
+            "last": _last("project:" + p), "run": _run(p, st, w)}
+
+
+def _run(p: str, st: str, w) -> dict | None:
+    """The project's run state and its reason (aetheris.runstate, published every tick): running | starting |
+    archived | paused | held | compute | budget | violation. A live turn always shows as running."""
+    from . import runstate
+    r = runstate.run_of(p)
+    if w is not None and getattr(w, "busy", False):
+        return {"state": "running", "reason": "an agent is working", "at": (r or {}).get("at") or time.time()}
+    if st == "done":
+        return {"state": "archived", "reason": (r or {}).get("reason") or "done and archived",
+                "at": (r or {}).get("at") or 0}
+    return dict(r) if r else None
 
 
 def thread_list() -> list[dict]:
@@ -366,6 +380,11 @@ async def to_project(bot, project: str, text: str, to: str, images: list[str] | 
             return "queued"
         await send_to(w, text, images)
         return "sent"
+
+
+def junk_answer(text: str) -> bool:
+    """An answer with no letters or digits at all ("?", "/", "..."): never recorded as the owner's answer."""
+    return not re.search(r"[^\W_]", text or "")
 
 
 def pending_question(w):
@@ -765,6 +784,9 @@ def add_routes(app: web.Application, bot) -> None:
         d = await body(req)
         if d is None or not isinstance(d.get("answer"), str) or not d["answer"].strip():
             return err(422, "answer (non-empty string) required")
+        if junk_answer(d["answer"]):
+            # live 12-26: stray taps/keys recorded "?" and "/" as the owner's answer; the agent got nothing usable
+            return err(422, "answer has no words: pick an option or type an answer")
         r = db.one("SELECT status, options FROM questions WHERE id=?", qid)
         if not r:
             return err(404, "unknown question")

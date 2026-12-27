@@ -355,7 +355,10 @@ DEFAULTS: dict = {
     "home_assistant": {"enabled": False, "url": "", "lan_url": "", "token_ref": "", "timeout_seconds": 20,
                        "max_chars": 4000, "max_lines": 60},
     "devices": {"enabled": True, "consent_timeout_s": 300, "output_max_chars": 12000, "ping_seconds": 15},
-    "limbo": {"enabled": True, "idle_minutes": 5, "resume_cap": 3, "window_hours": 6, "cooldown_minutes": 30,
+    # Two states only (aetheris/runstate.py): every project is running or archived; the only reasons an agent
+    # may not run are the owner's pause/hold, compute headroom and the weekly budget pace. Enforced every tick.
+    "runstate": {"enabled": True, "auto_answer_minutes": 10, "revive_under_pace": True},
+    "limbo": {"enabled": True, "idle_minutes": 5, "resume_cap": 8, "window_hours": 6, "cooldown_minutes": 30,
               "head_max_age_days": 0, "exempt_projects": [], "live_urls": {}, "pinned_projects": []},
     "storage": {"legacy_renames": {"tables": {}, "kv_prefixes": {}}},
 }

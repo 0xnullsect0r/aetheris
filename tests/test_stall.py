@@ -141,7 +141,7 @@ def test_silent_idle_agent_is_nudged_then_restarted_in_the_same_session():
     hung = {w.id: [AGENT, P(20, "java", "S", 0.0, "./gradlew test")]}
     resumed = []
 
-    async def resume(w_, why, a, manager, prompt=None, sessions=None):
+    async def resume(w_, why, a, manager, prompt=None, sessions=None, **kw):
         resumed.append((w_.id, why, prompt))
         return True
     calls = []
@@ -220,7 +220,7 @@ def test_no_process_is_restarted_at_once():
     w.last_activity = T - 3 * LIM
     resumed = []
 
-    async def resume(w_, why, a, manager, prompt=None, sessions=None):
+    async def resume(w_, why, a, manager, prompt=None, sessions=None, **kw):
         resumed.append(w_.id)
         return False                        # e.g. refused by the resume limit
     run(stall.check(m, A(), resume_fn=resume, scan_fn=scanner({}), now=T))

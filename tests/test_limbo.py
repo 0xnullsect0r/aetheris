@@ -52,13 +52,14 @@ def test_judge_verification():
 
 
 def test_decide_state_machine():
+    """Two states only: archive, or a next step now (no waiting, standby, cooldown or idle wait)."""
     reset()
-    assert limbo.decide("owner", None, [], 0, NOW) == "waiting"
+    assert limbo.decide("owner", None, [], 0, NOW) == "owner_continue"
     assert limbo.decide("done", "pass", [], 0, NOW) == "archive"
-    assert limbo.decide("done", "fail", [], 0, NOW) == "resume"                 # no idle wait for a failed check
-    assert limbo.decide("unfinished", None, [], 60, NOW) == "not_yet"           # idle 1 min < 20
-    assert limbo.decide("unfinished", None, [], 3600, NOW) == "resume"
-    assert limbo.decide("unfinished", None, [NOW - 600], 3600, NOW) == "cooldown"
+    assert limbo.decide("done", "fail", [], 0, NOW) == "resume"
+    assert limbo.decide("done", "ci_wait", [], 0, NOW) == "ci_resume"
+    assert limbo.decide("unfinished", None, [], 60, NOW) == "resume"            # just idle: next step at once
+    assert limbo.decide("unfinished", None, [NOW - 600], 3600, NOW) == "resume"  # no cooldown
     assert limbo.decide("unfinished", None, [NOW - 5 * 3600, NOW - 3 * 3600, NOW - 3000], 3600, NOW) == "cap"
     assert limbo.decide("unfinished", None, [NOW - 7 * 3600] * 3, 3600, NOW) == "resume"   # outside the window
 
@@ -70,7 +71,7 @@ class W:
         self.sent = []
 
 
-def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, resumes=None):
+def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, resumes=None, row=None):
     reset()
     if resumes:
         db.kv_set(limbo.KV, {"proj": {"resumes": resumes}})
@@ -79,7 +80,7 @@ def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, r
     async def verify(cwd, key, result_, now):
         return check
 
-    async def resume(w, why, a, manager, prompt=None, sessions=None):
+    async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
         sent.append(prompt)
         return True
     monkeypatch.setattr(limbo, "verify", verify)
@@ -87,7 +88,7 @@ def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, r
     monkeypatch.setattr(proactive, "mark_project", lambda k, s, n="", until=None, **kw: marks.append((k, s, n)))
     monkeypatch.setattr(limbo, "create_question", lambda wid, text, key, bot=None, **kw: questions.append(text) or "q123")
     a = proactive.Audit()
-    out = asyncio.run(limbo.handle(W(idle=idle), {"last_result": result}, "proj", a, None, None, NOW))
+    out = asyncio.run(limbo.handle(W(idle=idle), {"last_result": result, **(row or {})}, "proj", a, None, None, NOW))
     return out, marks, sent, questions, a
 
 
@@ -106,20 +107,26 @@ def test_done_unverified_is_resumed_with_the_audit_evidence(monkeypatch):
     assert "is done" not in msg.lower().replace("says the task is done", "")   # never asserts done/undone itself
 
 
-def test_unfinished_is_resumed_then_waits_on_the_owner_at_the_cap(monkeypatch):
+def test_unfinished_gets_a_next_step_then_is_archived_unfinished_at_the_cap(monkeypatch):
+    from aetheris import runstate
+    db.kv_set(runstate.KV_RESTORE, {})
     out, marks, sent, q, a = run_handle("Wrote the parser; next step is the UI", monkeypatch)
-    assert out == "resumed" and "Continue with the next concrete step" in sent[0]
+    assert out == "resumed" and "Next step" in sent[0]
     out, marks, sent, q, a = run_handle("Wrote the parser; next step is the UI", monkeypatch,
                                         resumes=[NOW - 5 * 3600, NOW - 3 * 3600, NOW - 3000])
-    assert out == "cap" and not sent and marks[0][:2] == ("proj", "waiting") and "resumed its agent 3 times" in q[0]
+    assert out == "archived" and not sent and not q and marks[0][:2] == ("proj", "done")
+    assert db.kv_get(runstate.KV_RESTORE)["proj"]["revive"] is True          # the governor restores it later
     out, *_ = run_handle("Wrote the parser", monkeypatch, idle=120)
-    assert out == "not_yet"
+    assert out == "resumed"                                                    # no idle wait
 
 
-def test_owner_only_items_become_waiting_with_a_question(monkeypatch):
-    out, marks, sent, q, a = run_handle("Built and tested.\nOWNER-ONLY: approve the store listing", monkeypatch)
-    assert out == "waiting" and marks[0][:2] == ("proj", "waiting") and not sent
-    assert "approve the store listing" in q[0] and a.alerts
+def test_owner_only_items_are_bundled_and_the_agent_continues(monkeypatch):
+    from aetheris import runstate
+    db.kv_set(runstate.KV_OWNER, {})
+    out, marks, sent, q, a = run_handle("Built and tested.\nOWNER-ONLY: approve the store listing", monkeypatch,
+                                        row={"id": "w1"})
+    assert out == "resumed" and not q and not marks and "Don't wait" in sent[0]
+    assert "approve the store listing" in db.kv_get(runstate.KV_OWNER)["proj"]["items"]
 
 
 def test_invariant_flags_a_project_still_in_limbo_after_the_rule_acted():
@@ -163,7 +170,7 @@ def test_idle_time_comes_from_the_persisted_record_not_the_fresh_in_memory_one(m
     reset()
     sent = []
 
-    async def resume(w, why, a, manager, prompt=None, sessions=None):
+    async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
         sent.append(prompt)
         return True
     monkeypatch.setattr(proactive, "_resume", resume)
@@ -331,29 +338,3 @@ def test_never_two_questions_for_one_project_in_one_tick():
     assert q4 != q1 and n_questions() == 3
 
 
-def test_waiting_alert_only_when_the_owner_has_something_new(monkeypatch):
-    """Live 12-25: "<project> is waiting on <owner>" was alerted every time the waiting path ran, even when
-    create_question suppressed a repeat the owner (or triage) had already answered."""
-    fresh()
-    db.kv_set("limbo_waiting_told", [])
-    add_worker("wl1")
-    result = "Built it.\nOWNER-ONLY: enter the 2FA code"
-
-    def handle():
-        a = proactive.Audit()
-        out = asyncio.run(limbo.handle(W("wl1"), {"last_result": result, "last_activity": time.time() - 3600},
-                                       "proj", a, None, None, time.time()))
-        return out, [x for x in a.alerts if "is waiting on" in x]
-    out, alerts = handle()
-    assert out == "waiting" and len(alerts) == 1 and n_questions() == 1        # new question: the owner is told
-    q1 = db.one("SELECT id FROM questions")["id"]
-    out, alerts = handle()
-    assert out == "waiting" and alerts == []                                   # same pending question: told already
-    age(q1, 900, 880, "the code is in the vault")
-    wl1 = Wk("wl1")
-    deliver({"wl1": wl1}, monkeypatch)
-    assert len(wl1.sent) == 1
-    db.kv_set("project_state", None)
-    out, alerts = handle()                                                     # the agent repeats the same items
-    assert out == "waiting" and alerts == [] and n_questions() == 1, alerts    # suppressed repeat: no ping
-    assert db.one("SELECT 1 FROM audit WHERE action='question_repeat_suppressed' AND detail LIKE ?", f"proj: same as {q1}%")

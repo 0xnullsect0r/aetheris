@@ -38,6 +38,7 @@ def answer_question(qid: str, answer: str, by: str = "owner", via: str = "") -> 
     ev = _events.get(qid)
     if ev:
         ev.set()
+    _deliver_detached_soon(qid)
     if r["by_guest"]:
         from . import groups
         try:
@@ -48,6 +49,19 @@ def answer_question(qid: str, answer: str, by: str = "owner", via: str = "") -> 
         _app_question(qid, "question_answered", {"qid": qid, "answer": answer, "by": "owner" if by == "owner" else
                                                  "aetheris"})
     return True
+
+
+def _deliver_detached_soon(qid: str) -> None:
+    """An answer to a question whose ask_human already returned goes to its agent now (else the next tick)."""
+    from . import runstate
+    if qid not in (db.kv_get(runstate.KV_DETACHED, {}) or {}):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    from .workers import manager
+    loop.create_task(runstate.deliver_detached(manager))
 
 
 CARDS = "question_cards"          # qid -> the card's data, held until the question turns out to be for the owner
@@ -239,6 +253,19 @@ def make_app(bot) -> web.Application:
                 pass
             r = db.one("SELECT status, answer FROM questions WHERE id=?", qid)
         return web.json_response({"status": r["status"], "answer": r["answer"]})
+
+    async def ask_detach(req: web.Request):
+        """A worker's ask_human returned before the answer (questions never block an agent): the answer, when it
+        comes (the owner, triage, or the recommendation after runstate.auto_answer_minutes), is sent to the agent
+        as a message (runstate.deliver_detached, every tick and right away below)."""
+        from . import runstate
+        d = await req.json()
+        qid, wid = str(d.get("id") or ""), str(d.get("worker_id") or "")
+        r = db.one("SELECT worker_id FROM questions WHERE id=?", qid)
+        if not r or (wid and r["worker_id"] != wid):
+            return web.json_response({"ok": False}, status=404)
+        runstate.detach(qid, r["worker_id"])
+        return web.json_response({"ok": True})
 
     async def notify(req: web.Request):
         d = await req.json()
@@ -440,7 +467,7 @@ def make_app(bot) -> web.Application:
         return web.json_response({"ok": True, "pid": os.getpid(), "started": STARTED, "version": _ver()})
 
     app.add_routes([web.post("/restart", restart), web.get("/health_info", health_info), web.post("/control_notice", control_notice),
-                    web.post("/ask", ask), web.get("/answer/{qid}", answer), web.post("/notify", notify), web.post("/attach", attach),
+                    web.post("/ask", ask), web.post("/ask_detach", ask_detach), web.get("/answer/{qid}", answer), web.post("/notify", notify), web.post("/attach", attach),
                     web.post("/ssh", ssh_route), web.post("/job", job_route), web.post("/archive_search", archive_route), web.post("/recall", recall_route), web.post("/sunshine", sunshine_route), web.post("/proactive", proactive_route), web.get("/health", health),
                     web.get("/busy", busy), web.get("/turn-policy", turn_policy_route),
                     web.post("/turn-policy/consume", turn_policy_consume),

@@ -25,7 +25,9 @@ def test_thread_state_and_archived_listing():
     by = {t["id"]: t for t in ts}
     assert by["project:oldthing"]["state"] == "done" and by["project:oldthing"]["archived"] is True
     assert by["project:testproject"]["state"] == "active" and by["project:testproject"]["archived"] is False
-    assert by["project:waiter"]["state"] == "waiting" and not by["project:waiter"]["archived"]
+    # two states only: 'waiting' is never stored (aetheris.runstate); the note goes to the owner bundle
+    assert by["project:waiter"]["state"] == "active" and not by["project:waiter"]["archived"]
+    assert by["project:oldthing"]["run"]["state"] == "archived"
     assert app_api.is_known("project:oldthing")
 
 

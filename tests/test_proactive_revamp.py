@@ -19,6 +19,7 @@ from aetheris.workers import Manager  # noqa: E402
 
 def reset():
     preset()
+    config.C.setdefault("runstate", {})["enabled"] = False    # legacy path; two states: test_runstate.py
     config.C["limbo"] = {"enabled": True, "idle_minutes": 20, "resume_cap": 3, "window_hours": 6,
                          "cooldown_minutes": 30, "head_max_age_days": 0, "exempt_projects": [], "live_urls": {},
                          "pinned_projects": []}
@@ -33,38 +34,13 @@ def handle(monkeypatch, result, key="proj", check=("pass", [], "head abc")):
         return check
     verify.n = 0
 
-    async def resume(w, why, a, manager, prompt=None, sessions=None):
+    async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
         return True
     monkeypatch.setattr(limbo, "verify", verify)
     monkeypatch.setattr(proactive, "_resume", resume)
     a = proactive.Audit()
     out = asyncio.run(limbo.handle(W(project=key), {"last_result": result, "id": "w1"}, key, a, None, None, NOW))
     return out, a, verify
-
-
-def test_pinned_and_owner_reopened_are_never_archived(monkeypatch):
-    reset()
-    config.C["limbo"]["pinned_projects"] = ["Proj"]
-    out, a, v = handle(monkeypatch, "DONE: shipped and pushed")
-    assert out == "standby" and (db.kv_get("project_state", {}) or {}).get("proj", {}).get("state") != "done"
-    out, a, v = handle(monkeypatch, "DONE: shipped and pushed")
-    assert out == "standby" and v.n == 0                 # unchanged since verified: no new check every tick
-    config.C["limbo"]["pinned_projects"] = []
-    proactive.mark_project("proj", "active", "the owner said keep it open", by="owner")
-    assert handle(monkeypatch, "DONE: another change, pushed")[0] == "standby"
-    proactive.mark_project("proj", "active", "", by="brain")
-    assert handle(monkeypatch, "DONE: yet another change")[0] == "archived"   # nobody pinned it: archived
-
-
-def test_reopening_a_rule_archive_pins_it_no_flip_flop(monkeypatch):
-    reset()
-    assert handle(monkeypatch, "DONE: released")[0] == "archived"
-    assert (db.kv_get("project_state") or {})["proj"]["by"] == "rule"
-    proactive.mark_project("proj", "active", "", by="brain")       # someone reopens it
-    assert limbo.pinned("proj")
-    assert handle(monkeypatch, "DONE: released again")[0] == "standby"   # stays open from now on
-    proactive.mark_project("proj", "done", "the owner archived it", by="app")
-    assert not limbo.pinned("proj")                                   # an explicit archive unpins
 
 
 def test_archive_tells_the_owner_once_in_the_app(monkeypatch):
@@ -181,7 +157,7 @@ def test_no_open_project_is_left_unexplained_after_a_tick(monkeypatch):
         w = next(x for x in (pinned, relayed, stopped, planner, idle) if x.project == key)
         latest = db.one("SELECT * FROM workers WHERE id=?", w.id)
         assert w.busy or proactive.disposition(key, time.time(), latest), (key, a.actions, a.info)
-    assert (db.kv_get("project_state") or {})["pinned"]["state"] == "waiting"        # pinned: asked, not archived
+    assert (db.kv_get("project_state") or {})["pinned"]["state"] == "done"           # two states: done = archived
     assert relayed.busy and idle.busy                                                # next step sent
     per_project = {}
     for r in db.q("SELECT q.id, w.project FROM questions q JOIN workers w ON w.id=q.worker_id WHERE q.status='pending'"):
@@ -219,14 +195,14 @@ def test_no_flip_flop_when_ci_is_running_or_the_agent_is_mid_turn(monkeypatch):
     async def verify(cwd, key, result, now):
         return "inconclusive", ["the latest CI run is still queued"], "head abc"
 
-    async def resume(w, why, a, manager, prompt=None, sessions=None):
+    async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
         sent.append(why)
         return True
     monkeypatch.setattr(limbo, "verify", verify)
     monkeypatch.setattr(proactive, "_resume", resume)
     out = asyncio.run(limbo.handle(W(project="ci"), {"last_result": "DONE: pushed", "id": "w1"}, "ci",
                                    proactive.Audit(), None, None, NOW))
-    assert out == "ci_wait" and not sent and proactive.disposition("ci", time.time()) is not None
+    assert out == "resumed" and sent == ["CI still running"]          # told to watch CI to the end: running
     # 3. a held resume (another agent active / budget) is explained for a while: no question to the owner
     limbo.note("held", "held", time.time())
     assert proactive.disposition("held", time.time()) is not None
@@ -247,32 +223,3 @@ def test_no_flip_flop_when_ci_is_running_or_the_agent_is_mid_turn(monkeypatch):
     assert not any("busyrepo" in x for x in a.actions), a.actions
 
 
-def test_standby_answered_nothing_new_stays_quiet(monkeypatch):
-    """Live loop (12-24): a pinned, done project asked 'anything next?', the answer was 'nothing new, keep it active',
-    the agent was resumed with that, answered DONE again, and the same question came back every tick."""
-    reset()
-    config.C["limbo"]["pinned_projects"] = ["proj"]
-    m = Manager()
-    w = add(m, "proj", result="DONE: shipped")
-    asyncio.run(_standby(monkeypatch, w, "DONE: shipped"))
-    qid = limbo.pending_question("proj")
-    assert qid
-    db.ex("UPDATE questions SET status='answered', answer='Nothing new is needed; keep it active and wait for his "
-          "feedback.' WHERE id=?", qid)
-    a = proactive.Audit()
-    run(limbo.answered_questions(m, a))
-    assert w.sent == [] and any("stays open quietly" in x for x in a.actions)
-    out = asyncio.run(_standby(monkeypatch, w, "DONE: shipped (confirmed again)"))
-    assert out == "standby" and limbo.pending_question("proj") is None              # no new question
-    assert proactive.disposition("proj", time.time()) is not None                    # explained for the invariant
-    proactive.mark_project("proj", "active", "the owner wrote to it", by="owner")     # new owner input: ack ends
-    assert not (db.kv_get(limbo.KV) or {}).get("proj", {}).get("standby_ack")
-
-
-async def _standby(monkeypatch, w, result):
-    async def verify(cwd, key, result_, now):
-        return "pass", [], "head abc"
-    monkeypatch.setattr(limbo, "verify", verify)
-    a = proactive.Audit()
-    return await limbo.handle(w, {"last_result": result, "id": w.id, "last_activity": 0}, "proj", a, None, None,
-                              time.time())

@@ -1,7 +1,7 @@
 """Stdio MCP server loaded into every Claude Code worker. It talks to the Aetheris HTTP API.
 
 Tools:
-  ask_human(question, options, urgency)  - blocks until the owner (or the brain, from memory) answers
+  ask_human(question, options, urgency)  - waits briefly, then returns; the answer arrives as a message
   request_approval(action, summary)      - during a guest's request: the owner's approval (only theirs)
   tell_owner(message, urgency)           - a progress note / heads-up, does not block
   ping_guest(text, to)                   - ping the owner's guests in this agent's own thread (signed by the backend)
@@ -69,28 +69,46 @@ def _get(path: str, timeout: float = 70) -> dict:
         return json.loads(r.read())
 
 
+ASK_WAIT_S = float(os.environ.get("AETHERIS_ASK_WAIT_SECONDS", "90"))
+
+
 @server.tool()
 def ask_human(question: str, options: list[str] | None = None, urgency: str = "normal") -> str:
-    """Ask the owner a question and wait for the answer (can take minutes to hours; they may be away or asleep).
-    It goes to the orchestrator, which asks the owner in its own words.
+    """Ask the owner a question. It never stops you: it waits briefly for a quick answer (often given at once from
+    memory), then returns and you carry on with your recommended option and any other work; the real answer then
+    arrives as a message (by default the recommendation is confirmed after about 10 minutes). It goes to the
+    orchestrator, which asks the owner in its own words.
 
     question: ONE plain, self-contained question (the owner has not seen your terminal), with what you recommend
       and why in a sentence. No "[project]" tag, "Question for ..." header, links or Options:/Recommendation: labels.
     options: 2-4 short choices if it is a pick-one decision (put your recommendation first), else omit.
-    urgency: low | normal | urgent | critical. Use urgent only when you are blocked and nothing else can proceed.
+    urgency: low | normal | urgent | critical.
     """
     qid = _post("/ask", {"worker_id": WORKER_ID, "question": question, "options": options or [],
                          "urgency": urgency})["id"]
-    while True:
+    return _await_answer(qid, (options or [None])[0])
+
+
+def _await_answer(qid: str, recommended: str | None, wait_s: float | None = None, get=None, post=None) -> str:
+    get, post = get or _get, post or _post
+    deadline = time.time() + (ASK_WAIT_S if wait_s is None else wait_s)
+    while time.time() < deadline:
         try:
-            r = _get(f"/answer/{qid}?wait=55")
+            r = get(f"/answer/{qid}?wait={max(1, min(55, int(deadline - time.time())))}")
         except Exception:
-            time.sleep(5)
+            time.sleep(2)
             continue
         if r.get("status") == "answered":
             return f"Answer: {r['answer']}"
         if r.get("status") == "cancelled":
             return "The question was cancelled. Use your best judgment and note the assumption."
+    try:
+        post("/ask_detach", {"id": qid, "worker_id": WORKER_ID})
+    except Exception:
+        pass
+    rec = f'"{recommended}"' if recommended else "your recommendation"
+    return (f"No answer yet (question {qid}). Don't stop or wait: continue now assuming {rec}, and keep working on "
+            "everything else in the project. The answer will arrive as a message; if it differs, adjust then.")
 
 
 @server.tool()

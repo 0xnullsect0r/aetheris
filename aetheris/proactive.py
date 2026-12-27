@@ -364,6 +364,12 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
     if state not in ("done", "waiting", "active", "paused"):
         raise ValueError("state must be done|waiting|active|paused")
     key = threads.canonical(project)
+    from . import runstate
+    if state == "waiting" and runstate.enabled():
+        # two states only: nothing waits on the owner. The note goes to the owner bundle; the project stays active
+        # and the loop gives its agent the next step (aetheris.runstate)
+        runstate.bundle_owner(key, note or "marked waiting")
+        state, note = "active", f"was marked waiting by {by}: {note}"
     ps = db.kv_get("project_state", {}) or {}
     prev = ps.get(key) or {}
     ps[key] = {"state": state, "ts": time.time(), "note": note[:300], "sig": _sig(key), "by": by}
@@ -610,6 +616,7 @@ class Audit:
         self.promise_sigs: dict = {}
         self.started: list = []        # workers (re)started this audit, verified alive at the end
         self.held: dict = {}           # worker id -> why resume_policy held its auto-resume (explained, not idle)
+        self.refused: dict = {}        # worker id -> why _resume refused it (runstate classifies the cause)
         self.deferred = False
         self.open_projects: list[str] = []
 
@@ -648,9 +655,13 @@ def _note_resume(wid: str):
     db.kv_set("resume_log", log_)
 
 
-async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, sessions: set | None = None) -> bool:
+async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, sessions: set | None = None,
+                  next_step: bool = False) -> bool:
+    """next_step: the run-state invariant's own start (aetheris.runstate): no per-worker resume cap and no project
+    backoff; only the owner's state, compute and the budget may refuse it. Every refusal is kept in a.refused."""
     ok, _ = _may_resume(w.id)
-    if not ok:
+    if not ok and not next_step:
+        a.refused[w.id] = f"auto-restarted {RESUME_MAX}x in {RESUME_WINDOW // 3600}h"
         told = db.kv_get("resume_gaveup", {}) or {}
         if told.get(w.id) is None:
             told[w.id] = time.time()
@@ -659,10 +670,21 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
                             f"{RESUME_WINDOW // 3600}h, leaving it for a look")
         return False
     from . import resume_policy   # focus mode, paused, per-project backoff, auto-resume cap, waves
-    held = resume_policy.check(w, manager, len(a.started))
+    if next_step:
+        from . import runstate   # no fixed agent count for a next step: real headroom across the hosts
+        try:
+            room, cwhy = await runstate.compute_state(manager)
+        except Exception:
+            room, cwhy = True, ""
+        if not room:
+            a.refused[w.id] = f"no compute headroom: {cwhy}"
+            a.info.append(f"{threads.title(w.project)}: {w.id} next step held: {a.refused[w.id]}")
+            return False
+    held = resume_policy.check(w, manager, len(a.started), ignore_backoff=next_step)
     if held:
         a.info.append(f"{threads.title(w.project)}: {w.id} not restarted ({why}): {held}")
         a.held[w.id] = held
+        a.refused[w.id] = held
         db.audit("aetheris", "auto_resume_held", f"{w.id} ({w.project}): {held}"[:400])
         return False
     # spawn guard at resume: DB + live state (a turn in flight here, or a session still running on the host)
@@ -672,24 +694,29 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
         a.info.append(f"{threads.title(w.project)}: {w.id} not restarted, another worker is active in "
                       f"{config.tilde(w.cwd)}")
         db.audit("aetheris", "auto_resume_refused", f"{w.id} ({w.project}): {guard}"[:400])
+        a.refused[w.id] = "another agent is working in the same repo"
         return False
     from .workers import is_archived
     if is_archived(w.project):
+        a.refused[w.id] = "archived"
         return False      # archived: never restarted
     from . import governor
     if not governor.may_auto_resume(w.project):
         a.info.append(f"{threads.title(w.project)}: not restarted ({why}): weekly usage budget is "
                       f"{governor.state()['level']}, only priority projects resume by themselves")
+        a.refused[w.id] = f"weekly usage budget is {governor.state()['level']}"
         return False
     ok_, why_ = governor.may_run(w, manager)
     if not ok_:
         a.info.append(f"{threads.title(w.project)}: not restarted yet ({why}): {why_}")
+        a.refused[w.id] = why_
         return False
     try:
         await w.send(prompt or RESUME_PROMPT.format(why=why))
     except Exception as e:
         a.alerts.append(f"{w.project}: restarting {w.id} failed: {type(e).__name__}: {e}"[:300])
         db.audit("aetheris", "auto_resume_failed", f"{w.id} ({w.project}): {type(e).__name__}: {e}"[:400])
+        a.refused[w.id] = f"start failed: {type(e).__name__}: {e}"[:200]
         return False
     _note_resume(w.id)
     resume_policy.note(w.project)
@@ -844,6 +871,22 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     open_keys: dict[str, object] = {}      # open project -> its lead worker row (for the closing invariant)
     busy_keys: set[str] = set()            # a turn in flight (really working)
     explained: dict[str, str] = {}         # open, not working, but with a recorded reason to wait this tick
+    owner_paused: dict[str, str] = {}      # left alone by the owner's word (hard stop, focus): a valid reason
+    from . import runstate
+    two_state = runstate.enabled()
+    if two_state and acting():
+        # two states only: 'waiting' is neutralised, questions pending too long are answered with the
+        # recommendation, and answers to questions whose ask_human already returned go to their agents
+        for k in runstate.neutralise_waiting():
+            a.actions.append(f"{threads.title(k)}: was 'waiting'; active again, its note bundled for {config.OWNER}")
+        ps = db.kv_get("project_state", {}) or {}
+        for qid in runstate.auto_answer(now):
+            a.actions.append(f"auto-answered {qid} with the recommended option (pending too long)")
+        try:
+            for qid in await runstate.deliver_detached(manager):
+                a.actions.append(f"gave the answer to {qid} to its agent")
+        except Exception:
+            log.exception("runstate: delivering detached answers failed")
     for key, rs in by.items():
         latest = _lead(rs)
         st = ps.get(key, {})
@@ -854,6 +897,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if latest["status"] == "stopped" and latest["id"] in owner_stopped():
                 # hard-stopped by the owner: nothing restarts or asks about it; the owner's message resumes it
                 a.info.append(f"{threads.title(key)}: stopped by the owner (resumes when the owner writes to it)")
+                owner_paused[key] = "its agent was stopped by the owner"
                 continue
             if st.get("state") not in ("done", "paused"):
                 open_keys[key] = latest
@@ -866,6 +910,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             # focus mode ("only these agents"): the loop leaves every other project alone (no resume, nudge, review)
             a.info.append(f"{threads.title(key)}: outside the owner's focus (only "
                           f"{', '.join(sorted(resume_policy.focus() or ()))})")
+            owner_paused[key] = "outside the owner's focus list"
             continue
         sig = row_sig(latest)
         if st.get("state") == "done":
@@ -982,7 +1027,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 owner_lines.append(f"{threads.title(key)}: cut off by a restart for {int(age / 60)} min with its "
                                    "output lost; resumed in the same session")
             continue
-        if any(r["id"] in pending for r in rs):
+        if any(r["id"] in pending for r in rs) and not two_state:
             a.info.append(f"{threads.title(key)}: waiting on the owner's answer to a worker question"
                           + (f" ({st['note']})" if st.get("state") == "waiting" and st.get("note") else ""))
             continue
@@ -1005,7 +1050,8 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             elif st.get("archive_refused"):
                 explained[key] = f"waiting on {config.OWNER} to archive it (told once; triage may not archive)"
             continue
-        if w.kind == "planner" and latest["status"] != "exited" and latest["id"] not in interrupted:
+        if w.kind == "planner" and latest["status"] != "exited" and latest["id"] not in interrupted \
+                and not two_state:
             from . import limbo
             idle_p = now - (latest["last_activity"] or getattr(w, "last_activity", 0) or now)
             if acting() and idle_p >= NUDGE_IDLE_S and not limbo.pending_question(key):
@@ -1111,7 +1157,15 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 explained.setdefault(k, "the answer to its question was acted on this tick")
         except Exception:
             log.exception("limbo: answered questions failed")
-        closing_invariant(open_keys, busy_keys, explained, manager, a, now)
+        if two_state:
+            await runstate.enforce(open_keys, busy_keys, manager, a, now, sessions=sessions,
+                                   owner_paused=owner_paused, explained=explained)
+            try:
+                await runstate.govern(manager, a, sessions=sessions, now=now)
+            except Exception:
+                log.exception("runstate: budget governor failed")
+        else:
+            closing_invariant(open_keys, busy_keys, explained, manager, a, now)
     if limbo_seen:
         log.info("limbo rule: %d project(s): %s", len(limbo_seen),
                  ", ".join(f"{threads.title(k)}={v}" for k, v in sorted(limbo_seen.items())))

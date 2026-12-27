@@ -36,6 +36,8 @@ def reset(limbo_rule: bool = False):
     # these tests cover the judged path the brain reviews; the deterministic limbo rule (on by default) is
     # tested in test_limbo.py and in the integration test below
     config.C.setdefault("limbo", {})["enabled"] = limbo_rule
+    # the two-state invariant (aetheris.runstate) has its own tests (test_runstate.py); these cover the legacy path
+    config.C.setdefault("runstate", {})["enabled"] = False
 
 
 def add(m: Manager, project, status="idle", turns=1, kind="builder", result="did things", busy=False,
@@ -618,12 +620,12 @@ def test_limbo_rule_runs_in_the_audit_and_resumes_an_idle_unfinished_project(mon
     w.last_activity = time.time() - 3600
     sent = []
 
-    async def resume(w_, why, a_, manager, prompt=None, sessions=None):
+    async def resume(w_, why, a_, manager, prompt=None, sessions=None, **kw):
         sent.append((w_.id, prompt))
         return True
     monkeypatch.setattr(proactive, "_resume", resume)
     a = run(proactive.audit(m, **probes()))
-    assert sent and sent[0][0] == w.id and "Continue with the next concrete step" in sent[0][1]
+    assert sent and sent[0][0] == w.id and "Next step" in sent[0][1]
     assert not any("stuck" in r for r in a.review)
     assert (db.kv_get(limbo.KV) or {}).get("stuck", {}).get("outcome") == "resumed"
 
@@ -635,32 +637,19 @@ def _quiet_send(w):
     w.send = send
 
 
-def test_answered_owner_question_is_delivered_without_a_second_what_next_question():
-    """Live 12-25: a project waiting on an owner-only item whose question triage had just answered got a second
-    owner question ("idle with no next step; asked the owner what next") in the same tick the answer was delivered:
-    the closing invariant ran before the answers were delivered and didn't count the answered question."""
-    from aetheris import limbo
+def test_owner_only_items_never_park_the_project():
+    """Two states only: owner-only items are bundled for the owner and the agent continues at once; no question
+    is raised and the project is never marked waiting."""
+    from aetheris import runstate
     reset(limbo_rule=True)
+    config.C["runstate"]["enabled"] = True
     m = Manager()
     w = add(m, "shop", result="Built and tested.\nOWNER-ONLY: enter the 2FA code")
     _quiet_send(w)
     a = run(proactive.audit(m, **probes()))
-    qs = db.q("SELECT id FROM questions")
-    assert len(qs) == 1 and (db.kv_get("project_state") or {})["shop"]["state"] == "waiting", a.actions
-    q1 = qs[0]["id"]
-    # triage answers it (later: out of this tick's same-tick guard)
-    db.ex("UPDATE questions SET created=?, status='answered', answer='the code is in the vault', answered=?, "
-          "answered_by='aetheris' WHERE id=?", time.time() - 900, time.time() - 5, q1)
-    a = run(proactive.audit(m, **probes()))
-    assert len(w.sent) == 1 and "the code is in the vault" in w.sent[0]
-    assert db.one("SELECT COUNT(*) n FROM questions")["n"] == 1, (a.actions, [
-        r["question"] for r in db.q("SELECT question FROM questions")])
-    assert not any("asked the owner what next" in x for x in a.actions), a.actions
-    assert not db.one("SELECT 1 FROM audit WHERE action='proactive_invariant'")
-    # the next tick (agent still idle, answer just given): still no "what next?" question
-    a = run(proactive.audit(m, **probes()))
-    assert db.one("SELECT COUNT(*) n FROM questions")["n"] == 1 and limbo.just_delivered("shop", time.time(), 60)
-
+    assert db.one("SELECT COUNT(*) n FROM questions")["n"] == 0, a.actions
+    assert ((db.kv_get("project_state") or {}).get("shop") or {}).get("state") != "waiting"
+    assert "2FA code" in (db.kv_get(runstate.KV_OWNER) or {})["shop"]["items"]
 
 def test_triage_archive_answer_never_archives_a_project():
     """Live 12-25: triage answered the audit's own "what next?" with "Archive it…" and the next tick archived the

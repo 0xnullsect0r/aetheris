@@ -300,22 +300,22 @@ async def verify(cwd: str, key: str, result: str, now: float) -> tuple[str, list
 # ---------------------------------------------------------------- decision (pure)
 def decide(kind: str, verdict: str | None, resumes: list[float], idle_s: float, now: float,
            pinned_: bool = False) -> str:
-    """archive | standby | resume | waiting | cap | cooldown | not_yet. pinned_: never archived; done and verified
-    = standby (quiet until new work arrives)."""
+    """archive | owner_continue | ci_resume | resume | cap. Two states only (aetheris.runstate): an idle agent is
+    archived (done, verified) or given its next step at once; there is no waiting, standby, cooldown or not-yet.
+    Owner-only items are bundled for the owner while the agent continues with the rest (owner_continue). At the
+    resume cap (resume_cap next steps in window_hours without finishing) the project is archived with a restore
+    trigger and revived by the budget governor (runstate.govern) when there is room. pinned_ is ignored (kept for
+    callers): a done, verified project is archived; new work restores it."""
     if kind == "owner":
-        return "waiting"
+        return "owner_continue"
     if kind == "done" and verdict == "pass":
-        return "standby" if pinned_ else "archive"
+        return "archive"
     if kind == "done" and verdict == "ci_wait":
-        return "ci_wait"
+        return "ci_resume"
     window = float(cfg("window_hours") or 6) * 3600
     recent = [t for t in resumes if now - t < window]
-    if kind == "unfinished" and idle_s < float(cfg("idle_minutes") or 20) * 60:
-        return "not_yet"
     if len(recent) >= int(cfg("resume_cap") or 3):
         return "cap"
-    if recent and now - max(recent) < float(cfg("cooldown_minutes") or 30) * 60:
-        return "cooldown"
     return "resume"
 
 
@@ -673,82 +673,65 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     title = threads.title(key)
     verdict, reasons, evidence = None, [], ""
     e = _state().get(key) or {}
-    if kind == "done" and e.get("standby_ack"):
-        # the owner already said "nothing new, keep it open": stay open quietly; no new question for every DONE
-        a.info.append(f"{title}: standby (done for now; the owner said keep it open and wait)")
-        note(key, "standby", now)
-        return "standby"
-    if kind == "done" and e.get("outcome") == "standby" and e.get("sig") == proactive.row_sig(latest):
-        a.info.append(f"{title}: standby (done for now, stays open)")
-        return "standby"          # nothing changed since it was verified: no new check every tick
     if kind == "done":
         verdict, reasons, evidence = await verify(w.cwd, key, raw, now)
         if verdict == "inconclusive" and any("CI run is still" in r for r in reasons):
             verdict = "ci_wait"     # CI is running: wait for it, never send the agent back for that
-    st_by = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("by")
-    # the owner set it active: the rule doesn't archive what the owner reopened (they archive it themselves)
-    choice = decide(kind, verdict, resumes_of(key), idle_s, now, pinned(key) or st_by == "owner")
+    choice = decide(kind, verdict, resumes_of(key), idle_s, now)
     log.info("limbo: %s (%s): last result %s%s -> %s", title, w.id, kind,
              f", check {verdict}" + (f" ({'; '.join(reasons)})" if reasons else "") if verdict else "", choice)
     if not act:
         a.review.append(f"{title}: limbo rule would {choice} ({kind}{', ' + verdict if verdict else ''})")
         return "dry:" + choice
-    if choice == "standby":
-        # pinned / reopened by the owner: never archived. Done and verified, so it waits on the owner with one
-        # question (what next?) instead of sitting idle with nobody told
-        qid = create_question(w.id, f"{title} is done for now and stays open ({evidence or 'checked'}): "
-                                    f"{res[-300:] or 'no result text'}. Anything next for it?", key, bot,
-                              kind="standby")
-        proactive.mark_project(key, "waiting", f"done for now, stays open; asked what is next ({qid})"[:300], by="rule")
-        _asked(key, qid)
-        a.actions.append(f"{title}: done and verified, pinned so not archived; asked the owner what is next ({qid})")
-        db.audit("aetheris", "limbo_standby", f"{key}: {qid}: {evidence}"[:400])
-        note(key, "standby", now)
-        st = _state()
-        st.setdefault(key, {})["sig"] = proactive.row_sig(latest)
-        _save(st)
-        return "standby"
+    from . import runstate
     if choice == "archive":
-        proactive.mark_project(key, "done", f"limbo rule: done verified ({evidence})"[:300], by="rule")
+        runstate.archive(key, f"limbo rule: done verified ({evidence})", "new work for it")
         a.actions.append(f"archived {title}: its agent reported done and the check passed ({evidence or 'ok'})")
         db.audit("aetheris", "limbo_archive", f"{key}: {evidence}"[:400])
         note(key, "archived", now)
         return "archived"
-    if choice == "waiting":
+    if choice == "owner_continue":
         items = owner_items(raw)
-        qid = create_question(w.id, f"{title}: only you can do what is left: {items}", key, bot)
-        proactive.mark_project(key, "waiting", f"owner-only items ({qid}): {items}"[:300], by="rule")
-        _asked(key, qid)
-        if tell_once(qid):   # not for a suppressed repeat (already answered) nor a question already told
-            a.alerts.append(f"{title} is waiting on {config.OWNER}: its agent says only {config.OWNER} can do what "
-                            f"is left: {items[:300]}")
-        db.audit("aetheris", "limbo_waiting", f"{key}: {qid}: {items[:300]}")
-        note(key, "waiting", now)
-        return "waiting"
+        new = runstate.bundle_owner(key, items, now)
+        if e.get("outcome") == "owner_continue" and not new and DONE_RX.search(raw[:400]):
+            # it came back again with only the same owner items and says nothing else is left: archive, with the
+            # owner items as the restore trigger (never parked "waiting")
+            runstate.archive(key, "only owner items left", items[:280] or "the owner's items", revive=False)
+            a.actions.append(f"archived {title}: only {config.OWNER}'s items are left (restore when: {items[:160]})")
+            note(key, "archived", now)
+            return "archived"
+        ok = await proactive._resume(w, "owner-only items bundled; continue with the rest", a, manager,
+                                     prompt=runstate.owner_continue_message(items), sessions=sessions, next_step=True)
+        note(key, "owner_continue" if ok else "held", now, resumed=ok)
+        st = _state()
+        st.setdefault(key, {})["sig"] = proactive.row_sig(latest)
+        _save(st)
+        db.audit("aetheris", "limbo_owner_continue", f"{key}: {items[:300]}")
+        return "resumed" if ok else "held"
     if choice == "cap":
-        cap, hours = int(cfg("resume_cap") or 3), float(cfg("window_hours") or 6)
-        text = (f"{title}: the audit resumed its agent {cap} times in {hours:g} h and it is still not finished "
-                f"(last result: {res[-200:] or 'none'}). Should it continue, or be archived?")
-        qid = create_question(w.id, text, key, bot)
-        proactive.mark_project(key, "waiting", f"resume cap reached ({qid})", by="rule")
-        _asked(key, qid)
-        if tell_once(qid):
-            a.alerts.append(text)
-        db.audit("aetheris", "limbo_cap", f"{key}: {qid}")
-        note(key, "cap", now)
-        return "cap"
-    if choice == "ci_wait":
-        a.info.append(f"{title}: reported done; waiting for its CI run to finish before checking ({'; '.join(reasons)})")
-        note(key, "ci_wait", now)
-        return "ci_wait"
-    if choice in ("cooldown", "not_yet"):
-        a.info.append(f"{title}: idle, limbo rule waits ({choice.replace('_', ' ')})")
-        note(key, choice, now)
-        return choice
-    msg = fix_message(reasons, evidence, verdict == "inconclusive") if kind == "done" else continue_message()
+        cap, hours = int(cfg("resume_cap") or 8), float(cfg("window_hours") or 6)
+        runstate.archive(key, f"{cap} next steps in {hours:g} h without finishing (last result: {res[-160:]})",
+                         "budget and compute free (revived by the loop)", revive=True)
+        a.actions.append(f"archived {title} unfinished after {cap} next steps in {hours:g} h; the loop restores it "
+                         "when the budget is under pace and compute is free")
+        db.audit("aetheris", "limbo_cap", key)
+        note(key, "archived", now)
+        return "archived"
+    if choice == "ci_resume":
+        msg = (f"({config.NAME}) Audit: you reported done but the latest CI run is still going "
+               f"({'; '.join(reasons)}). Watch it to the end (e.g. gh run watch), fix it if it fails, then reply "
+               "with one line starting DONE: and the evidence.")
+        ok = await proactive._resume(w, "CI still running", a, manager, prompt=msg, sessions=sessions,
+                                     next_step=True)
+        note(key, "resumed" if ok else "held", now, resumed=ok)
+        return "resumed" if ok else "held"
+    if kind == "done":
+        msg = fix_message(reasons, evidence, verdict == "inconclusive")
+    else:
+        msg = await runstate.next_step(w, raw)
     why = (f"reported done but the check found: {'; '.join(reasons)}" if kind == "done"
            else f"idle {int(idle_s / 60)} min, unfinished")
-    ok = await proactive._resume(w, why, a, manager, prompt=msg, sessions=sessions)
+    ok = await proactive._resume(w, why, a, manager, prompt=msg, sessions=sessions, next_step=True)
     note(key, "resumed" if ok else "held", now, resumed=ok)
     if ok:
         db.audit("aetheris", "limbo_resume", f"{key}: {why}"[:400])

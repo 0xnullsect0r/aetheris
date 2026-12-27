@@ -120,8 +120,10 @@ def live_agents(manager, exclude=None) -> int:
     return n
 
 
-def check(w, manager, started_this_tick: int = 0, now: float | None = None) -> str | None:
-    """Why the loop may not auto-resume w now (None = it may)."""
+def check(w, manager, started_this_tick: int = 0, now: float | None = None, ignore_backoff: bool = False) -> str | None:
+    """Why the loop may not auto-resume w now (None = it may). ignore_backoff: the run-state invariant's next step
+    (a project must never sit idle for a backoff or a fixed agent count; runstate.start_next checks real compute
+    headroom across the hosts first, and the per-tick wave still applies)."""
     key = threads.canonical(w.project)
     if not in_focus(key):
         return "focus mode: the owner asked for only " + ", ".join(sorted(focus() or ()))
@@ -130,14 +132,14 @@ def check(w, manager, started_this_tick: int = 0, now: float | None = None) -> s
         return "paused by the owner"
     if st == "done":
         return "archived"
-    left = backoff_left(key, now)
+    left = 0 if ignore_backoff else backoff_left(key, now)
     if left > 0:
         return f"resume backoff: next automatic resume in {int(left / 60) + 1} min"
     s = settings()
     if started_this_tick >= int(s["wave_size"]):
         return f"this tick's wave is full ({s['wave_size']} resumes); next tick"
     live = live_agents(manager, exclude=w)
-    if live >= int(s["max_concurrent"]):
+    if live >= int(s["max_concurrent"]) and not ignore_backoff:   # next steps: the real compute check (runstate)
         return f"at the auto-resume cap ({live}/{s['max_concurrent']} agents live)"
     return None
 

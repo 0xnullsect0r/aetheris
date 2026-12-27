@@ -1,0 +1,528 @@
+"""Two states only (config `runstate`): every project is either RUNNING (an agent actively working) or ARCHIVED (done,
+verified). An agent never sits suspended, idle, orphaned or waiting, not even "waiting on the owner".
+
+The only valid reasons for an open project's agent not to run this tick (published per project, see publish()):
+
+  paused     the owner explicitly paused it, hard-stopped its agent, or left it outside their focus list
+  held       the owner's emergency hold (Stop Aetheris) is on
+  compute    no headroom across the worker hosts (the main host, extra worker hosts) and the brain host:
+             load per CPU or memory over workers.max_load_per_cpu / workers.max_mem_percent, or the live-agent cap
+  budget     the weekly Claude budget is at or over pace (governor)
+  starting   the loop just sent it its next step this tick (it is running by the next tick)
+
+Anything else is a VIOLATION, which enforce() fixes in the same tick: the agent's last result says done -> verified
+and archived (with the restore trigger recorded); otherwise it gets a concrete next step (open items from its
+HANDOFF / PLAN / LOOSE-ENDS / TODO files and its last result). Owner-only items never stop it: they go into one
+bundled note for the owner while the agent carries on with everything else.
+
+Questions never block: an agent's ask_human returns after a short wait (the agent continues with its
+recommendation), and any question still pending after runstate.auto_answer_minutes is answered with the
+recommended option (the first option, else "go with your recommendation"); the owner is told in the bundle.
+
+Under budget pace (governor) with compute headroom, archived-but-unfinished projects (archived at the resume cap or
+for compute) are restored and resumed, a wave per tick, so the week's usage reaches 100% by the reset.
+
+Every tick the state of every project is published (kv project_run, app event run_state on its thread, the thread
+list's `run` field) and a violation that survives two ticks is alerted (it means a fix did not take)."""
+
+from __future__ import annotations
+
+import logging
+import re
+import shlex
+import time
+
+from . import config, db, threads
+
+log = logging.getLogger("aetheris.runstate")
+
+STATES = ("running", "starting", "archived", "paused", "held", "compute", "budget", "violation")
+VALID_IDLE = frozenset({"archived", "paused", "held", "compute", "budget", "starting"})
+KV_RUN = "project_run"              # key -> {"state", "reason", "at"}
+KV_VIOL = "runstate_violations"     # key -> {"first", "ticks"}
+KV_RESTORE = "archive_restore"      # key -> {"trigger", "at", "revive": bool}
+KV_OWNER = "owner_items_bundle"     # key -> {"items", "at", "told"}
+KV_DETACHED = "questions_detached"  # qid -> wid: ask_human returned before the answer; deliver it as a message
+
+
+def cfg(key: str, default=None):
+    return config.get(f"runstate.{key}", default)
+
+
+def enabled() -> bool:
+    return bool(cfg("enabled", True))
+
+
+# ---------------------------------------------------------------- causes (pure)
+_COMPUTE_RX = re.compile(r"\b(loaded|load\b|memory|capacity|cap \(|auto-resume cap|agents (?:are |already )?"
+                         r"running|wave is full|headroom|unreachable|overloaded|moving back to the main worker host)",
+                         re.I)
+_BUDGET_RX = re.compile(r"\b(budget|usage|pace|week(?:ly)? )", re.I)
+_WORKING_RX = re.compile(r"another agent is working in the same repo|session is still writing", re.I)
+_STARTING_RX = re.compile(r"answer goes to its agent|answer to its question was (?:acted on|just given)", re.I)
+_OWNER_RX = re.compile(r"\b(focus mode|paused by the owner|archived)\b", re.I)
+
+
+def cause_of(text: str) -> str | None:
+    """Map a refusal's wording to a valid cause: budget | compute | paused | None (= not a valid reason)."""
+    t = text or ""
+    if _BUDGET_RX.search(t):
+        return "budget"
+    if _COMPUTE_RX.search(t):
+        return "compute"
+    if _OWNER_RX.search(t):
+        return "paused"
+    return None
+
+
+def classify(p: dict) -> tuple[str, str]:
+    """(state, reason) of one project from a snapshot dict (pure; tests drive it):
+      archived, paused (owner), held (hold), busy (a turn in flight), started (next step sent this tick),
+      refused (why the loop could not start it), last_reason."""
+    if p.get("archived"):
+        return "archived", "done and archived"
+    if p.get("held"):
+        return "held", "the owner's hold (Stop) is on"
+    if p.get("paused"):
+        return "paused", p.get("paused") if isinstance(p.get("paused"), str) else "paused by the owner"
+    if p.get("busy"):
+        return "running", "an agent is working"
+    if p.get("started"):
+        return "starting", p.get("started") if isinstance(p.get("started"), str) else "next step sent this tick"
+    why = p.get("refused") or ""
+    if _WORKING_RX.search(why):
+        return "running", why
+    if _STARTING_RX.search(why):
+        return "starting", why
+    c = cause_of(why)
+    if c in ("budget", "compute"):
+        return c, why
+    if c == "paused":
+        return "paused", why
+    return "violation", why or "no agent running and no valid reason"
+
+
+def violations(projects: dict[str, dict]) -> list[str]:
+    """The keys whose state is a violation (pure)."""
+    return sorted(k for k, p in projects.items() if classify(p)[0] == "violation")
+
+
+# ---------------------------------------------------------------- compute and budget
+def budget_state(now: float | None = None) -> tuple[str, str]:
+    """('over' | 'under' | 'unknown', why): over = weekly usage at or over pace (the straight line to 100% at the
+    reset); under = room left this week."""
+    from . import governor
+    try:
+        st = governor.state(now)
+    except Exception:
+        return "unknown", "usage unknown"
+    if not st.get("known"):
+        return "unknown", "usage unknown"
+    used, budget = float(st["used"]), float(st["budget"])
+    why = f"week {used:.0f}% used vs {budget:.0f}% pace"
+    return ("over" if used >= budget or used >= 100 else "under"), why
+
+
+async def compute_state(manager) -> tuple[bool, str]:
+    """(headroom, why): any enabled worker host under its limits (agent cap, load per CPU, memory). The brain host
+    (this machine) counts too: when it is overloaded nothing new starts."""
+    from . import placement
+    lines, room = [], False
+    try:
+        brain = local_load()
+        why = placement.over_limits(brain)
+        if why:
+            return False, f"the brain host is {why}"
+    except Exception:
+        pass
+    try:
+        hs = [h for h in placement.hosts().values() if h.enabled]
+    except Exception:
+        return True, "hosts unknown"
+    for h in hs:
+        live = placement.live_on(manager, h.id)
+        if live >= h.max_agents:
+            lines.append(f"{h.label} full ({live}/{h.max_agents})")
+            continue
+        try:
+            ld = await placement.host_load(h)
+        except Exception:
+            ld = {}
+        why = placement.over_limits(ld)
+        if why:
+            lines.append(f"{h.label} {why}")
+            continue
+        room = True
+    return room, ("; ".join(lines) or "headroom")
+
+
+def local_load() -> dict:
+    import os
+    try:
+        l1 = os.getloadavg()[0]
+        mem = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mem[k] = int(v.split()[0])
+        return {"load1": l1, "cpus": os.cpu_count() or 1,
+                "mem_percent": 100 * (mem["MemTotal"] - mem["MemAvailable"]) / mem["MemTotal"]}
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------- next step
+OPEN_FILES = ("HANDOFF.md", "PLAN.md", "LOOSE-ENDS.md", "TODO.md", "private/LEDGER.md")
+OPEN_CMD = ("cd {q} 2>/dev/null || exit 0; for f in " + " ".join(OPEN_FILES) + "; do [ -f \"$f\" ] && "
+            "grep -nE '^\\s*[-*] \\[ \\]|^\\s*(TODO|NEXT|OPEN)\\b|^\\s*[-*] (TODO|Next|Open)\\b' \"$f\" 2>/dev/null "
+            "| head -5 | sed \"s|^|$f:|\"; done")
+_FOLLOW_RX = re.compile(r"[^.\n]*\b(next step|todo|still (?:need|to)|remaining|not (?:yet|done)|pending|follow[- ]up|"
+                        r"open item)[^.\n]*", re.I)
+
+
+def open_items(file_lines: str, result: str) -> list[str]:
+    """Concrete open items: unchecked boxes / TODO lines from the project's notes, then follow-up phrases of the
+    agent's last result (pure)."""
+    items = []
+    for line in (file_lines or "").splitlines():
+        line = line.strip()
+        if line:
+            items.append(line[:200])
+    for m in _FOLLOW_RX.finditer(result or ""):
+        s = m.group(0).strip()
+        if s and s not in items:
+            items.append(s[:200])
+    return items[:6]
+
+
+async def next_step(w, result: str) -> str:
+    from . import placement
+    out = ""
+    try:
+        target, _ = placement.target_of(w)
+        rc, out = await placement.sh(target, OPEN_CMD.format(q=shlex.quote(config.expand(w.cwd))), 30)
+    except Exception:
+        out = ""
+    return next_step_message(open_items(out, result))
+
+
+def next_step_message(items: list[str]) -> str:
+    lead = f"({config.NAME}) Next step (the loop keeps every project running until it is done and archived). "
+    if items:
+        body = "Open items found in your notes / last result:\n" + "\n".join(f"- {i}" for i in items) + \
+               "\nDo the first one that is not done now, then the next."
+    else:
+        body = ("Re-read your HANDOFF / PLAN and the task, pick the next concrete unfinished step and do it now.")
+    return (lead + body + f" Never stop to wait for {config.OWNER}: anything only {config.OWNER} can do, list it on "
+            "a line starting OWNER-ONLY: and carry on with everything else, assuming your recommended option. "
+            "When everything is finished and verified (committed, pushed, deployed where that applies), reply with "
+            "one line starting DONE: and the evidence.")
+
+
+def owner_continue_message(items: str) -> str:
+    return (f"({config.NAME}) Noted the items only {config.OWNER} can do ({items[:300]}); they are bundled for "
+            f"{config.OWNER}. Don't wait for them: continue now with everything else in the project, assuming your "
+            "recommended option where a decision is pending. If truly nothing else is left, reply with one line "
+            "starting DONE: and the restore trigger (what must happen before work can resume).")
+
+
+# ---------------------------------------------------------------- owner bundle, restore triggers
+def bundle_owner(key: str, items: str, now: float | None = None) -> bool:
+    """Record owner-only items for one bundled note. -> True if new (not told before)."""
+    b = db.kv_get(KV_OWNER, {}) or {}
+    e = b.get(key) or {}
+    if e.get("items") == items[:600]:
+        return False
+    b[key] = {"items": items[:600], "at": now or time.time(), "told": False}
+    db.kv_set(KV_OWNER, b)
+    return True
+
+
+def flush_owner_bundle(a) -> str | None:
+    """One alert line with every owner item not told yet (the tick's digest carries it)."""
+    b = db.kv_get(KV_OWNER, {}) or {}
+    new = [(k, e) for k, e in b.items() if not e.get("told")]
+    if not new:
+        return None
+    for k, e in new:
+        e["told"] = True
+    db.kv_set(KV_OWNER, b)
+    line = (f"For {config.OWNER} when convenient (agents keep working meanwhile): "
+            + "; ".join(f"{threads.title(k)}: {e['items'][:240]}" for k, e in new))
+    a.alerts.append(line[:1500])
+    return line
+
+
+def note_restore(key: str, trigger: str, revive: bool) -> None:
+    r = db.kv_get(KV_RESTORE, {}) or {}
+    r[threads.canonical(key)] = {"trigger": trigger[:300], "at": time.time(), "revive": bool(revive)}
+    db.kv_set(KV_RESTORE, r)
+
+
+def archive(key: str, why: str, trigger: str, revive: bool = False) -> None:
+    from . import proactive
+    note_restore(key, trigger, revive)
+    proactive.mark_project(key, "done", f"{why}; restore when: {trigger}"[:300], by="rule")
+
+
+# ---------------------------------------------------------------- questions never block
+def recommended(options: list) -> str:
+    opts = [str(o).strip() for o in options or [] if str(o).strip()]
+    return opts[0] if opts else "Go with your recommendation."
+
+
+def auto_answer(now: float | None = None, bundle: bool = True) -> list[str]:
+    """Answer every agent question pending longer than auto_answer_minutes with the recommended option.
+    Guest approvals are never auto-answered. -> the qids answered."""
+    import json
+    from . import api
+    now = now or time.time()
+    limit = float(cfg("auto_answer_minutes", 10) or 10) * 60
+    done = []
+    for r in db.q("SELECT id, worker_id, question, options, created FROM questions WHERE status='pending' AND "
+                  "COALESCE(by_guest,0)=0 AND created<=?", now - limit):
+        try:
+            opts = json.loads(r["options"] or "[]")
+        except Exception:
+            opts = []
+        ans = recommended(opts)
+        if api.answer_question(r["id"], ans, by="aetheris", via="auto"):
+            done.append(r["id"])
+            db.audit("aetheris", "question_auto_answered", f"{r['id']}: {ans[:200]}")
+            if bundle:
+                w = db.one("SELECT project FROM workers WHERE id=?", r["worker_id"])
+                key = threads.canonical(w["project"]) if w and w["project"] else "main"
+                bundle_owner(key, f"auto-answered after {int(limit / 60)} min with \"{ans[:120]}\": "
+                                  f"{(r['question'] or '')[:200]} (reply in its thread to change it)", now)
+    return done
+
+
+def detach(qid: str, wid: str) -> None:
+    d = db.kv_get(KV_DETACHED, {}) or {}
+    d[qid] = wid
+    db.kv_set(KV_DETACHED, dict(list(d.items())[-300:]))
+
+
+async def deliver_detached(manager) -> list[str]:
+    """Answers to questions whose ask_human already returned: sent to the agent as a message (it keeps working)."""
+    d = db.kv_get(KV_DETACHED, {}) or {}
+    sent = []
+    for qid, wid in list(d.items()):
+        r = db.one("SELECT status, answer, answered_by, question FROM questions WHERE id=?", qid)
+        if r is None or r["status"] == "cancelled":
+            d.pop(qid)
+            continue
+        if r["status"] != "answered":
+            continue
+        w = manager.get_or_load(wid) if hasattr(manager, "get_or_load") else manager.get(wid)
+        d.pop(qid)
+        if w is None:
+            continue
+        who = config.OWNER if (r["answered_by"] or "owner") == "owner" else config.NAME
+        try:
+            await w.send(f"({config.NAME}) Answer to your question {qid} ({(r['question'] or '')[:160]}), from "
+                         f"{who}: {r['answer']}\nIf it differs from what you assumed, adjust; then carry on.")
+            sent.append(qid)
+        except Exception as e:
+            log.warning("delivering %s to %s failed: %s", qid, wid, e)
+    db.kv_set(KV_DETACHED, d)
+    return sent
+
+
+# ---------------------------------------------------------------- publish
+def publish(key: str, state: str, reason: str, now: float | None = None) -> bool:
+    """Record the project's run state; emit a run_state app event when it changed. -> changed."""
+    now = now or time.time()
+    runs = db.kv_get(KV_RUN, {}) or {}
+    old = runs.get(key) or {}
+    if old.get("state") == state and old.get("reason") == reason:
+        return False
+    runs[key] = {"state": state, "reason": reason[:300], "at": now}
+    db.kv_set(KV_RUN, runs)
+    try:
+        from . import app_hub
+        if app_hub.enabled():
+            app_hub.emit("project:" + key, "run_state", {"project": key, "state": state, "reason": reason[:300],
+                                                         "at": now}, persist=False)
+            app_hub.threads_changed()
+    except Exception:
+        log.debug("run_state event failed", exc_info=True)
+    return True
+
+
+def run_of(key: str) -> dict | None:
+    return (db.kv_get(KV_RUN, {}) or {}).get(threads.canonical(key))
+
+
+def track(viol: list[str], now: float, a=None) -> list[str]:
+    """Count consecutive ticks in violation; -> the keys violating for two ticks or more (alerted once a day)."""
+    st = db.kv_get(KV_VIOL, {}) or {}
+    new = {}
+    stuck = []
+    for k in viol:
+        e = st.get(k) or {"first": now, "ticks": 0}
+        e["ticks"] = int(e.get("ticks", 0)) + 1
+        new[k] = e
+        if e["ticks"] >= 2:
+            stuck.append(k)
+            if a is not None and now - float(e.get("told") or 0) > 86400:
+                e["told"] = now
+                a.alerts.append(f"run-state invariant: {threads.title(k)} has had no agent running and no valid "
+                                f"reason for {e['ticks']} ticks")
+                db.audit("aetheris", "runstate_stuck", k)
+    db.kv_set(KV_VIOL, new)
+    return stuck
+
+
+# ---------------------------------------------------------------- the tick
+def neutralise_waiting() -> list[str]:
+    """'waiting' is not a state any more: every project marked waiting becomes active again (its note goes to the
+    owner bundle). -> the keys changed."""
+    ps = db.kv_get("project_state", {}) or {}
+    changed = []
+    for k, v in ps.items():
+        if (v or {}).get("state") == "waiting":
+            if v.get("note"):
+                bundle_owner(k, v["note"])
+            v.update(state="active", by="rule", ts=time.time(), note=f"was waiting: {v.get('note', '')}"[:300])
+            changed.append(k)
+    if changed:
+        db.kv_set("project_state", ps)
+        db.audit("aetheris", "waiting_neutralised", ", ".join(changed)[:400])
+    return changed
+
+
+async def start_next(w, latest, key: str, a, manager, sessions, why: str, prompt: str | None = None) -> tuple[bool, str]:
+    """Send w its next step through the loop's resume path, bypassing backoff and per-worker resume caps (only
+    compute, budget and owner state can refuse). -> (started, refusal)."""
+    from . import proactive
+    if prompt is None:
+        prompt = await next_step(w, latest["last_result"] or "")
+    ok = await proactive._resume(w, why, a, manager, prompt=prompt, sessions=sessions, next_step=True)
+    return ok, ("" if ok else a.held.get(w.id) or a.refused.get(w.id, ""))
+
+
+async def enforce(open_keys: dict, busy_keys: set, manager, a, now: float, sessions=None,
+                  act: bool = True, owner_paused: dict | None = None, explained: dict | None = None) -> dict:
+    """The deterministic invariant, run at the end of every audit: classify every open project, fix every
+    violation (archive when done, else a next step), publish each state. -> {key: (state, reason)}."""
+    from . import hold, limbo, proactive
+    held_on = hold.active()
+    ps = db.kv_get("project_state", {}) or {}
+    out: dict = {}
+    snap: dict = {}
+    keys = set(open_keys) | set(owner_paused or {}) | {k for k, v in ps.items()
+                                                       if (v or {}).get("state") in ("done", "paused")}
+    for key in keys:
+        st = (ps.get(key) or {}).get("state")
+        snap[key] = {"archived": st == "done" and key not in open_keys,
+                     "paused": "paused by the owner" if st == "paused" else (owner_paused or {}).get(key),
+                     "held": held_on and key in open_keys,
+                     "busy": key in busy_keys,
+                     "started": "next step sent this tick" if any(
+                         threads.canonical(x.project) == key for x in a.started) else None,
+                     "refused": (a.refused.get(open_keys[key]["id"]) if key in open_keys else "")
+                     or (explained or {}).get(key, "")}
+    if act and not held_on:
+        for key in violations(snap):
+            latest = open_keys.get(key)
+            if latest is None:
+                continue
+            w = manager.get_or_load(latest["id"]) if hasattr(manager, "get_or_load") else manager.get(latest["id"])
+            if w is None:
+                continue
+            raw = latest["last_result"] or ""
+            kind = limbo.classify(raw)
+            cap, hours = int(limbo.cfg("resume_cap") or 8), float(limbo.cfg("window_hours") or 6)
+            if kind != "done" and len([t for t in limbo.resumes_of(key) if now - t < hours * 3600]) >= cap:
+                # crash loop / no progress: archived unfinished, restored by govern() when budget and compute allow
+                archive(key, f"{cap} next steps in {hours:g} h without finishing", "budget and compute free "
+                        "(revived by the loop)", revive=True)
+                a.actions.append(f"archived {threads.title(key)} unfinished after {cap} next steps in {hours:g} h; "
+                                 "restored when the budget is under pace and compute is free")
+                snap[key]["archived"] = True
+                continue
+            try:
+                if kind == "done":
+                    verdict, reasons, ev = await limbo.verify(w.cwd, key, raw, now)
+                    if verdict == "pass":
+                        archive(key, f"done, verified ({ev or 'ok'})", "new work for it")
+                        a.actions.append(f"archived {threads.title(key)}: done and verified ({ev or 'ok'})")
+                        snap[key]["archived"] = True
+                        continue
+                    ok, why = await start_next(w, latest, key, a, manager, sessions, "reported done; check open",
+                                               limbo.fix_message(reasons, ev, verdict != "fail"))
+                elif kind == "owner":
+                    items = limbo.owner_items(raw)
+                    bundle_owner(key, items, now)
+                    ok, why = await start_next(w, latest, key, a, manager, sessions, "owner-only items bundled",
+                                               owner_continue_message(items))
+                else:
+                    ok, why = await start_next(w, latest, key, a, manager, sessions, "idle with work left")
+            except Exception as e:
+                log.exception("runstate fix failed for %s", key)
+                ok, why = False, f"fix failed: {type(e).__name__}"
+            if ok:
+                limbo.note(key, "resumed", now, resumed=True)
+                snap[key]["started"] = "next step sent this tick"
+            else:
+                snap[key]["refused"] = why
+        flush_owner_bundle(a)
+    viol = violations(snap)
+    for key, p in snap.items():
+        state, reason = classify(p)
+        out[key] = (state, reason)
+        if act:
+            publish(key, state, reason, now)
+    if act:
+        track(viol, now, a)
+        if viol:
+            db.audit("aetheris", "runstate_violation", ", ".join(viol)[:400])
+    proactive_line = ", ".join(f"{threads.title(k)}={s}" for k, (s, _) in sorted(out.items()) if s != "archived")
+    a.info.append(f"run states: {proactive_line or '-'}")
+    return out
+
+
+async def govern(manager, a, sessions=None, now: float | None = None) -> list[str]:
+    """Under budget pace with compute headroom: restore archived-but-unfinished projects (revive=True), a wave per
+    tick, so the week's budget is used. -> the keys restored."""
+    from . import hold, proactive, resume_policy
+    now = now or time.time()
+    if hold.active() or not cfg("revive_under_pace", True):
+        return []
+    b, bwhy = budget_state(now)
+    if b != "under":
+        return []
+    room, cwhy = await compute_state(manager)
+    if not room:
+        return []
+    rs = db.kv_get(KV_RESTORE, {}) or {}
+    wave = int(resume_policy.settings().get("wave_size") or 2)
+    revived = []
+    for key, e in sorted(rs.items(), key=lambda kv: kv[1].get("at", 0)):
+        if len(revived) >= wave:
+            break
+        if not e.get("revive"):
+            continue
+        row = db.one("SELECT id FROM workers WHERE project=? OR project=? ORDER BY created DESC LIMIT 1",
+                     key, threads.title(key))
+        if row is None:
+            continue
+        w = manager.get_or_load(row["id"]) if hasattr(manager, "get_or_load") else manager.get(row["id"])
+        if w is None:
+            continue
+        proactive.mark_project(key, "active", f"restored under budget pace ({bwhy}; {cwhy})", by="rule")
+        rs.pop(key, None)
+        latest = db.one("SELECT * FROM workers WHERE id=?", w.id)
+        ok, _ = await start_next(w, latest, key, a, manager, sessions, "restored: budget under pace")
+        if ok:
+            revived.append(key)
+            a.actions.append(f"restored {threads.title(key)}: weekly budget under pace ({bwhy}) and compute free")
+        else:
+            rs[key] = e      # refused (compute/budget): stays archived for a later tick (no new archive notice)
+            ps = db.kv_get("project_state", {}) or {}
+            ps[key] = {**(ps.get(key) or {}), "state": "done", "by": "rule", "ts": time.time(),
+                       "note": f"restore deferred; restore when: {e.get('trigger', '')}"[:300]}
+            db.kv_set("project_state", ps)
+    db.kv_set(KV_RESTORE, rs)
+    return revived

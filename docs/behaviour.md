@@ -50,3 +50,26 @@ environment come from `config.yaml`; you can add your own with `environment.stan
 - **Events** (`aetheris/events.py`): an agent exiting unexpectedly or a host failing over is posted to the owner in
   plain words as it happens, batched (`events.batch_seconds`), at most `events.max_per_hour`.
 - Every message that reaches the owner in the app is logged (audit action `delivered`).
+
+## Two states: running or archived
+
+Every project is either **running** (an agent actively working) or **archived** (done and verified). No agent sits
+suspended, idle, orphaned or waiting, not even waiting on the owner (`aetheris/runstate.py`, config `runstate`).
+
+- The only valid reasons an open project's agent is not running: the owner paused it, stopped its agent or left it
+  outside their focus list (`paused`); the owner's hold (`held`); no compute headroom across the worker hosts and the
+  brain host (`compute`); the weekly Claude budget at or over pace (`budget`); or its next step was just sent
+  (`starting`). Anything else is a `violation`.
+- Every proactive tick classifies every project, fixes each violation in the same tick (done -> verified and
+  archived with its restore trigger; otherwise a concrete next step from HANDOFF / PLAN / LOOSE-ENDS / TODO and its
+  last result) and publishes the state: kv `project_run`, the thread list's `run: {state, reason, at}` and an app
+  event `run_state` on the project's thread. A violation that survives two ticks is alerted.
+- `waiting` is never stored: marking a project waiting keeps it active and puts the note into one bundled note for
+  the owner. Owner-only items in an agent's result go to the same bundle while the agent carries on.
+- Questions never block: a worker's `ask_human` waits briefly, then returns and the agent continues with its
+  recommendation; the answer arrives later as a message. A question still pending after
+  `runstate.auto_answer_minutes` (10) is answered with the recommended option (the first option, else "go with your
+  recommendation"). Answers with no words ("?", "/") are refused by the app API.
+- A project that needed `limbo.resume_cap` next steps in `limbo.window_hours` without finishing is archived
+  unfinished; while the weekly budget is under pace and compute is free, such projects are restored a wave per tick
+  so the week's budget is used by the reset.
