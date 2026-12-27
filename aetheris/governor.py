@@ -6,7 +6,7 @@ Usage source (approximate, treated as such):
   * the owner's own figure ("set week usage to N%", workers action=budget): wins while newer than the last read.
 Pacing: budget_so_far = elapsed fraction of the week x 100 + burst_points; ratio = used / budget_so_far.
   green <= thresholds.yellow, yellow <= thresholds.orange, orange <= thresholds.red, else red; red also when
-  used >= thresholds.red_total.
+  used >= thresholds.red_total while at/over pace (or used >= 100).
 Policies per level (config governor.policies): max_running (concurrently working agents), new_projects
   (allow | owner = only when the owner asks | queue), auto_resume (all | priority | none), builder_model ("" = no
   change), tick_factor (proactive loop interval multiplier). governor.priority_projects (and per-project
@@ -190,10 +190,13 @@ def pace(used: float, window_start: float, resets_at: float, now: float, burst: 
 
 
 def level_for(used: float, budget: float) -> str:
-    t = {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 85, **(cfg("thresholds") or {})}
-    if used >= float(t["red_total"]):
-        return "red"
+    """Under pace is always green: the week is meant to be used up by the reset. red_total (default 100) only
+    counts once usage is also at or over the pace line (live 12-26: 85% used vs 99% pace on day 7 went red and
+    capped agents at 10 because red_total was 85 whatever the pace)."""
+    t = {"yellow": 1.0, "orange": 1.3, "red": 1.6, "red_total": 100, **(cfg("thresholds") or {})}
     ratio = used / max(budget, 1e-6)
+    if used >= 100 or (used >= float(t["red_total"]) and ratio >= 1.0):
+        return "red"
     if ratio <= float(t["yellow"]):
         return "green"
     if ratio <= float(t["orange"]):

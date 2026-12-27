@@ -51,8 +51,8 @@ def test_levels_match_the_owner_example():
     assert G.state(now)["level"] == "yellow"
     usage(19, now)                                 # ~1.36 -> orange
     assert G.state(now)["level"] == "orange"
-    usage(86, END - H)                             # on pace, but over the red total
-    assert G.state(END - H)["level"] == "red"
+    usage(86, END - H)                             # over the red total but under pace: green (use the week up)
+    assert G.state(END - H)["level"] == "green"
 
 
 def test_policy_table_overrides_from_config():
@@ -294,3 +294,14 @@ def test_subagents_inside_one_worker_count_once():
     w = W("w9", "alpha", busy=True)
     m = types.SimpleNamespace(workers={"w9": w, "w9-dup": w})   # the same worker seen twice (its sub-agents)
     assert len(G.running(m)) == 1
+
+
+def test_under_pace_is_green_even_late_in_the_week():
+    """Live 12-26 day 7: 85% used vs 99% pace went red (red_total 85 regardless of pace), capping agents at 10."""
+    from aetheris import governor as g
+    assert g.level_for(85, 99) == "green"
+    assert g.level_for(98, 99.5) == "green"
+    assert g.level_for(99, 99.5) == "green"
+    assert g.level_for(100, 99) == "red"                                      # the week is used up
+    assert g.level_for(90, 50) == "red"                                       # far over pace
+    assert g.policy(g.level_for(85, 99))["max_running"] == 60
