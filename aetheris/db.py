@@ -1,6 +1,7 @@
 """SQLite storage. One connection, used only from the asyncio thread."""
 import json
 import sqlite3
+import threading
 import time
 
 from . import config
@@ -133,12 +134,19 @@ def _add_columns(c: sqlite3.Connection) -> None:
             c.execute(f'ALTER TABLE "{table}" ADD COLUMN {col} {typ}')
 
 
+# The one connection is shared with worker threads (asyncio.to_thread callers, the voice warm-up): a statement
+# and its fetch must not interleave with another thread's, or a read returns a torn row (kv v=NULL, seen in tests)
+_LOCK = threading.RLock()
+
+
 def q(sql: str, *args) -> list[sqlite3.Row]:
-    return conn().execute(sql, args).fetchall()
+    with _LOCK:
+        return conn().execute(sql, args).fetchall()
 
 
 def one(sql: str, *args) -> sqlite3.Row | None:
-    return conn().execute(sql, args).fetchone()
+    with _LOCK:
+        return conn().execute(sql, args).fetchone()
 
 
 KV_VERSION = [0]   # bumped by every write to kv in this process: in-process kv caches (threads.aliases) check it
@@ -147,8 +155,8 @@ KV_VERSION = [0]   # bumped by every write to kv in this process: in-process kv 
 def ex(sql: str, *args) -> int:
     if " kv" in sql:
         KV_VERSION[0] += 1
-    cur = conn().execute(sql, args)
-    return cur.lastrowid
+    with _LOCK:
+        return conn().execute(sql, args).lastrowid
 
 
 def gen() -> tuple:
