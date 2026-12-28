@@ -713,6 +713,14 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
         a.refused[w.id] = why_
         return False
     try:
+        from . import placement
+        moved = await placement.rebalance(manager, w)
+        if moved:
+            db.audit("aetheris", "rebalance", f"{w.id} ({w.project}): {moved}"[:400])
+            a.actions.append(f"rebalanced {w.id} ({threads.title(w.project)}): {moved}")
+    except Exception as e:      # a failed rebalance never costs the resume: it starts where it is
+        log.warning("rebalance %s: %s: %s", w.id, type(e).__name__, e)
+    try:
         await w.send(prompt or RESUME_PROMPT.format(why=why))
     except Exception as e:
         a.alerts.append(f"{w.project}: restarting {w.id} failed: {type(e).__name__}: {e}"[:300])

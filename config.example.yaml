@@ -144,6 +144,8 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
                                    # repo (git clone needs read access to the remote there). Audited per start
     default_id: main               # the id of `host` above
     light_host: ""                 # classify: the host for light agents ("" = the first enabled auto host)
+    rebalance_on_resume: true      # classify: before an automatic resume, a light, idle agent on the default host moves to
+                                   # light_host by git (clean, pushed repos only; at most one move a minute); else it resumes in place
     projects: {}                   # classify overrides, project name -> host id | heavy | light (a repo's
                                    # .aetheris-host file with one of those words does the same)
     transfer_timeout_s: 3600       # one session/repo copy during a move

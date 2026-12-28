@@ -361,6 +361,45 @@ async def capacity_reason(manager, w, run=None) -> str | None:
     return f"{h.label} is {why}" if why else None
 
 
+REBALANCE_GAP_S = 60.0     # at most one rebalance move per this many seconds (a move holds the audit tick)
+_LAST_REBALANCE = [0.0]
+
+
+async def rebalance(manager, w, run=None, move=None, now=None) -> str | None:
+    """Before an automatic resume: move a light agent that sits on the default host to the light (or least-loaded) host, the cheap
+    way (git: only a clean, pushed repo; move_agent refuses anything else), so resumes don't pile up on the
+    default host while the light host stands empty (live 2026-12-28: the light host had 0 agents, the default host 48). Never blocks
+    the resume: it returns why it moved, or None when it didn't (and the agent resumes where it is).
+    Off with workers.placement.rebalance_on_resume: false; only in mode classify."""
+    if pcfg("rebalance_on_resume") is False or mode() != "classify" or not on_default(w):
+        return None
+    if getattr(w, "busy", False) or w.proc_alive():
+        return None
+    light = light_host()
+    if light is None or mirror_conflict(light):
+        return None
+    t = time.time() if now is None else now
+    if t - _LAST_REBALANCE[0] < REBALANCE_GAP_S:
+        return None
+    run = run or sh
+    d = await classify(run, w.cwd, w.project)
+    if d.heavy or d.forced or d.host.default:
+        return None
+    dst = light
+    if pcfg("balance", True):      # the same choice a new light agent gets (_choose_classify)
+        dst = await least_loaded(manager, run)
+        if dst is None or dst.default:
+            return None
+    if admits(dst, live_on(manager, dst.id, exclude=w), await host_load(dst, run)):
+        return None
+    _LAST_REBALANCE[0] = t
+    r = await (move or move_agent)(w, dst.id, sync_tree=False, resume=False, by="aetheris")
+    if not r.ok:
+        log.info("rebalance %s to %s: not moved: %s", w.id, dst.id, r.text)
+        return None
+    return f"moved to {dst.label} before resuming ({d.reason})"
+
+
 def admits(h: Host, live: int, ld: dict) -> str | None:
     """Load/memory admission for a NEW agent on h (None = it may). The owner's rule (12-27): no fixed slot count
     holds a start while the host has room: load1 under h.max_load (default cpus x workers.max_load_per_cpu) and

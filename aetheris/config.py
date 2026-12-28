@@ -134,7 +134,7 @@ DEFAULTS: dict = {
         # projects: project name -> host id | heavy | light (overrides the classifier; a repo's .aetheris-host file
         # does the same). default_id names workers.host. Moves (workers action=move) copy the session and the
         # repo; tree_exclude = rebuildable folders a full tree copy leaves out
-        "placement": {"mode": "pinned", "balance": True, "default_id": "main", "light_host": "", "projects": {},
+        "placement": {"mode": "pinned", "balance": True, "default_id": "main", "light_host": "", "rebalance_on_resume": True, "projects": {},
                       "transfer_timeout_s": 3600, "verify_seconds": 20,
                       "tree_exclude": ["node_modules", ".venv", "venv", "__pycache__", "*.pyc", ".gradle", ".next"]},
     },
