@@ -428,7 +428,9 @@ async def archive(bot, p: str) -> tuple[int, str]:
     while Discord is on), and every agent of the project halted: a turn in flight is cut, and any copy still
     running on the worker host (e.g. orphaned by a restart) is ended. An archived project's agents can't run
     (workers.Archived) until it is restored. -> (status, text)."""
-    from . import proactive
+    from . import approvals, proactive
+    # the owner's own archive button is their explicit approval of the whole project as done: recorded first
+    approvals.record(p, "owner (app archive button)", "Archived with the archive button in the app.")
     pkey = proactive.mark_project(p, "done", "archived from the app", by="app")
     dn = db.kv_get("done_notices", {}) or {}
     if dn.pop(pkey, None) is not None:   # the owner did it: nobody needs to tell them it is done

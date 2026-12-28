@@ -1,5 +1,7 @@
 """Offline: the owner hears about milestones and completions, timed pauses end by themselves, and cancelling a
 promise surfaces the memories that still state it. Each test replays a real case from 2026-12-12."""
+LEGACY_ARCHIVE_SETUP = True
+LEGACY_RUNSTATE = True
 import asyncio
 import os
 import sys

@@ -2,6 +2,7 @@
 workers.max_agents_standby on the standby), starts in waves (wave_size per wave_seconds), no start while the worker
 host is loaded (load per CPU, memory) as read by host_load from host.sh, and capacity_wait giving up with
 workers.Capacity after capacity_wait_minutes with exactly one app notice."""
+LEGACY_RUNSTATE = True
 import asyncio
 import os
 import sys

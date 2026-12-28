@@ -60,7 +60,7 @@ def test_decide_state_machine():
     assert limbo.decide("done", "ci_wait", [], 0, NOW) == "ci_resume"
     assert limbo.decide("unfinished", None, [], 60, NOW) == "resume"            # just idle: next step at once
     assert limbo.decide("unfinished", None, [NOW - 600], 3600, NOW) == "resume"  # no cooldown
-    assert limbo.decide("unfinished", None, [NOW - 5 * 3600, NOW - 3 * 3600, NOW - 3000], 3600, NOW) == "cap"
+    assert limbo.decide("unfinished", None, [NOW - 5 * 3600, NOW - 3 * 3600, NOW - 3000], 3600, NOW) == "resume"  # no cap
     assert limbo.decide("unfinished", None, [NOW - 7 * 3600] * 3, 3600, NOW) == "resume"   # outside the window
 
 
@@ -92,10 +92,9 @@ def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, r
     return out, marks, sent, questions, a
 
 
-def test_done_verified_is_archived(monkeypatch):
+def test_done_verified_is_never_archived_it_gets_the_whole_project_check(monkeypatch):
     out, marks, sent, q, a = run_handle("DONE: released 1.2, pushed", monkeypatch)
-    assert out == "archived" and marks[0][:2] == ("proj", "done") and not sent
-    assert any("archived" in x for x in a.actions)
+    assert out == "resumed" and not marks and "verify the ENTIRE project" in sent[0]
 
 
 def test_done_unverified_is_resumed_with_the_audit_evidence(monkeypatch):
@@ -105,19 +104,6 @@ def test_done_unverified_is_resumed_with_the_audit_evidence(monkeypatch):
     msg = sent[0]
     assert "The automatic check found something open: 2 uncommitted file(s)" in msg and "checked: head abc fix" in msg
     assert "is done" not in msg.lower().replace("says the task is done", "")   # never asserts done/undone itself
-
-
-def test_unfinished_gets_a_next_step_then_is_archived_unfinished_at_the_cap(monkeypatch):
-    from aetheris import runstate
-    db.kv_set(runstate.KV_RESTORE, {})
-    out, marks, sent, q, a = run_handle("Wrote the parser; next step is the UI", monkeypatch)
-    assert out == "resumed" and "Next step" in sent[0]
-    out, marks, sent, q, a = run_handle("Wrote the parser; next step is the UI", monkeypatch,
-                                        resumes=[NOW - 5 * 3600, NOW - 3 * 3600, NOW - 3000])
-    assert out == "archived" and not sent and not q and marks[0][:2] == ("proj", "done")
-    assert db.kv_get(runstate.KV_RESTORE)["proj"]["revive"] is True          # the governor restores it later
-    out, *_ = run_handle("Wrote the parser", monkeypatch, idle=120)
-    assert out == "resumed"                                                    # no idle wait
 
 
 def test_owner_only_items_are_bundled_and_the_agent_continues(monkeypatch):
@@ -355,10 +341,3 @@ def test_the_check_runs_on_the_agents_host_and_a_missing_directory_is_never_a_pa
     assert limbo.agent_host(W()) == {}
 
 
-def test_done_with_a_later_resume_time_is_paused_until_then(monkeypatch):
-    iso = time.strftime("%Y-%m-%dT%H:%M+00:00", time.gmtime(NOW + 86400))
-    out, marks, sent, *_ = run_handle(f"DONE: first part\nRESUME-AT: {iso}", monkeypatch)
-    assert out == "paused" and marks[0][:2] == ("proj", "paused") and not sent
-    old = time.strftime("%Y-%m-%dT%H:%M+00:00", time.gmtime(NOW - 86400))
-    for line in (f"RESUME-AT: {old}", "RESUME-AT: 2099-99-99T10:00"):
-        assert run_handle("DONE: first part\n" + line, monkeypatch)[0] == "archived"

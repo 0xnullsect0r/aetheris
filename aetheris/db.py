@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, actor TEXT, action TEXT, detail TEXT
 );
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS archive_approvals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, approved_by TEXT NOT NULL, approved_at REAL NOT NULL,
+  text TEXT NOT NULL, status TEXT, used_at REAL
+);
 CREATE TABLE IF NOT EXISTS community_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT, msg_id TEXT UNIQUE, channel TEXT, author TEXT, link TEXT,
   text TEXT, summary TEXT, severity TEXT, status TEXT, dup_of INTEGER, worker_id TEXT, folder TEXT,

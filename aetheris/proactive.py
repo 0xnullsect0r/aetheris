@@ -364,7 +364,15 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
     if state not in ("done", "waiting", "active", "paused"):
         raise ValueError("state must be done|waiting|active|paused")
     key = threads.canonical(project)
-    from . import runstate
+    from . import approvals, runstate
+    if state == "done":
+        # the owner's rule (12-27): archived only after the owner approved the WHOLE project as done, recorded in
+        # archive_approvals (who, when, their words). Raises approvals.NotApproved otherwise, whoever asks.
+        appr = approvals.consume(key)
+        note = (note + f" (approved by {appr['approved_by']}: {appr['text'][:120]})").strip()
+    if state == "paused" and runstate.enabled():
+        # no resting state (the owner's rule, 12-27): nothing parks a project; its agent keeps running
+        state, note = "active", f"pause by {by} refused (agents keep running): {note}"
     if state == "waiting" and runstate.enabled():
         # two states only: nothing waits on the owner. The note goes to the owner bundle; the project stays active
         # and the loop gives its agent the next step (aetheris.runstate)
@@ -657,8 +665,9 @@ def _note_resume(wid: str):
 
 async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, sessions: set | None = None,
                   next_step: bool = False) -> bool:
-    """next_step: the run-state invariant's own start (aetheris.runstate): no per-worker resume cap and no project
-    backoff; only the owner's state, compute and the budget may refuse it. Every refusal is kept in a.refused."""
+    """next_step: the run-state invariant's own start (aetheris.runstate): no resume cap, backoff, wave, compute or
+    budget holds it (the owner's rule, 12-27); only the hold, an archive or another agent live in the same repo
+    refuse it. Every refusal is kept in a.refused."""
     ok, _ = _may_resume(w.id)
     if not ok and not next_step:
         a.refused[w.id] = f"auto-restarted {RESUME_MAX}x in {RESUME_WINDOW // 3600}h"
@@ -670,25 +679,7 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
                             f"{RESUME_WINDOW // 3600}h, leaving it for a look")
         return False
     from . import resume_policy   # focus mode, paused, per-project backoff, auto-resume cap, waves
-    if next_step:
-        from . import runstate   # no fixed agent count for a next step: real headroom across the hosts
-        try:
-            room, cwhy = await runstate.compute_state(manager)
-        except Exception:
-            room, cwhy = True, ""
-        if not room:
-            a.refused[w.id] = f"no compute headroom: {cwhy}"
-            a.info.append(f"{threads.title(w.project)}: {w.id} next step held: {a.refused[w.id]}")
-            return False
-        try:
-            room, cwhy = await runstate.host_room(manager, w)
-        except Exception:
-            room, cwhy = True, ""
-        if not room:   # its own host is full or overloaded (e.g. it was just pulled back): wait for headroom there
-            a.refused[w.id] = f"no compute headroom on its host: {cwhy}"
-            a.info.append(f"{threads.title(w.project)}: {w.id} next step held: {a.refused[w.id]}")
-            return False
-    held = resume_policy.check(w, manager, len(a.started), ignore_backoff=next_step)
+    held = (None if next_step else resume_policy.check(w, manager, len(a.started)))
     if held:
         a.info.append(f"{threads.title(w.project)}: {w.id} not restarted ({why}): {held}")
         a.held[w.id] = held
@@ -709,12 +700,14 @@ async def _resume(w, why: str, a: Audit, manager, prompt: str | None = None, ses
         a.refused[w.id] = "archived"
         return False      # archived: never restarted
     from . import governor
-    if not governor.may_auto_resume(w.project):
+    if next_step:
+        pass   # the owner's rule (12-27): neither compute nor the budget leaves a project without its agent
+    elif not governor.may_auto_resume(w.project):
         a.info.append(f"{threads.title(w.project)}: not restarted ({why}): weekly usage budget is "
                       f"{governor.state()['level']}, only priority projects resume by themselves")
         a.refused[w.id] = f"weekly usage budget is {governor.state()['level']}"
         return False
-    ok_, why_ = governor.may_run(w, manager)
+    ok_, why_ = (True, "") if next_step else governor.may_run(w, manager)
     if not ok_:
         a.info.append(f"{threads.title(w.project)}: not restarted yet ({why}): {why_}")
         a.refused[w.id] = why_
@@ -890,6 +883,8 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
         # recommendation, and answers to questions whose ask_human already returned go to their agents
         for k in runstate.neutralise_waiting():
             a.actions.append(f"{threads.title(k)}: was 'waiting'; active again, its note bundled for {config.OWNER}")
+        for k in runstate.neutralise_paused():
+            a.actions.append(f"{threads.title(k)}: was 'paused'; active again, its agent restarts")
         ps = db.kv_get("project_state", {}) or {}
         for qid in runstate.auto_answer(now):
             a.actions.append(f"auto-answered {qid} with the recommended option (pending too long)")
@@ -907,9 +902,11 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             from .workers import owner_stopped
             if latest["status"] == "stopped" and latest["id"] in owner_stopped():
                 # hard-stopped by the owner: nothing restarts or asks about it; the owner's message resumes it
-                a.info.append(f"{threads.title(key)}: stopped by the owner (resumes when the owner writes to it)")
-                owner_paused[key] = "its agent was stopped by the owner"
-                continue
+                if not two_state:
+                    a.info.append(f"{threads.title(key)}: stopped by the owner (resumes when the owner writes to it)")
+                    owner_paused[key] = "its agent was stopped by the owner"
+                    continue
+                # the owner's rule (12-27): no "resumes on the next message" agents; it is restarted below
             if st.get("state") not in ("done", "paused"):
                 open_keys[key] = latest
             continue
@@ -917,7 +914,7 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             a.info.append(f"{threads.title(key)}: paused (resumes when the owner writes in its thread)")
             continue
         from . import resume_policy
-        if st.get("state") != "done" and not resume_policy.in_focus(key):
+        if st.get("state") != "done" and not resume_policy.in_focus(key) and not two_state:
             # focus mode ("only these agents"): the loop leaves every other project alone (no resume, nudge, review)
             a.info.append(f"{threads.title(key)}: outside the owner's focus (only "
                           f"{', '.join(sorted(resume_policy.focus() or ()))})")

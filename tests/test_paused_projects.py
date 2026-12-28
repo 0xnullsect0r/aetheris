@@ -1,6 +1,7 @@
 """Offline: first-class paused projects. Pausing stops the workers but keeps the thread (marked, never archived),
 persists resume info; the loop leaves it alone; the owner writing in the paused thread brings the worker back
 (saved session resumed, or a fresh builder with the saved brief) with the message as its next instruction."""
+LEGACY_RUNSTATE = True
 import asyncio
 import os
 import sys

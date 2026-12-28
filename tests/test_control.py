@@ -1,6 +1,8 @@
 """Offline: the owner's controls (aetheris.control), the app routes /app/v1/control*, the project thread's stop
 action (control.stop_agent), and the brain's workers action=hold / stop_all / stop worker_id=all.
 Nothing reaches a host: Worker.runner and host.sh are replaced by recorders."""
+LEGACY_ARCHIVE_SETUP = True
+LEGACY_RUNSTATE = True
 import asyncio
 import os
 import sys

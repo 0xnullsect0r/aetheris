@@ -547,7 +547,10 @@ runstate:                          # two states only: every project is running (
                                    # option (first option, else "go with your recommendation"); the owner is told
   revive_under_pace: true          # under budget pace with compute free, projects archived unfinished (resume cap)
                                    # are restored, a wave per tick, so the weekly budget is used by the reset
-  throttle: true                   # a host over the hard limit gets its newest (least important) running agent
+  compute_never_waits: true        # the owner's rule: no agent cap/load/memory holds a start (only the start waves)
+  budget_never_waits: true         # the weekly budget never holds an agent (it only lowers per-agent effort)
+  approval_open_days: 14           # an unanswered "Do you approve this as done?" stays answerable this long
+  throttle: false                  # a host over the hard limit gets its newest (least important) running agent
                                    # pulled back, one per host per tick; it resumes in the same session with headroom
   throttle_factor: 1.5             # hard limit = workers.max_load_per_cpu x this (starts stop at the plain limit)
   throttle_mem_margin: 8           # ... or memory over workers.max_mem_percent + this many points

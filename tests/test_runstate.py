@@ -14,6 +14,8 @@ import _setup  # noqa: E402,F401
 
 from aetheris import config, db, limbo, proactive, runstate  # noqa: E402
 
+LEGACY_ARCHIVE_SETUP = True   # the governor-revival test archives as setup
+
 NOW = 1_800_000_000.0
 
 
@@ -29,23 +31,19 @@ def reset():
 
 # ---------------------------------------------------------------- pure classification
 def test_only_valid_reasons_are_not_violations():
+    """The owner's rule (12-27): archived, running, starting or the hold; nothing else (see also
+    test_archive_approval.py)."""
     c = runstate.classify
     assert c({"busy": True})[0] == "running"
     assert c({"archived": True})[0] == "archived"
-    assert c({"paused": True})[0] == "paused"
     assert c({"held": True})[0] == "held"
     assert c({"started": True})[0] == "starting"
-    assert c({"refused": "mars is loaded (9.0 on 4 CPUs)"})[0] == "compute"
-    assert c({"refused": "at the auto-resume cap (6/6 agents live)"})[0] == "compute"
-    assert c({"refused": "weekly usage budget is red"})[0] == "budget"
-    assert c({"refused": "3 agents already running (budget orange: cap 2, week 80% used vs 50% pace)"})[0] == "budget"
-    assert c({"refused": "focus mode: the owner asked for only x"})[0] == "paused"
     assert c({"refused": "another agent is working in the same repo"})[0] == "running"
-    # everything else is a violation, including every flavour of waiting
     for why in ("", "waiting on the owner's answer", "resume backoff: next automatic resume in 30 min",
-                "auto-restarted 3x in 6h", "just went idle", "standby", "planner idle, waiting on the owner",
+                "mars is loaded (9.0 on 4 CPUs)", "weekly usage budget is red", "paused by the owner",
                 "start failed: RuntimeError: boom"):
         assert c({"refused": why})[0] == "violation", why
+    assert c({"paused": True})[0] == "violation"
     assert runstate.violations({"a": {"busy": True}, "b": {"refused": "waiting"}, "c": {"archived": True}}) == ["b"]
 
 
@@ -208,33 +206,15 @@ def test_chaos_idle_agents_are_all_running_or_archived_after_one_tick(monkeypatc
     assert not [k for k, (s, _) in out.items() if s == "violation"]
     for w in ws:
         s = out[w.project][0]
-        assert s in ("running", "starting", "archived"), (w.project, s)
-        if results[w.project].startswith("DONE"):
-            assert s in ("archived", "running")
+        assert s in ("running", "starting"), (w.project, s)     # nothing is archived without the owner's yes
     # owner-only items went into the bundle, and the agent was told to carry on
     assert db.kv_get(runstate.KV_OWNER) or not any("OWNER-ONLY" in r for r in results.values())
     # second tick: everything that started is busy now; still no violation
     for w in ws:
         if out[w.project][0] == "starting":
             w.busy = True
-    out2, _ = _tick(monkeypatch, [w for w in ws if out[w.project][0] != "archived"], results, now=NOW + 600)
+    out2, _ = _tick(monkeypatch, ws, results, now=NOW + 600)
     assert not [k for k, (s, _) in out2.items() if s == "violation"]
-
-
-def test_compute_and_budget_are_the_only_accepted_refusals(monkeypatch):
-    reset()
-    ws = [FakeW("w1", "comp"), FakeW("w2", "budg"), FakeW("w3", "bad")]
-    results = {w.project: "Wrote half; next step is the rest" for w in ws}
-    refuse = {"comp": "proxmox is loaded (12.0 on 8 CPUs)", "budg": "weekly usage budget is red",
-              "bad": "resume backoff: next automatic resume in 40 min"}
-    out, a = _tick(monkeypatch, ws, results, refuse=refuse)
-    assert out["comp"][0] == "compute" and out["budg"][0] == "budget" and out["bad"][0] == "violation"
-    assert runstate.run_of("comp")["state"] == "compute"
-    assert not a.alerts or not any("invariant" in x for x in a.alerts)
-    # the same bad cause a second tick: detected as a stuck violation (alerted), never silently tolerated
-    out, a = _tick(monkeypatch, ws, results, refuse=refuse, now=NOW + 600)
-    assert any("run-state invariant" in x and "bad" in x.lower() for x in a.alerts)
-    assert set(db.kv_get(runstate.KV_VIOL)) == {"bad"}
 
 
 def test_no_suspended_agent_survives_two_ticks_without_a_valid_cause(monkeypatch):
@@ -299,15 +279,6 @@ def test_governor_revives_archived_unfinished_projects_under_pace(monkeypatch):
     assert asyncio.run(runstate.govern(FakeManager([w]), proactive.Audit(), now=NOW)) == []
 
 
-def test_a_crash_looping_agent_is_archived_unfinished_not_restarted_forever(monkeypatch):
-    reset()
-    w = FakeW("wc", "loop")
-    db.kv_set(limbo.KV, {"loop": {"resumes": [NOW - 60 * i for i in range(1, 9)]}})    # 8 next steps this window
-    out, a = _tick(monkeypatch, [w], {"loop": "Crashed again; will continue"})
-    assert out["loop"][0] == "archived" and not w.busy
-    assert db.kv_get(runstate.KV_RESTORE)["loop"]["revive"] is True
-
-
 # ---------------------------------------------------------------- overload: newest agents pulled back
 def _hosts(monkeypatch, loads, cap=6):
     from aetheris import placement
@@ -345,6 +316,7 @@ def test_overload_has_hysteresis():
 
 def test_the_newest_least_important_agent_is_pulled_back_one_per_host(monkeypatch):
     reset()
+    config.C["runstate"]["throttle"] = True     # off by default since the owner's 12-27 rule
     _hosts(monkeypatch, {"pc": {"load1": 40, "cpus": 16, "mem_percent": 60},
                          "srv": {"load1": 2, "cpus": 8, "mem_percent": 40}})
     config.C.setdefault("governor", {})["priority_projects"] = ["vip"]
@@ -355,7 +327,7 @@ def test_the_newest_least_important_agent_is_pulled_back_one_per_host(monkeypatc
     out = asyncio.run(runstate.throttle(FakeManager(ws), a, NOW))
     assert out == ["b"] and ws[1].halted and not ws[0].halted and not ws[2].halted and ws[4].busy
     assert "PC" in db.kv_get(runstate.KV_THROTTLED)["b"]["why"]
-    assert runstate.classify({"refused": db.kv_get(runstate.KV_THROTTLED)["b"]["why"]})[0] == "compute"
+    assert runstate.classify({"refused": db.kv_get(runstate.KV_THROTTLED)["b"]["why"]})[0] == "violation"   # no compute state any more: the loop restarts it
     config.C["governor"]["priority_projects"] = []
 
 

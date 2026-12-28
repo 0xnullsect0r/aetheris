@@ -1419,6 +1419,9 @@ def reconcile_archived() -> list[str]:
         except Exception:
             continue
         store[key] = max(store.get(key, 0.0), ts)
+    from . import runstate
+    if runstate.enabled():
+        return []   # the owner's rule (12-27): nothing archives a project without their recorded approval
     ps = db.kv_get("project_state", {}) or {}
     fixed = []
     for key, ats in sorted(store.items()):
@@ -1493,7 +1496,14 @@ class Manager:
 
     async def capacity_reason(self, w: "Worker | None" = None) -> str | None:
         """Why another agent may not start right now (None = it may)."""
-        from . import placement
+        from . import placement, runstate
+        if runstate.enabled() and runstate.cfg("compute_never_waits", True):
+            # the owner's rule (12-27): compute is never a reason for a project to sit without its agent. Starts
+            # are only spread in waves (seconds); agent caps, load and memory don't hold them
+            wave, win = int(config.get("workers.wave_size") or 4), float(config.get("workers.wave_seconds") or 60)
+            recent = [t for t in self._starts if time.time() - t < win]
+            return (f"{len(recent)} agents started in the last {int(win)} s (waves of {wave})"
+                    if len(recent) >= wave else None)
         if w is not None and not placement.on_default(w):
             # another host: its own cap and load (aetheris.placement); the waves below still apply to every start
             why = await placement.capacity_reason(self, w)

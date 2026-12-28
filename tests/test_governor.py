@@ -2,6 +2,7 @@
 levels by ratio; the policy table caps running agents, queues new starts, pauses auto-resume, picks a cheaper
 builder model; priority projects, overrides and the owner's own requests always run; the queue drains when the
 level allows or one item per new day (not at red); the owner's own figure wins while newer; off = no limits."""
+LEGACY_RUNSTATE = True
 import asyncio
 import os
 import sys

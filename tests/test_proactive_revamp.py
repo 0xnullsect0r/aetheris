@@ -3,6 +3,7 @@ by the rule (done work waits in standby); a project the rule archived and someon
 (no flip-flop); waiting holds across new turns with the same result; one question per project; answering resets
 the resume budget; archiving tells the owner once in the app; promises settle on archive; the tick reports what it
 fixed."""
+LEGACY_ARCHIVE_SETUP = True
 import asyncio
 import os
 import sys
@@ -157,7 +158,7 @@ def test_no_open_project_is_left_unexplained_after_a_tick(monkeypatch):
         w = next(x for x in (pinned, relayed, stopped, planner, idle) if x.project == key)
         latest = db.one("SELECT * FROM workers WHERE id=?", w.id)
         assert w.busy or proactive.disposition(key, time.time(), latest), (key, a.actions, a.info)
-    assert (db.kv_get("project_state") or {})["pinned"]["state"] == "done"           # two states: done = archived
+    assert ((db.kv_get("project_state") or {}).get("pinned") or {}).get("state") != "done"   # never archived without approval
     assert relayed.busy and idle.busy                                                # next step sent
     per_project = {}
     for r in db.q("SELECT q.id, w.project FROM questions q JOIN workers w ON w.id=q.worker_id WHERE q.status='pending'"):

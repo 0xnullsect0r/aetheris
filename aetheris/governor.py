@@ -363,7 +363,11 @@ def running(manager) -> list:
 
 def may_run(w, manager, now: float | None = None) -> tuple[bool, str]:
     """May this worker start a turn now? (already running, owner request, exempt, or under the cap)"""
-    from . import failover
+    from . import failover, runstate
+    if runstate.enabled() and runstate.cfg("budget_never_waits", True):
+        # the owner's rule (12-27): the budget never leaves a project without its agent; it only lowers per-agent
+        # effort (builder_model)
+        return True, ""
     if failover.draining() and not w.busy and not is_owner():
         return False, "the work is moving back to the main worker host; this runs there right after"
     st = state(now)

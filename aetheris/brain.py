@@ -223,7 +223,9 @@ TOOLS = [
         "task incl. plan path, deliverable, cheapest check and a 'Time budget: N min' line; thread_id null = the "
         "project's own thread) | send (project = the project the message is for, worker_id = its agent or null; a "
         "worker_id of another project is refused; text; a new task gets its own 'Time budget: N min' line) | list | stop "
-        "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
+        "(worker_id; resumable later) | approve_done (project, text = the final status: archive a project ONLY in "
+        f"the turn where {OWNER}'s own message says yes to 'Do you approve this as done?'; mark done is refused "
+        "without that approval) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
         "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|pin|unpin|paused|"
         "'paused until <ISO time>' (resumes by itself then): done "
@@ -263,6 +265,7 @@ TOOLS = [
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list", "only",
+                                                             "approve_done",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
                                                              "budget", "focus", "resume_policy",
@@ -579,6 +582,8 @@ def _g_workers(i):
         return a, {"text": (i.get("text") or "status").strip()}
     if a == "rename":
         return "rename_project", {"project": i.get("project") or "", "title": i.get("text") or ""}
+    if a == "approve_done":
+        return "approve_done", {"project": i.get("project") or "", "status": i.get("text") or ""}
     if a == "mark":
         st = (i.get("text") or "").strip()
         m = re.match(r"(?i)paused\s+until\s+(.+)$", st)
@@ -1129,7 +1134,7 @@ class Brain:
             return await inbox.submit(self, key, text, where, on_progress, on_notice, auto_ack, images)
         app_thread = _app_thread if _owner_batch else app_stream.brain_input(key, text, where)
         # enforce: the owner's right to be messaged directly lives exactly as long as the owner's own turn
-        with enforce.turn(key, enforce.owner_turn_of(text, where)):
+        with enforce.turn(key, enforce.owner_turn_of(text, where), text):
             return await self._handle_turn(key, text, where, on_progress, on_notice, auto_ack, images,
                                            app_thread, owner_msg, _owner_batch)
 
@@ -2026,7 +2031,11 @@ class Brain:
             was = ((db.kv_get("project_state", {}) or {}).get(_th.canonical(inp["project"])) or {}).get("state")
             if inp["state"] == "active" and was == "paused":
                 return await self.bot.resume_project(inp["project"])
-            pkey = proactive.mark_project(inp["project"], inp["state"], by="brain")
+            from .approvals import NotApproved
+            try:
+                pkey = proactive.mark_project(inp["project"], inp["state"], by="brain")
+            except NotApproved as e:
+                return f"ERROR: not archived: {e}"
             out = f"{pkey} marked {inp['state']}"
             if inp["state"] == "done":
                 from . import threads
@@ -2035,6 +2044,14 @@ class Brain:
                 if t:
                     out += "; thread archived to " + await self.bot.archive_project_thread(t, "project done", delete=False)
             return out
+        if name == "approve_done":
+            from . import approvals
+            try:
+                aid = approvals.approve_from_owner_turn(inp["project"], inp.get("status") or "")
+                pkey = proactive.mark_project(inp["project"], "done", "approved by the owner", by="owner")
+            except approvals.NotApproved as e:
+                return f"ERROR: not archived: {e}"
+            return f"{pkey} archived with {config.OWNER}'s approval #{aid} (their words are recorded)"
         if name == "watch_thread":
             from . import threads
             tid = inp.get("thread_id") or threads.thread_for(inp["project"])

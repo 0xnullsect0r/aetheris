@@ -2,6 +2,7 @@
 listed, after the others; the archive/unarchive controls mark done/active, halt the project's agents (a running
 one too: archived means nothing of it runs), emit a notice and audit. An archived project's agent can't be
 sent anything, started or resumed by anyone but the owner (whose message to it restores the project)."""
+LEGACY_ARCHIVE_SETUP = True
 import os
 import sys
 

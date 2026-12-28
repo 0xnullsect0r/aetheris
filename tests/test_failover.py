@@ -2,6 +2,8 @@
 the takeover marker, points the worker host at the standby, cuts the dead links and parks workers whose repo
 isn't on the standby; failback waits for the primary to stay up, never cuts a turn, pulls the work back first
 and only then points at the primary again."""
+LEGACY_ARCHIVE_SETUP = True
+LEGACY_RUNSTATE = True
 import asyncio
 import types
 import os

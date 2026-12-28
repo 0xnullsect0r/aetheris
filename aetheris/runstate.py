@@ -37,7 +37,7 @@ from . import config, db, threads
 log = logging.getLogger("aetheris.runstate")
 
 STATES = ("running", "starting", "archived", "paused", "held", "compute", "budget", "violation")
-VALID_IDLE = frozenset({"archived", "paused", "held", "compute", "budget", "starting"})
+VALID_IDLE = frozenset({"archived", "held", "starting"})
 KV_RUN = "project_run"              # key -> {"state", "reason", "at"}
 KV_VIOL = "runstate_violations"     # key -> {"first", "ticks"}
 KV_RESTORE = "archive_restore"      # key -> {"trigger", "at", "revive": bool}
@@ -76,30 +76,24 @@ def cause_of(text: str) -> str | None:
 
 
 def classify(p: dict) -> tuple[str, str]:
-    """(state, reason) of one project from a snapshot dict (pure; tests drive it):
-      archived, paused (owner), held (hold), busy (a turn in flight), started (next step sent this tick),
-      refused (why the loop could not start it), last_reason."""
+    """(state, reason) of one project from a snapshot dict (pure; tests drive it): archived (approved by the
+    owner), held (the owner's emergency Stop), running (a turn in flight, or another agent live in its repo) or
+    starting (its agent was started this tick). The owner's rule (12-27): anything else, including paused, a
+    stopped agent, compute or the budget, is a violation the invariant fixes at once."""
     if p.get("archived"):
-        return "archived", "done and archived"
+        return "archived", "done and archived (approved)"
     if p.get("held"):
         return "held", "the owner's hold (Stop) is on"
-    if p.get("paused"):
-        return "paused", p.get("paused") if isinstance(p.get("paused"), str) else "paused by the owner"
     if p.get("busy"):
         return "running", "an agent is working"
     if p.get("started"):
         return "starting", p.get("started") if isinstance(p.get("started"), str) else "next step sent this tick"
-    why = p.get("refused") or ""
+    why = p.get("refused") or (p.get("paused") if isinstance(p.get("paused"), str) else "") or ""
     if _WORKING_RX.search(why):
         return "running", why
     if _STARTING_RX.search(why):
         return "starting", why
-    c = cause_of(why)
-    if c in ("budget", "compute"):
-        return c, why
-    if c == "paused":
-        return "paused", why
-    return "violation", why or "no agent running and no valid reason"
+    return "violation", why or "no agent running"
 
 
 def violations(projects: dict[str, dict]) -> list[str]:
@@ -264,9 +258,18 @@ def note_restore(key: str, trigger: str, revive: bool) -> None:
 
 
 def archive(key: str, why: str, trigger: str, revive: bool = False) -> None:
+    """Archive with the owner's recorded approval only (proactive.mark_project raises approvals.NotApproved)."""
     from . import proactive
-    note_restore(key, trigger, revive)
     proactive.mark_project(key, "done", f"{why}; restore when: {trigger}"[:300], by="rule")
+    note_restore(key, trigger, revive)
+
+
+def proactive_sig(latest) -> str:
+    from . import proactive
+    try:
+        return proactive.row_sig(latest)
+    except Exception:
+        return str(latest.get("last_result") if hasattr(latest, "get") else "")[-200:]
 
 
 # ---------------------------------------------------------------- questions never block
@@ -396,6 +399,22 @@ def neutralise_waiting() -> list[str]:
     return changed
 
 
+def neutralise_paused() -> list[str]:
+    """'paused' is not a state any more (the owner's rule, 12-27): every paused project becomes active again and its
+    agent is restarted by the invariant. -> the keys changed."""
+    ps = db.kv_get("project_state", {}) or {}
+    changed = []
+    for k, v in ps.items():
+        if (v or {}).get("state") == "paused":
+            v.update(state="active", by="rule", ts=time.time(), note=f"was paused: {v.get('note', '')}"[:300])
+            v.pop("until", None)
+            changed.append(k)
+    if changed:
+        db.kv_set("project_state", ps)
+        db.audit("aetheris", "paused_neutralised", ", ".join(changed)[:400])
+    return changed
+
+
 async def start_next(w, latest, key: str, a, manager, sessions, why: str, prompt: str | None = None) -> tuple[bool, str]:
     """Send w its next step through the loop's resume path, bypassing backoff and per-worker resume caps (only
     compute, budget and owner state can refuse). -> (started, refusal)."""
@@ -437,29 +456,21 @@ async def enforce(open_keys: dict, busy_keys: set, manager, a, now: float, sessi
                 continue
             raw = latest["last_result"] or ""
             kind = limbo.classify(raw)
-            cap, hours = int(limbo.cfg("resume_cap") or 8), float(limbo.cfg("window_hours") or 6)
-            if kind != "done" and len([t for t in limbo.resumes_of(key) if now - t < hours * 3600]) >= cap:
-                # crash loop / no progress: archived unfinished, restored by govern() when budget and compute allow
-                archive(key, f"{cap} next steps in {hours:g} h without finishing", "budget and compute free "
-                        "(revived by the loop)", revive=True)
-                a.actions.append(f"archived {threads.title(key)} unfinished after {cap} next steps in {hours:g} h; "
-                                 "restored when the budget is under pace and compute is free")
-                snap[key]["archived"] = True
-                continue
             try:
                 if kind == "done":
                     verdict, reasons, ev = await limbo.verify(w.cwd, key, raw, now, limbo.agent_host(w))
-                    if verdict == "pass" and (when := limbo.timed_pause(key, raw, now)):
-                        a.actions.append(f"paused {threads.title(key)} until {when}: its agent has work due then")
-                        snap[key]["paused"] = f"until {when}"
-                        continue
                     if verdict == "pass":
-                        archive(key, f"done, verified ({ev or 'ok'})", "new work for it")
-                        a.actions.append(f"archived {threads.title(key)}: done and verified ({ev or 'ok'})")
-                        snap[key]["archived"] = True
-                        continue
-                    ok, why = await start_next(w, latest, key, a, manager, sessions, "reported done; check open",
-                                               limbo.fix_message(reasons, ev, verdict != "fail"))
+                        # never archived here: whole-project verification, then the owner's approval
+                        from . import approvals
+                        if approvals.project_done_claimed(raw):
+                            approvals.request(key, f"{raw[-1200:]} (automatic check: {ev or 'passed'})",
+                                              proactive_sig(latest))
+                        ok, why = await start_next(w, latest, key, a, manager, sessions,
+                                                   "task done: whole-project verification",
+                                                   approvals.verify_prompt())
+                    else:
+                        ok, why = await start_next(w, latest, key, a, manager, sessions, "reported done; check open",
+                                                   limbo.fix_message(reasons, ev, verdict != "fail"))
                 elif kind == "owner":
                     items = limbo.owner_items(raw)
                     bundle_owner(key, items, now)
@@ -527,11 +538,7 @@ async def govern(manager, a, sessions=None, now: float | None = None) -> list[st
             revived.append(key)
             a.actions.append(f"restored {threads.title(key)}: weekly budget under pace ({bwhy}) and compute free")
         else:
-            rs[key] = e      # refused (compute/budget): stays archived for a later tick (no new archive notice)
-            ps = db.kv_get("project_state", {}) or {}
-            ps[key] = {**(ps.get(key) or {}), "state": "done", "by": "rule", "ts": time.time(),
-                       "note": f"restore deferred; restore when: {e.get('trigger', '')}"[:300]}
-            db.kv_set("project_state", ps)
+            pass             # active now: never re-archived without the owner's approval; the invariant restarts it
     db.kv_set(KV_RESTORE, rs)
     slots = wave - len(revived)
     if slots > 0 and cfg("spare_work", True) and budget_margin_ok(now):
@@ -730,9 +737,6 @@ async def spare_work(manager, a, sessions=None, now: float | None = None, slots:
         if ok:
             out.append(key)
             a.actions.append(f"started spare work on {threads.title(key)} (budget under pace): {items[0][:120]}")
-        else:
-            ps2 = db.kv_get("project_state", {}) or {}   # refused (compute/budget): archived as it was, quietly
-            ps2[key] = dict(prev)
-            db.kv_set("project_state", ps2)
+
     db.kv_set(KV_SPARE, {k: v for k, v in checked.items() if now - v < 7 * 86400})
     return out

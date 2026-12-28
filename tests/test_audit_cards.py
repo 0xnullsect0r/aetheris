@@ -2,6 +2,7 @@
 are held while the owner's hold is on or while the owner waits for a reply (critical breaks through), and are shown
 after the reply (inbox._drain). bot._tick skips remind_questions and the welcome-back brief while on hold or while
 the owner waits."""
+LEGACY_ARCHIVE_SETUP = True
 import asyncio
 import json
 import os

@@ -35,7 +35,7 @@ ARCHIVE_ANSWER_RX = re.compile(r"^\W*(archive|mark (it )?done|close it)\b", re.I
 DONE_RX = re.compile(r"(^|\n)\W*(done|complete|completed|finished)\b", re.I)
 OWNER_RX = re.compile(r"(^|\n)\s*OWNER[- ]ONLY\s*:", re.I)
 RESUME_AT_RX = re.compile(r"^\W*RESUME-AT\W*:\W*(\d{4}-\d\d-\d\d[T ]\d\d:\d\d\S*)", re.M)   # done until then (timed_pause)
-DONE_LINE_RX = re.compile(r"(^|\n)\W*DONE\s*:")   # the explicit "DONE: <evidence>" line the loop asks for, anywhere
+DONE_LINE_RX = re.compile(r"(^|\n)\W*(?:PROJECT[- ])?DONE\s*:")   # the explicit "DONE: <evidence>" line the loop asks for, anywhere
 FOLLOWUP_RX = re.compile(r"\b(next step|todo|to do|still (?:need|to)|remaining|not (?:yet|done)|pending|blocked|"
                          r"follow[- ]up|will (?:continue|finish)|in progress|wip)\b", re.I)
 
@@ -307,41 +307,25 @@ async def verify(cwd: str, key: str, result: str, now: float, on: dict | None = 
 
 
 def timed_pause(key: str, result: str, now: float) -> str:
-    """A finished agent whose result has a "RESUME-AT: <ISO time>" line in the future has work due then: the
-    project is paused until that time (proactive.pauses_ended resumes it) instead of archived. -> the time, or ""."""
-    from . import availability as av, proactive
-    m = RESUME_AT_RX.search(result or "")
-    if not m:
-        return ""
-    try:
-        until = av.parse_time(m.group(1).rstrip(".,;)*`"))
-    except (ValueError, OverflowError):
-        return ""
-    if not until or until <= now:
-        return ""
-    proactive.mark_project(key, "paused", f"its agent resumes at {av.fmt_ts(until)}", until=until, by="rule")
-    return av.fmt_ts(until)
+    """Disabled (the owner's rule, 12-27): no project rests paused until a time; its agent keeps running. -> ""."""
+    return ""
+
 
 
 # ---------------------------------------------------------------- decision (pure)
 def decide(kind: str, verdict: str | None, resumes: list[float], idle_s: float, now: float,
            pinned_: bool = False) -> str:
-    """archive | owner_continue | ci_resume | resume | cap. Two states only (aetheris.runstate): an idle agent is
-    archived (done, verified) or given its next step at once; there is no waiting, standby, cooldown or not-yet.
-    Owner-only items are bundled for the owner while the agent continues with the rest (owner_continue). At the
-    resume cap (resume_cap next steps in window_hours without finishing) the project is archived with a restore
-    trigger and revived by the budget governor (runstate.govern) when there is room. pinned_ is ignored (kept for
-    callers): a done, verified project is archived; new work restores it."""
+    """archive | owner_continue | ci_resume | resume. An idle agent always gets its next step at once (no waiting,
+    standby, cooldown, cap or not-yet). "archive" means only: its task is done and checked, so it gets the
+    whole-project verification (handle), and the owner is asked to approve once it reports PROJECT-DONE: nothing
+    here archives (approvals.consume). Owner-only items are bundled while the agent continues (owner_continue)."""
     if kind == "owner":
         return "owner_continue"
     if kind == "done" and verdict == "pass":
         return "archive"
     if kind == "done" and verdict == "ci_wait":
         return "ci_resume"
-    window = float(cfg("window_hours") or 6) * 3600
-    recent = [t for t in resumes if now - t < window]
-    if len(recent) >= int(cfg("resume_cap") or 3):
-        return "cap"
+    # no resume cap any more (the owner's rule, 12-27): an unfinished project's agent is restarted every time
     return "resume"
 
 
@@ -624,8 +608,12 @@ async def answered_questions(manager, a) -> set[str]:
             handled.add(q["key"])
             if owner:
                 # "archive it": do exactly that (it used to restart the agent just to be told to archive)
-                proactive.mark_project(q["key"], "done", f"answered: {ans[:200]}", by="brain")
-                a.actions.append(f"{title}: the answer was to archive it; archived")
+                from .approvals import NotApproved
+                try:
+                    proactive.mark_project(q["key"], "done", f"answered: {ans[:200]}", by="brain")
+                    a.actions.append(f"{title}: the answer was to archive it; archived")
+                except NotApproved as e:
+                    a.info.append(f"{title}: not archived: {e}")
                 continue
             # triage said "archive it" (live 12-25: it answered the audit's own "what next?" that way and the next
             # tick archived a project by itself): only the owner archives. It waits on the owner, who is told once.
@@ -709,44 +697,35 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     if not act:
         a.review.append(f"{title}: limbo rule would {choice} ({kind}{', ' + verdict if verdict else ''})")
         return "dry:" + choice
-    from . import runstate
-    if choice == "archive" and (when := timed_pause(key, raw, now)):
-        a.actions.append(f"paused {title} until {when}: done for now, its agent has work due then")
-        note(key, "paused", now)
-        return "paused"
+    from . import approvals, runstate
     if choice == "archive":
-        runstate.archive(key, f"limbo rule: done verified ({evidence})", "new work for it")
-        a.actions.append(f"archived {title}: its agent reported done and the check passed ({evidence or 'ok'})")
-        db.audit("aetheris", "limbo_archive", f"{key}: {evidence}"[:400])
-        note(key, "archived", now)
-        return "archived"
+        # an agent's DONE covers its task. Nothing is archived here (only the owner's approval archives,
+        # approvals.consume): first the whole project is verified, then the owner is asked, and the agent keeps
+        # working meanwhile
+        if approvals.project_done_claimed(raw):
+            asked = approvals.request(key, f"{res[-1200:]} (automatic check: {evidence or 'passed'})",
+                                      proactive.row_sig(latest), bot)
+            if asked:
+                a.actions.append(f"{title}: whole project reported done and checked; {config.NAME} asks "
+                                 f"{config.OWNER} to approve it as done")
+            msg = (f"({config.NAME}) Your whole-project verification is with {config.OWNER} for approval. Until "
+                   f"{config.OWNER} approves, keep the project moving: re-run its live checks, watch CI and deploys, "
+                   "tidy docs/HANDOFF, and fix anything you find. Report only real changes; if you find nothing "
+                   "open, say PROJECT-DONE: again with the fresh evidence.")
+            why = "whole project done, awaiting the owner's approval (agent keeps working)"
+        else:
+            msg, why = approvals.verify_prompt(), "task done: whole-project verification"
+        ok = await proactive._resume(w, why, a, manager, prompt=msg, sessions=sessions, next_step=True)
+        note(key, "resumed" if ok else "held", now, resumed=ok)
+        return "resumed" if ok else "held"
     if choice == "owner_continue":
         items = owner_items(raw)
-        new = runstate.bundle_owner(key, items, now)
-        if e.get("outcome") == "owner_continue" and not new and DONE_RX.search(raw[:400]):
-            # it came back again with only the same owner items and says nothing else is left: archive, with the
-            # owner items as the restore trigger (never parked "waiting")
-            runstate.archive(key, "only owner items left", items[:280] or "the owner's items", revive=False)
-            a.actions.append(f"archived {title}: only {config.OWNER}'s items are left (restore when: {items[:160]})")
-            note(key, "archived", now)
-            return "archived"
+        runstate.bundle_owner(key, items, now)
         ok = await proactive._resume(w, "owner-only items bundled; continue with the rest", a, manager,
                                      prompt=runstate.owner_continue_message(items), sessions=sessions, next_step=True)
         note(key, "owner_continue" if ok else "held", now, resumed=ok)
-        st = _state()
-        st.setdefault(key, {})["sig"] = proactive.row_sig(latest)
-        _save(st)
         db.audit("aetheris", "limbo_owner_continue", f"{key}: {items[:300]}")
         return "resumed" if ok else "held"
-    if choice == "cap":
-        cap, hours = int(cfg("resume_cap") or 8), float(cfg("window_hours") or 6)
-        runstate.archive(key, f"{cap} next steps in {hours:g} h without finishing (last result: {res[-160:]})",
-                         "budget and compute free (revived by the loop)", revive=True)
-        a.actions.append(f"archived {title} unfinished after {cap} next steps in {hours:g} h; the loop restores it "
-                         "when the budget is under pace and compute is free")
-        db.audit("aetheris", "limbo_cap", key)
-        note(key, "archived", now)
-        return "archived"
     if choice == "ci_resume":
         msg = (f"({config.NAME}) Audit: you reported done but the latest CI run is still going "
                f"({'; '.join(reasons)}). Watch it to the end (e.g. gh run watch), fix it if it fails, then reply "

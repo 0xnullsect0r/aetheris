@@ -39,8 +39,9 @@ ALWAYS_BACKGROUND = frozenset({"web"})
 
 
 class TurnState:
-    def __init__(self, key: str, owner: bool):
+    def __init__(self, key: str, owner: bool, text: str = ""):
         self.key, self.owner = key, owner
+        self.text = text or ""              # the owner's own message (owner turns): quoted by archive approvals
         self.fg_calls = 0
         self.on_behalf: list[str] = []      # agents acted for this turn (names / ids)
         self.alive = True
@@ -56,10 +57,10 @@ def owner_turn_of(text: str | None, where: str | None) -> bool:
 
 
 @contextlib.contextmanager
-def turn(key: str, owner: bool):
+def turn(key: str, owner: bool, text: str = ""):
     """Mark the current context as one brain turn (tasks created inside inherit it). On exit the state is dead:
     a job or callback that outlives the turn keeps the object but loses the owner right and the counters."""
-    st = TurnState(key, owner)
+    st = TurnState(key, owner, text if owner else "")
     tok = _TURN.set(st)
     try:
         yield st

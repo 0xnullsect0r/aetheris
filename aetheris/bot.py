@@ -1275,8 +1275,14 @@ class AetherisBot(discord.Client, Sink):
     async def pause_project(self, project: str, note: str = "", until: float | None = None) -> str:
         """Paused, first class: the project's workers stop, its thread stays (marked, never archived or deleted),
         resume info is persisted, and the loop leaves it alone until the owner writes in the thread."""
-        from . import proactive
+        from . import proactive, runstate
         key = threads.canonical(project)
+        if runstate.enabled():
+            # the owner's rule (12-27): a project is archived (approved) or has a running agent; nothing pauses.
+            # The owner's Stop (hold) is the way to stop everything at once.
+            db.audit("aetheris", "pause_refused", key)
+            return (f"not paused: {threads.title(key)} keeps a running agent (projects are only running or archived "
+                    f"after {config.OWNER}'s approval; use Stop / hold to stop everything)")
         info = self.save_resume_info(key)
         for r in db.q("SELECT id, project FROM workers WHERE status NOT IN ('stopped','gone')"):
             if threads.canonical(r["project"]) == key:

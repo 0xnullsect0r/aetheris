@@ -1,5 +1,6 @@
 """Offline tests: the proactive loop (deterministic audit, auto-resume, mass-stop root cause, hosts, promises,
 digest only on change) and the tool-cap guard. Run: .venv/bin/python tests/test_proactive.py"""
+LEGACY_ARCHIVE_SETUP = True
 import asyncio
 import os
 import sys

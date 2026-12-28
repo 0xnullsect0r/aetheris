@@ -1,6 +1,7 @@
 """The placement hooks in workers / host / failover: an agent placed on another host runs, reaps, reads its session
 and counts capacity there; agents on the default host behave exactly as before (no target passed, failover gates);
 nothing starts an agent while it is being moved; failover leaves agents on other hosts alone."""
+LEGACY_RUNSTATE = True
 import asyncio
 import copy
 import os
