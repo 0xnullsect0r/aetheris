@@ -272,7 +272,7 @@ async def _exec(argv: list[str], timeout: float) -> tuple[int, str]:
 
 # ssh's own chatter on stderr (merged into the output): parsed results must never see it (live 2026-12-27: a
 # "ControlSocket ... already exists, disabling multiplexing" line became part of a session path, so moves were
-# refused as "session isn't on AriPC" or failed copying it)
+# refused as "session isn't on <host>" or failed copying it)
 SSH_NOISE_RE = re.compile(r"^(?:ControlSocket \S+ already exists, disabling multiplexing|mux_client_\w+: .*"
                           r"|Warning: Permanently added .*)\r?\n?", re.M)
 

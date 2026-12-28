@@ -201,14 +201,14 @@ def test_approval_is_judged_per_project_named_in_a_long_message():
     """Live 12-27 20:55/20:58: the owner's clear yes was refused because a hedge elsewhere in the message (or its
     length) poisoned the whole-message check."""
     msg1 = ("You can go ahead and archive the company store order and Home Assistant. Keyboard purchase: don't "
-            "archive it yet, I'm not sure. P606 hardening can wait. Also archive mobile net debug.")
+            "archive it yet, I'm not sure. Q7 hardening can wait. Also archive mobile net debug.")
     for p in ("company-store-order", "home-assistant", "mobile-net-debug"):
         assert approvals.approves(msg1, p), p
-    for p in ("keyboard-purchase", "p606-hardening"):
+    for p in ("keyboard-purchase", "q7-hardening"):
         assert not approvals.approves(msg1, p), p
-    msg2 = ("Go ahead and archive keyboard purchase, P606 hardening, and the others, and company store order and "
+    msg2 = ("Go ahead and archive keyboard purchase, Q7 hardening, and the others, and company store order and "
             "home assistant.")
-    for p in ("keyboard-purchase", "p606-hardening", "company-store-order", "home-assistant"):
+    for p in ("keyboard-purchase", "q7-hardening", "company-store-order", "home-assistant"):
         assert approvals.approves(msg2, p), p
     assert approvals.approves(msg2, "mobile-net-debug", others={"mobile-net-debug"})      # "the others"
     assert not approvals.approves(msg2, "mobile-net-debug")                              # not asked, not named
