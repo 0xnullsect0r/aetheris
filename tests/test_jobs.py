@@ -126,7 +126,7 @@ def test_grouped_tools_translate():
     assert G["memory"]({"action": "list", "kind": None}) == ("list_memories", {"kind": None})
     assert G["workers"]({"action": "start_builder", "project": "p", "cwd": "~/p", "text": "do", "thread_id": None}) \
         == ("start_builder", {"project": "p", "cwd": "~/p", "task": "do", "thread_id": None})
-    assert G["workers"]({"action": "send", "worker_id": "w1", "text": "hi"}) == ("send_to_worker", {"worker_id": "w1", "text": "hi"})
+    assert G["workers"]({"action": "send", "worker_id": "w1", "text": "hi"}) == ("send_to_worker", {"worker_id": "w1", "text": "hi", "project": ""})
     assert G["workers"]({"action": "projects"})[0] == "list_projects"
     assert G["pass"]({"action": "search", "query": "pve", "reason": "r"})[0] == "pass_search"
     assert G["pass"]({"action": "run", "command": "x", "secrets": [], "reason": "r", "timeout_seconds": None,

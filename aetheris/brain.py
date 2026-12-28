@@ -221,7 +221,8 @@ TOOLS = [
         f"Claude Code workers on {WS} (on {config.possessive(OWNER)} subscription). action: start_planner (opens/reuses "
         f"the project's thread; {OWNER} chats with the planner there; text=full brief) | start_builder (full autonomy; text=precise "
         "task incl. plan path, deliverable, cheapest check and a 'Time budget: N min' line; thread_id null = the "
-        "project's own thread) | send (worker_id, text; a new task gets its own 'Time budget: N min' line) | list | stop "
+        "project's own thread) | send (project = the project the message is for, worker_id = its agent or null; a "
+        "worker_id of another project is refused; text; a new task gets its own 'Time budget: N min' line) | list | stop "
         "(worker_id; resumable later) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
         "interrupted workers and returns what needs judgement) | mark (project + text=done|waiting|active|pin|unpin|paused|"
@@ -522,6 +523,16 @@ def _g_memory(i):
                              "break_through": i.get("break_through") or "none"}
 
 
+def send_target(project: str) -> str:
+    """The newest not-retired worker of this project (canonical match) -> its id, or ''."""
+    from . import threads
+    key = threads.canonical(project)
+    for r in db.q("SELECT id, project FROM workers WHERE status NOT IN ('gone') ORDER BY created DESC"):
+        if threads.canonical(r["project"] or "") == key:
+            return r["id"]
+    return ""
+
+
 def _g_workers(i):
     a = i.get("action")
     on = {"host": i["host"]} if i.get("host") else {}   # a worker host named for the start (placement)
@@ -541,7 +552,8 @@ def _g_workers(i):
         return "guest_ping", {"agent": i.get("project") or "", "text": i.get("text") or "",
                               "to": i.get("worker_id") or ""}
     if a == "send":
-        return "send_to_worker", {"worker_id": i.get("worker_id") or "", "text": i.get("text") or ""}
+        return "send_to_worker", {"worker_id": i.get("worker_id") or "", "text": i.get("text") or "",
+                                  "project": i.get("project") or ""}
     if a == "stop":
         if (i.get("worker_id") or "").strip().lower() == "all":
             return "stop_all", {"confirm": False}
@@ -1811,9 +1823,19 @@ class Brain:
             from . import control
             return await control.command(inp.get("text") or "status", manager, "aetheris")
         if name == "send_to_worker":
-            w = manager.get(inp["worker_id"])
+            proj = (inp.get("project") or "").strip()
+            wid = (inp.get("worker_id") or "").strip() or (send_target(proj) if proj else "")
+            w = manager.get(wid) if wid else None
             if not w:
-                return "ERROR: no such worker"
+                return "ERROR: no such worker" + (f" for project {proj}" if proj else "")
+            from . import threads as _thr
+            if proj and _thr.canonical(w.project) != _thr.canonical(proj):
+                # live 12-27: orders for two projects went to other projects' agents
+                right = send_target(proj)
+                db.audit("aetheris", "send_misrouted_refused", f"{w.id} is {w.project}, not {proj}: {inp['text'][:200]}")
+                return (f"ERROR: not sent: {w.id} is the agent of {w.project}, not {proj}. "
+                        + (f"{proj}'s agent is {right}: send it there (or pass only project={proj})." if right else
+                           f"{proj} has no agent yet: start one (start_builder)."))
             from .workers import Archived
             from . import governor
             ok, why = governor.may_run(w, manager)
