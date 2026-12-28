@@ -247,7 +247,8 @@ _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 
 def _name_rx() -> re.Pattern:
     owner = re.escape(config.OWNER or "Owner")
-    return re.compile(rf"^\s*(?:(?:hey|hi|hello|ok|okay|so|right)[\s,]+)?{owner}\b[\s,:;!.\-—–]*", re.I)
+    # never the possessive ("<owner>'s order: ..." used to become "'s order: ...")
+    return re.compile(rf"^\s*(?:(?:hey|hi|hello|ok|okay|so|right)[\s,]+)?{owner}\b(?![’'`]s\b)[\s,:;!.\-—–]*", re.I)
 
 
 def strip_name(text: str) -> str:
@@ -273,7 +274,8 @@ def presend(text: str | None, evidence: list[str] | None, *, check_claims: bool 
             agents: list[str] | None = None, where: str = "") -> str:
     """The one check every outgoing text passes before it is sent: fixes what it can, '' = send nothing."""
     orig = (text or "").strip()
-    t = strip_name(orig).strip()
+    to_agent = agents is not None and not agents   # a message to an agent: no owner-name rule, no "About ..." label
+    t = orig if to_agent else strip_name(orig).strip()
     if check_claims and t and config.get("behaviour.fact_check", True):
         from .brain import unsupported_claim
         ev = list(evidence or [])
@@ -291,7 +293,8 @@ def presend(text: str | None, evidence: list[str] | None, *, check_claims: bool 
         if orig:
             db.audit("enforce", "presend_dropped", f"{where}: {orig[:200]!r}")
         return ""
-    t = with_context(t, agents or (current().on_behalf if current() else []))
+    if not to_agent:
+        t = with_context(t, agents or (current().on_behalf if current() else []))
     if t != orig:
         db.audit("enforce", "presend_fixed", f"{where}: {orig[:150]!r} -> {t[:150]!r}")
     return t

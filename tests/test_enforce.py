@@ -281,3 +281,15 @@ def test_worker_start_path_calls_the_rule():
     src = inspect.getsource(workers.Worker._ensure_running)
     assert src.index("check_agent_start") < src.index("await self._start()")
     assert src.index("check_agent_start") < src.index("capacity_wait")
+
+
+def test_a_message_to_an_agent_is_not_relabelled_or_stripped():
+    """Live 12-27: "<owner>'s order: resume ..." sent to agents arrived as "About unifi-wan, aetheris: 's order: ...":
+    the owner-name strip ate the possessive and the agent-context label (meant for the owner's chat) piled up."""
+    from aetheris import config, enforce
+    owner = config.OWNER
+    text = f"{owner}'s order: resume and finish every open item on this project."
+    assert enforce.presend(text, None, check_claims=False, agents=[]) == text
+    assert enforce.strip_name(f"{owner}'s call: ship it").startswith(f"{owner}'s call")
+    assert enforce.strip_name(f"{owner}, the build is done") == "The build is done"
+    assert enforce.with_context("the build is done", ["proj"]) == "About proj: the build is done"
