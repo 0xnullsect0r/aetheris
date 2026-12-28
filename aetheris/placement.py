@@ -92,6 +92,9 @@ class Host:
     max_agents: int
     auto: bool = True
     enabled: bool = True
+    max_load: float = 0.0        # admission: load1 must stay under this (0 = cpus x workers.max_load_per_cpu)
+    min_mem_gb: float = 0.0      # admission: MemAvailable must stay over this (0 = workers.admit_min_mem_gb)
+    hard_max_agents: int = 0     # absolute ceiling (0 = workers.admit_hard_max_agents, default 32)
 
     @property
     def default(self) -> bool:
@@ -136,7 +139,8 @@ def hosts() -> dict[str, Host]:
         home = home.rstrip("/") or "/"
         out[hid] = Host(hid, str(h.get("target") or ""), _abs(rd or "~/aetheris", home).rstrip("/"), home,
                         str(h.get("label") or hid), int(h.get("max_agents") or 8), bool(h.get("auto", True)),
-                        bool(h.get("enabled", True)))
+                        bool(h.get("enabled", True)), float(h.get("max_load") or 0), float(h.get("min_mem_gb") or 0),
+                        int(h.get("hard_max_agents") or 0))
     return out
 
 
@@ -286,7 +290,7 @@ def _q(p: str) -> str:
 # ---- capacity across hosts
 
 _LOAD: dict[str, tuple[float, dict]] = {}
-LOAD_CMD = ("cat /proc/loadavg; nproc; awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{print 100*(t-a)/t}' "
+LOAD_CMD = ("cat /proc/loadavg; nproc; awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{print 100*(t-a)/t, a}' "
             "/proc/meminfo")
 
 
@@ -302,6 +306,8 @@ async def host_load(h: Host, run=None, max_age: float = 20) -> dict:
         parts = out.split()
         if rc == 0 and len(parts) >= 7:
             val = {"load1": float(parts[0]), "cpus": int(parts[5]), "mem_percent": float(parts[6])}
+            if len(parts) >= 8:
+                val["mem_avail_gb"] = float(parts[7]) / 1048576
     except Exception:
         val = {}
     _LOAD[h.id] = (time.time(), val)
@@ -345,6 +351,25 @@ async def capacity_reason(manager, w, run=None) -> str | None:
         return f"{live} agents are running on {h.label} (cap {h.max_agents})"
     why = over_limits(await host_load(h, run))
     return f"{h.label} is {why}" if why else None
+
+
+def admits(h: Host, live: int, ld: dict) -> str | None:
+    """Load/memory admission for a NEW agent on h (None = it may). The owner's rule (12-27): no fixed slot count
+    holds a start while the host has room: load1 under h.max_load (default cpus x workers.max_load_per_cpu) and
+    MemAvailable over h.min_mem_gb (default workers.admit_min_mem_gb, 8 GB), up to an absolute ceiling
+    (workers.admit_hard_max_agents, 32). Without a load reading only the ceiling applies."""
+    hard = h.hard_max_agents or int(config.get("workers.admit_hard_max_agents") or 32)
+    if live >= hard:
+        return f"{h.label} is at its ceiling ({live}/{hard} agents)"
+    if not ld:
+        return None
+    max_load = h.max_load or ld["cpus"] * float(config.get("workers.max_load_per_cpu") or 0.85)
+    if ld["load1"] >= max_load:
+        return f"{h.label} is loaded ({ld['load1']:.1f} on {ld['cpus']} CPUs, limit {max_load:g})"
+    min_gb = h.min_mem_gb or float(config.get("workers.admit_min_mem_gb") or 8)
+    if "mem_avail_gb" in ld and ld["mem_avail_gb"] < min_gb:
+        return f"{h.label} has {ld['mem_avail_gb']:.1f} GB free (needs {min_gb:g})"
+    return None
 
 
 def score(live: int, cap: int, ld: dict) -> float:
@@ -471,7 +496,7 @@ async def choose(manager, cwd: str, requested: str | None = None, run=None, *, p
     for h in cands:
         live = live_on(manager, h.id)
         ld = await host_load(h, run)
-        full = live >= h.max_agents or bool(over_limits(ld))
+        full = bool(admits(h, live, ld))
         ranked.append((full, score(live, h.max_agents, ld), not h.default, h.id, h))
     ranked.sort(key=lambda t: t[:4])
     h = ranked[0][4]
@@ -729,11 +754,7 @@ async def _host_ok(manager, run, h: Host, forced: bool) -> str | None:
     why = mirror_conflict(h) or await _ready(run, h)
     if why or forced:
         return why
-    live = live_on(manager, h.id)
-    if live >= h.max_agents:
-        return f"{h.label} is full ({live}/{h.max_agents} agents)"
-    lim = over_limits(await host_load(h, run))
-    return f"{h.label} is {lim}" if lim else None
+    return admits(h, live_on(manager, h.id), await host_load(h, run))
 
 
 def _clear_told(key: str) -> None:
@@ -855,10 +876,40 @@ async def place_light(run, pipe_fn, src: Host, dst: Host, cwd: str, forced: bool
                   f"local files (.env and such) are not there")
 
 
+def balance_key(ld: dict) -> float:
+    """Real load of a host for balancing (pure): the worse of load per CPU and RAM in use (0..1+); unknown = 1."""
+    if not ld:
+        return 1.0
+    return max(ld["load1"] / max(1, ld["cpus"]), float(ld.get("mem_percent") or 0) / 100)
+
+
+async def least_loaded(manager, run) -> Host | None:
+    """Among enabled automatic hosts that admit a new agent (default host included), the one with the most real
+    headroom (balance_key); None when none admits."""
+    best = None
+    for h in hosts().values():
+        if not h.enabled or not h.auto or mirror_conflict(h):
+            continue
+        ld = await host_load(h, run)
+        if admits(h, live_on(manager, h.id), ld) is not None:
+            continue
+        k = (balance_key(ld), not h.default, h.id)
+        if best is None or k < best[0]:
+            best = (k, h)
+    return best[1] if best else None
+
+
 async def _choose_classify(manager, cwd, want, run, project, brief, tell, done, pipe_fn) -> Placed:
     dflt = hosts()[default_id()]
     dec = await classify(run, cwd, project, brief, want)
     h = dec.host
+    if not dec.heavy and not dec.forced and pcfg("balance", True):
+        # the owner's policy (12-27): only GPU/display/local-hardware work is pinned to the default host; everything
+        # else starts where there is more real headroom (load and RAM), the default host included
+        lh = await least_loaded(manager, run)
+        if lh is not None:
+            h = lh
+            dec = Decision(h, dec.heavy, f"{dec.reason}; least-loaded host by load and RAM", dec.forced)
     if h.default:
         if not dec.forced:   # heavy: a repo that so far lives only on another host can't be worked on here
             here = await _present(run, dflt, cwd)
@@ -881,7 +932,27 @@ async def _choose_classify(manager, cwd, want, run, project, brief, tell, done, 
     if dec.forced:
         done(dflt, cwd, f"REFUSED {h.id}: {dec.reason}, but {why}")   # audit only: nothing starts
         raise PlacementError(f"not on {h.label}: {why}")
+    # the light host can't take it: any other host that admits it (N hosts), most headroom first; the default host
+    # only when it admits too or nothing else can (never "no compute")
+    for o in await spread(manager, run, exclude={h.id, dflt.id}):
+        why2, note2 = await place_light(run, pipe_fn, dflt, o, cwd, False, tell)
+        if why2 is None:
+            return done(o, map_path(cwd, dflt.home, o.home), f"spread: {h.label} {why}; {note2}",
+                        f"(Placement: you run on {o.label}: {dec.reason}; {note2}.)")
     return done(dflt, cwd, f"fallback to {dflt.label}: {dec.reason}, but {why}")
+
+
+async def spread(manager, run, exclude: set | None = None) -> list[Host]:
+    """Enabled automatic hosts that admit a new agent now, most headroom first."""
+    out = []
+    for h in hosts().values():
+        if not h.enabled or not h.auto or h.id in (exclude or set()) or mirror_conflict(h):
+            continue
+        live = live_on(manager, h.id)
+        ld = await host_load(h, run)
+        if admits(h, live, ld) is None:
+            out.append((score(live, max(h.max_agents, 1), ld), h.id, h))
+    return [h for _, _, h in sorted(out, key=lambda t: t[:2])]
 
 
 # ---- repo inspection and the tree plan

@@ -109,6 +109,7 @@ DEFAULTS: dict = {
         # wave_seconds, and none while the host's load per CPU or memory use is over these limits
         "max_agents": 20, "max_agents_standby": 8, "wave_size": 4, "wave_seconds": 60, "reattach_parallel": 4,
         "max_load_per_cpu": 0.85, "max_mem_percent": 85, "capacity_wait_minutes": 20,
+        "admit_min_mem_gb": 8, "admit_hard_max_agents": 32,
         "backend": "sdk",              # sdk only: the Claude Agent SDK in the detached runtime (the claude -p CLI is gone)
         # every worker host's Claude login (aetheris.worker_hosts, run by the proactive audit): checked every
         # login_check_minutes with `claude auth status`; missing/expired = an urgent event, at most every login_alert_hours
@@ -133,7 +134,7 @@ DEFAULTS: dict = {
         # projects: project name -> host id | heavy | light (overrides the classifier; a repo's .aetheris-host file
         # does the same). default_id names workers.host. Moves (workers action=move) copy the session and the
         # repo; tree_exclude = rebuildable folders a full tree copy leaves out
-        "placement": {"mode": "pinned", "default_id": "main", "light_host": "", "projects": {},
+        "placement": {"mode": "pinned", "balance": True, "default_id": "main", "light_host": "", "projects": {},
                       "transfer_timeout_s": 3600, "verify_seconds": 20,
                       "tree_exclude": ["node_modules", ".venv", "venv", "__pycache__", "*.pyc", ".gradle", ".next"]},
     },

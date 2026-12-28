@@ -105,6 +105,10 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
   max_load_per_cpu: 0.85           # ...and none while the host's load per CPU or memory use is above these
   max_mem_percent: 85
   capacity_wait_minutes: 20        # a start waits this long for room, then fails with the reason
+  admit_min_mem_gb: 8              # placement admits a new agent on a host while MemAvailable is over this...
+  admit_hard_max_agents: 32        # ...its load is under cpus x max_load_per_cpu (or the host's max_load), and it
+                                   # runs fewer agents than this; otherwise the next host that admits it (N hosts).
+                                   # workers.hosts.<id> may set max_load, min_mem_gb, hard_max_agents
   backend: sdk                     # always sdk: the Claude Agent SDK inside the detached runtime on the worker host
                                    # (its checkout's .venv needs claude-agent-sdk; self-deploy syncs it). The Claude
                                    # Code CLI backend (claude -p) is removed; a start that can't run fails loudly
@@ -129,6 +133,9 @@ workers:                           # Claude Code workers (the `claude` CLI, on y
                                    # remote_dir), label, max_agents, auto: eligible for auto placement, enabled}.
                                    # Never the failover standby (the mirror overwrites its copies)
   placement:                       # which host a new agent starts on, and moving agents (workers action=move)
+    balance: true                  # classify: everything that isn't heavy starts on the host with the most real
+                                   # headroom (load per CPU and RAM), the default host included; heavy work stays
+                                   # on the default host
     mode: pinned                   # pinned: the default host unless a host is named | auto: most headroom |
                                    # classify (recommended with a second host): heavy work (GPU, display, Android
                                    # SDK/emulators, Unreal/Blender, local hardware: from the repo's files and the

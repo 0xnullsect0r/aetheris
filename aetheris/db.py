@@ -1,5 +1,7 @@
 """SQLite storage. One connection, used only from the asyncio thread."""
 import json
+import logging
+import os
 import sqlite3
 import threading
 import time
@@ -101,10 +103,48 @@ def conn() -> sqlite3.Connection:
         # receipt reactions, no typing) whenever the disk is busy. WAL + NORMAL syncs only at checkpoints (a crash
         # can lose the last commits, never corrupt the DB).
         _conn.execute("PRAGMA synchronous=NORMAL")
+        # ...and the checkpoints themselves (the fsync) never run on it either: WAL auto-checkpoint is off here and a
+        # background thread checkpoints on its own connection (live 12-27: two >10 s freezes inside db calls on the
+        # event loop, worker _save_pos and the control state)
+        _conn.execute("PRAGMA wal_autocheckpoint=0")
+        _start_checkpointer()
         _migrate(_conn)
         _conn.executescript(SCHEMA)
         _add_columns(_conn)
     return _conn
+
+
+CHECKPOINT_S = 20.0
+_ckpt: dict = {"thread": None, "runs": 0, "last": None}
+
+
+def checkpoint_once(path=None) -> tuple | None:
+    """One PASSIVE checkpoint on a separate connection (never waits for readers or writers) -> (busy, log, done)."""
+    try:
+        c = sqlite3.connect(str(path or config.DB_PATH), timeout=1, isolation_level=None)
+        try:
+            r = c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        finally:
+            c.close()
+        _ckpt["runs"] += 1
+        _ckpt["last"] = tuple(r) if r else None
+        return _ckpt["last"]
+    except sqlite3.Error as e:
+        logging.getLogger("aetheris.db").debug("checkpoint skipped: %s", e)
+        return None
+
+
+def _start_checkpointer() -> None:
+    if _ckpt["thread"] is not None or os.environ.get("AETHERIS_DB_NO_CHECKPOINTER"):
+        return
+
+    def loop():
+        while True:
+            time.sleep(CHECKPOINT_S)
+            checkpoint_once()
+    t = threading.Thread(target=loop, name="aetheris-db-checkpoint", daemon=True)
+    _ckpt["thread"] = t
+    t.start()
 
 
 def _migrate(c: sqlite3.Connection, renames: dict | None = None) -> None:
@@ -143,14 +183,33 @@ def _add_columns(c: sqlite3.Connection) -> None:
 _LOCK = threading.RLock()
 
 
+SLOW_S = 1.0   # a db call slower than this is logged (lock wait vs. execution), to find any stall
+
+
+def _slow(t0: float, t1: float, sql: str) -> None:
+    t2 = time.monotonic()
+    if t2 - t0 > SLOW_S:
+        logging.getLogger("aetheris.db").warning("slow db call: %.2fs (lock wait %.2fs, execute %.2fs, thread %s): %s",
+                                                 t2 - t0, t1 - t0, t2 - t1, threading.current_thread().name,
+                                                 " ".join(sql.split())[:120])
+
+
 def q(sql: str, *args) -> list[sqlite3.Row]:
+    t0 = time.monotonic()
     with _LOCK:
-        return conn().execute(sql, args).fetchall()
+        t1 = time.monotonic()
+        out = conn().execute(sql, args).fetchall()
+    _slow(t0, t1, sql)
+    return out
 
 
 def one(sql: str, *args) -> sqlite3.Row | None:
+    t0 = time.monotonic()
     with _LOCK:
-        return conn().execute(sql, args).fetchone()
+        t1 = time.monotonic()
+        out = conn().execute(sql, args).fetchone()
+    _slow(t0, t1, sql)
+    return out
 
 
 KV_VERSION = [0]   # bumped by every write to kv in this process: in-process kv caches (threads.aliases) check it
@@ -159,8 +218,12 @@ KV_VERSION = [0]   # bumped by every write to kv in this process: in-process kv 
 def ex(sql: str, *args) -> int:
     if " kv" in sql:
         KV_VERSION[0] += 1
+    t0 = time.monotonic()
     with _LOCK:
-        return conn().execute(sql, args).lastrowid
+        t1 = time.monotonic()
+        out = conn().execute(sql, args).lastrowid
+    _slow(t0, t1, sql)
+    return out
 
 
 def gen() -> tuple:

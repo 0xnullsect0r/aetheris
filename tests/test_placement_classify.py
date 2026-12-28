@@ -47,7 +47,7 @@ def _cfg(monkeypatch):
 def setup(mode="classify", hosts=None, **pl):
     config.C["workers"]["hosts"] = hosts if hosts is not None else {
         "lite": {"target": "u@lite", "home": LHOME, "label": "Lightbox", "max_agents": 2}}
-    config.C["workers"]["placement"] = {"mode": mode, **pl}
+    config.C["workers"]["placement"] = {"mode": mode, "balance": False, **pl}   # balance: test_admission.py
 
 
 class W:
@@ -266,7 +266,8 @@ def test_fallbacks_unreachable_unready_full_loaded():
     for w in busy:
         placement.assign(w.id, "lite")
     res, audits, _ = choose(sh, cwd=NEW, brief="write docs", manager=M(*busy))
-    assert res.host.default and "Lightbox is full (2/2 agents)" in audits[0]
+    assert res.host.id == "lite"          # a slot count never refuses a host with room (load/memory admission)
+    placement._LOAD.clear()
     sh.loads["u@lite"] = (40.0, 24, 20)
     res, audits, _ = choose(sh, cwd=NEW, brief="write docs")
     assert res.host.default and "loaded" in audits[0]
