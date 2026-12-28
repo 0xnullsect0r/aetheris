@@ -70,3 +70,14 @@ def test_check_reads_the_app_list(monkeypatch):
     monkeypatch.setattr(app_api, "thread_list", lambda: [{"kind": "main"}, thread({"state": "violation"})])
     assert watchdog.check(T0, dry=True) == [{"project": "p", "state": "not running"}]
     assert watchdog.check(T0) == [] and watchdog.check(T0 + 300)[0]["project"] == "p"
+
+
+def test_an_http_probe_alerts_once_after_two_failures():
+    st, al = watchdog.probe_step({}, "site", 502, {200, 401}, T0)
+    assert al is None
+    st2, al = watchdog.probe_step({"site": st}, "site", 0, {200, 401}, T0 + 60)
+    assert al and "site is not answering" in al
+    st3, al = watchdog.probe_step({"site": st2}, "site", 504, {200, 401}, T0 + 120)
+    assert al is None                                           # once per outage
+    st4, al = watchdog.probe_step({"site": st3}, "site", 401, {200, 401}, T0 + 180)
+    assert st4 == {"fails": 0, "alerted": False} and al is None

@@ -700,49 +700,47 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     from . import approvals, runstate
     from .runstate import proactive_sig
     sig = proactive_sig(latest)
-    if choice == "archive" and e.get("done_sig") == sig and e.get("outcome") in ("verifying", "awaiting_approval"):
-        # the same DONE result as last time: it already got the whole-project check (or the owner was asked to
-        # approve). Not poked again every tick (live 12-27: idle finished agents showed "restarting" all day);
-        # a changed result, the owner's answer or a message restarts it
+    if choice in ("archive", "owner_continue") and e.get("done_sig") == sig and \
+            e.get("outcome") in ("awaiting_approval", "watching", "sent_gap"):
+        # the same finished/blocked result as last time: it was already handled (the owner asked to approve, the
+        # agent watching its blocker, or sent back with the gap). Never poked again for the same result (live
+        # 12-27: finished agents showed "restarting" all day); a new result, a message or an answer restarts it
         return e["outcome"]
-    if choice == "archive":
-        # an agent's DONE covers its task. Nothing is archived here (only the owner's approval archives,
-        # approvals.consume): first the whole project is verified, then the owner is asked, and the agent keeps
-        # working meanwhile
-        if approvals.project_done_claimed(raw):
-            asked = approvals.request(key, f"{res[-1200:]} (automatic check: {evidence or 'passed'})",
-                                      proactive.row_sig(latest), bot)
-            if asked:
-                a.actions.append(f"{title}: whole project reported done and checked; {config.NAME} asks "
-                                 f"{config.OWNER} to approve it as done")
-            msg = (f"({config.NAME}) Your whole-project verification is with {config.OWNER} for approval. Until "
-                   f"{config.OWNER} approves, keep the project moving: re-run its live checks, watch CI and deploys, "
-                   "tidy docs/HANDOFF, and fix anything you find. Report only real changes; if you find nothing "
-                   "open, say PROJECT-DONE: again with the fresh evidence.")
-            why = "whole project done, awaiting the owner's approval (agent keeps working)"
-            if not asked:
-                note(key, "awaiting_approval", now)
-                st_ = _state()
-                st_.setdefault(key, {})["done_sig"] = sig
-                _save(st_)
-                return "awaiting_approval"      # asked before for this very result: no new poke
-        else:
-            msg, why = approvals.verify_prompt(), "task done: whole-project verification"
-        ok = await proactive._resume(w, why, a, manager, prompt=msg, sessions=sessions, next_step=True)
-        note(key, ("awaiting_approval" if approvals.project_done_claimed(raw) else "verifying") if ok else "held",
-             now, resumed=ok)
+
+    def remember(outcome: str) -> str:
+        note(key, outcome, now)
         st_ = _state()
         st_.setdefault(key, {})["done_sig"] = sig
         _save(st_)
-        return "resumed" if ok else "held"
+        return outcome
+    if choice == "archive":
+        # DONE and the repo check passed. The rest of the checklist, recorded; nothing is archived here (only the
+        # owner's approval archives, approvals.consume)
+        check = approvals.checklist(key, raw, evidence)
+        gaps = [c for c, ok in check.items() if not ok]
+        if not gaps:
+            asked = approvals.request(key, approvals.final_status(key, raw, check), sig, bot)
+            if asked:
+                a.actions.append(f"{title}: finished and verified; {config.NAME} asks {config.OWNER} to approve it "
+                                 "as done")
+            return remember("awaiting_approval")
+        msg = approvals.gap_message(gaps, raw)
+        ok = await proactive._resume(w, "done, but the checklist found gaps", a, manager, prompt=msg,
+                                     sessions=sessions, next_step=True)
+        if ok:
+            note(key, "resumed", now, resumed=True)
+        return remember("sent_gap") if ok else "held"
     if choice == "owner_continue":
+        # blocked on the owner or something external: bundled once, the agent told once to carry on with the rest
+        # and watch the blocker; then it is "watching" until its result changes
         items = owner_items(raw)
         runstate.bundle_owner(key, items, now)
         ok = await proactive._resume(w, "owner-only items bundled; continue with the rest", a, manager,
                                      prompt=runstate.owner_continue_message(items), sessions=sessions, next_step=True)
-        note(key, "owner_continue" if ok else "held", now, resumed=ok)
         db.audit("aetheris", "limbo_owner_continue", f"{key}: {items[:300]}")
-        return "resumed" if ok else "held"
+        if ok:
+            note(key, "owner_continue", now, resumed=True)
+        return remember("watching") if ok else "held"
     if choice == "ci_resume":
         msg = (f"({config.NAME}) Audit: you reported done but the latest CI run is still going "
                f"({'; '.join(reasons)}). Watch it to the end (e.g. gh run watch), fix it if it fails, then reply "

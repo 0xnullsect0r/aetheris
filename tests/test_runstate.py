@@ -461,3 +461,17 @@ def test_a_done_line_at_the_end_counts_and_quoted_markers_are_not_items():
     assert limbo.classify(report) == "done"
     assert runstate.open_items("", report) == []
     assert runstate.open_items("", "Shipped. Next step: docs.") == ["Next step: docs"]
+
+
+def test_a_scheduled_job_counts_as_running_while_its_timer_is_active():
+    assert runstate.parse_timer("active\nMon 2026-12-28 05:00:00 PST\n") == (True, "Mon 2026-12-28 05:00:00 PST")
+    assert runstate.parse_timer("inactive\nn/a\n") == (False, "")
+    assert runstate.classify({"refused": "scheduled, next run Mon 05:00"})[0] == "scheduled"
+    config.C["runstate"]["scheduled"] = {"inbox-cleaner": {"timer": "inbox-cleaner.timer"},
+                                         "keyboard-purchase": {"timer": "keyboard-order-watch.timer"}}
+
+    async def run(target, cmd, timeout):
+        return 0, ("active\nMon 2026-12-28 05:00:00 PST\n" if "inbox-cleaner" in cmd else "inactive\nn/a\n")
+    out = asyncio.run(runstate.scheduled_states(run))
+    assert out == {"inbox-cleaner": "scheduled, next run Mon 2026-12-28 05:00:00 PST"}   # inactive timer: not
+    config.C["runstate"]["scheduled"] = {}

@@ -137,13 +137,17 @@ def _limbo(result, monkeypatch):
     return out, sent, asks
 
 
-def test_green_ci_and_a_done_line_never_archive_they_trigger_the_whole_project_check(monkeypatch):
+def test_a_verified_done_goes_to_the_owner_a_gap_goes_back_to_the_agent_nothing_archives(monkeypatch):
+    """Verify first: the recorded checklist (repo/CI/live, nothing left in the report, no open promises) passes ->
+    the owner is asked "Do you approve this as done?" and the agent is not prompted again; a gap -> the agent gets
+    that specific gap. Neither archives."""
     reset()
     out, sent, asks = _limbo("DONE: shipped v2, pushed, CI green", monkeypatch)
-    assert out == "resumed" and "verify the ENTIRE project" in sent[0] and asks == []
+    assert out == "awaiting_approval" and sent == [] and asks == ["proj"]
     assert (db.kv_get("project_state") or {}).get("proj", {}).get("state") != "done"
-    out, sent, asks = _limbo("PROJECT-DONE: PLAN closed (a1b2), v2 released, site answers 200", monkeypatch)
-    assert out == "resumed" and asks == ["proj"] and "for approval" in sent[0]   # asked, agent keeps working
+    reset()
+    out, sent, asks = _limbo("DONE: shipped v2. Still need to update the README.", monkeypatch)
+    assert out == "sent_gap" and asks == [] and "Still need to update the README" in sent[0]
     assert (db.kv_get("project_state") or {}).get("proj", {}).get("state") != "done"
 
 
@@ -225,15 +229,64 @@ def test_the_previous_owner_message_counts_when_the_reply_asked(monkeypatch):
     assert approvals.pending_approval("company-store-order")["text"].startswith("You can archive company store order")
 
 
-def test_the_same_done_result_is_checked_once_not_poked_every_tick(monkeypatch):
-    """Live 12-27: finished agents were resumed every tick (shown as 'restarting' all day). The same DONE result
-    gets the whole-project check once; it is then 'its DONE is being checked' until the result changes."""
+def test_the_same_done_result_is_handled_once_not_poked_every_tick(monkeypatch):
+    """Live 12-27: finished agents were resumed every tick (shown as 'restarting' all day)."""
     reset()
-    out, sent, _ = _limbo("DONE: shipped v2, pushed, CI green", monkeypatch)
-    assert out == "resumed" and len(sent) == 1
-    out, sent, _ = _limbo("DONE: shipped v2, pushed, CI green", monkeypatch)
-    assert out == "verifying" and sent == []
-    assert runstate.classify({"refused": "its DONE is being checked: the whole-project verification was sent"})[0] \
-        == "approval"
-    out, sent, _ = _limbo("DONE: shipped v3 too", monkeypatch)               # a new result: checked again
-    assert out == "resumed" and len(sent) == 1
+    out, sent, asks = _limbo("DONE: shipped v2. Still need the docs.", monkeypatch)
+    assert out == "sent_gap" and len(sent) == 1
+    out, sent, asks = _limbo("DONE: shipped v2. Still need the docs.", monkeypatch)
+    assert out == "sent_gap" and sent == []                                  # same result: no second poke
+    assert runstate.classify({"refused": "watching: its DONE was sent back with the open gaps"})[0] == "watching"
+    assert runstate.classify({"refused": "awaiting the owner's approval as done"})[0] == "approval"
+    out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # a new result: checked again
+    assert out == "awaiting_approval" and asks == ["proj"]
+
+
+def test_approval_intent_without_the_literal_words():
+    """Part 3: 'that's fine', 'go ahead', 'good, close it' answer the one pending question; a paragraph covering
+    several projects approves the ones it names; mixed or questioning replies are ambiguous: not approved."""
+    for t in ("yes", "That's fine.", "go ahead", "Good, close it.", "Looks good to me, ship it"):
+        assert approvals.intent_yes(t), t
+    for t in ("no", "not yet", "Is it really done?", "Fine, but keep it open until the iOS build lands.",
+              "wait"):
+        assert not approvals.intent_yes(t), t
+    para = ("Long day. The trader looks fine for now. For ac-setup: that's fine, close it. Ironkey I still want "
+            "another look at, don't archive it. And edex-os is good, go ahead.")
+    assert approvals.approves(para, "ac-setup") and approvals.approves(para, "edex-os")
+    assert not approvals.approves(para, "ironkey")
+
+
+
+def test_a_live_delegation_archives_only_verified_projects(monkeypatch):
+    """The owner's grant ("you have permission to archive any you find to be done") lets the brain's own
+    approve_done succeed for a project whose checklist passes; recorded with the grant; refused when it fails,
+    when the grant expired, or without one."""
+    from aetheris.brain import brain
+    reset()
+    monkeypatch.setattr(proactive, "tell_archived", lambda *a, **k: True)
+    db.ex("DELETE FROM memories")
+    db.ex("DELETE FROM workers")
+    for wid, p, res in (("wd1", "alpha", "DONE: v2 shipped, pushed, CI green"),
+                        ("wd2", "beta", "DONE: v1 shipped. Still need the docs.")):
+        db.ex("INSERT INTO workers(id, project, cwd, status, created, last_result) VALUES(?,?,?,?,?,?)", wid, p,
+              f"/tmp/{p}", "idle", NOW, res)
+
+    async def verify(cwd, key, result, now, host=None):
+        return "pass", [], "head abc; CI completed/success"
+    monkeypatch.setattr(limbo, "verify", verify)
+    base = {"cwd": None, "worker_id": None, "thread_id": None, "host": None, "text": ""}
+
+    def approve(p):
+        return asyncio.run(brain._tool("workers", {**base, "action": "approve_done", "project": p}, "main"))
+    assert approve("alpha").startswith("ERROR: not archived")                    # no grant yet
+    db.ex("INSERT INTO memories(kind, text, active, created, end_ts) VALUES('grant', ?, 1, ?, ?)",
+          "Owner 12-27 21:12: you have permission to archive any you find to be done", time.time(),
+          time.time() + 86400)
+    out = approve("alpha")
+    assert "delegation" in out and db.kv_get("project_state")["alpha"]["state"] == "done"
+    r = db.one("SELECT approved_by, text FROM archive_approvals WHERE project='alpha'")
+    assert "delegated" in r["approved_by"] and "permission to archive" in r["text"]
+    assert "checklist has gaps" in approve("beta")                               # not verified: refused
+    db.ex("UPDATE memories SET end_ts=?", time.time() - 10)
+    db.ex("UPDATE workers SET last_result='DONE: all set' WHERE id='wd2'")
+    assert approve("beta").startswith("ERROR: not archived")                     # the grant expired

@@ -37,7 +37,7 @@ def classify(t: dict) -> tuple[bool, str]:
     ws = w.get("state")
     if t.get("archived"):
         return True, "archived"
-    if ws == "running" or rs in ("running", "held", "approval"):
+    if ws == "running" or rs in ("running", "held", "approval", "scheduled", "watching"):
         return True, "working"
     if rs == "archived":
         return False, "alert · not archived"
@@ -132,9 +132,71 @@ def check(now: float | None = None, dry: bool = False) -> list[dict]:
     return alerts
 
 
+# ---------------------------------------------------------------- HTTP probes (watchdog.http_probes)
+KV_PROBES = "watchdog_probes"   # name -> {"fails", "alerted", "since"}
+
+
+async def probe(url: str, timeout: float = 10) -> int:
+    """HTTP status of url (0 = no answer). curl, so TLS/SNI behave like a browser's."""
+    try:
+        p = await asyncio.create_subprocess_exec("curl", "-s", "-o", "/dev/null", "-m", str(int(timeout)), "-w",
+                                                 "%{http_code}", url, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(p.communicate(), timeout + 5)
+        return int((out or b"0").decode().strip()[-3:] or 0)
+    except Exception:
+        return 0
+
+
+def probe_step(state: dict, name: str, code: int, ok_codes, now: float, need: int = 2) -> tuple[dict, str | None]:
+    """(new state, alert text or None) for one probe result (pure): alert once after `need` failures in a row."""
+    e = dict(state.get(name) or {"fails": 0, "alerted": False})
+    if code in ok_codes:
+        return {"fails": 0, "alerted": False}, None
+    if not e["fails"]:
+        e["since"] = now
+    e["fails"] += 1
+    if e["fails"] >= need and not e["alerted"]:
+        e["alerted"] = True
+        return e, f"{name} is not answering ({code or 'no answer'}, {e['fails']} probes in a row)"
+    return e, None
+
+
+async def probes_once(now: float | None = None) -> list[str]:
+    now = now or time.time()
+    st = db.kv_get(KV_PROBES, {}) or {}
+    alerts = []
+    for pr in cfg("http_probes") or []:
+        name, url = pr.get("name") or pr.get("url"), pr.get("url")
+        if not url:
+            continue
+        code = await probe(url, float(pr.get("timeout") or 10))
+        st[name], al = probe_step(st, name, code, set(pr.get("ok") or [200]), now, int(pr.get("fails") or 2))
+        if al:
+            alerts.append(al)
+    db.kv_set(KV_PROBES, st)
+    return alerts
+
+
+async def probe_loop(bot) -> None:
+    if not cfg("http_probes"):
+        return
+    while True:
+        try:
+            alerts = await probes_once()
+            if alerts:
+                db.audit("aetheris", "watchdog_probe_alert", "; ".join(alerts)[:400])
+                await bot.report_to_main("(system: status watchdog) " + "; ".join(alerts) + ". Look at it and fix "
+                                         "it. Do not message the owner about this.", "normal")
+        except Exception:
+            log.exception("watchdog probes failed")
+        await asyncio.sleep(60 * float(cfg("probe_minutes", 1) or 1))
+
+
 async def loop(bot) -> None:
     if not cfg("enabled", True):
         return
+    asyncio.get_running_loop().create_task(probe_loop(bot))
     await asyncio.sleep(60)
     while True:
         try:

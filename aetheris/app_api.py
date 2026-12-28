@@ -113,7 +113,7 @@ def _row_worker_obj(r) -> dict:
                                                                else "suspended")
     if st != "stopped" and bgprobe.is_live(r["session_id"] or ""):
         st = "running"      # not loaded here, but its session runs on the worker host
-    elif st == "suspended" and not bgprobe.live_at:
+    elif st == "suspended" and bgprobe.started_at and not bgprobe.live_at:
         st = "running" if r["status"] == "running" else "idle"   # not probed yet after a restart: not "suspended"
     return {"id": r["id"], "kind": r["kind"], "state": st, "turns": r["turns"] or 0, "steps": r["steps"] or 0,
             "activity": "", "background": {"jobs": 0, "waiting_on": []},

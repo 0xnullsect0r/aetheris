@@ -554,6 +554,8 @@ watchdog:                          # status watchdog (plain code, no model): eve
   flap_count: 3                    # ...or after this many working->bad flaps within flap_window_minutes
   flap_window_minutes: 30
   flap_log: ""                     # every flap, one JSON line ("" = <data dir>/watchdog-flaps.log)
+  http_probes: []                  # [{name, url, ok: [200, 401], fails: 2, timeout: 10}]: probed every
+  probe_minutes: 1                 # probe_minutes; `fails` failures in a row wake the brain (once per outage)
 
 runstate:                          # two states only: every project is running (an agent working) or archived
                                    # (done, verified). Valid reasons not to run: the owner's pause/hold, no compute
@@ -567,6 +569,9 @@ runstate:                          # two states only: every project is running (
   compute_never_waits: true        # the owner's rule: no agent cap/load/memory holds a start (only the start waves)
   budget_never_waits: true         # the weekly budget never holds an agent (it only lowers per-agent effort)
   approval_open_days: 14           # an unanswered "Do you approve this as done?" stays answerable this long
+  scheduled: {}                    # project -> {timer: <systemd user timer>, target: <ssh target, "" = here>}: a
+                                   # timer-driven job counts as running while its timer is active ("scheduled,
+                                   # next run <time>"): never resumed, never flagged idle
   throttle: false                  # a host over the hard limit gets its newest (least important) running agent
                                    # pulled back, one per host per tick; it resumes in the same session with headroom
   throttle_factor: 1.5             # hard limit = workers.max_load_per_cpu x this (starts stop at the plain limit)

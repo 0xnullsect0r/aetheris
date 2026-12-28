@@ -92,9 +92,11 @@ def run_handle(result, monkeypatch, check=("pass", [], "head abc"), idle=3600, r
     return out, marks, sent, questions, a
 
 
-def test_done_verified_is_never_archived_it_gets_the_whole_project_check(monkeypatch):
+def test_done_verified_is_never_archived_and_never_prompted_again(monkeypatch):
+    from aetheris import approvals
+    monkeypatch.setattr(approvals, "request", lambda *a, **k: True)
     out, marks, sent, q, a = run_handle("DONE: released 1.2, pushed", monkeypatch)
-    assert out == "resumed" and not marks and "verify the ENTIRE project" in sent[0]
+    assert out == "awaiting_approval" and not marks and not sent        # verified: the owner is asked, no prompt
 
 
 def test_done_unverified_is_resumed_with_the_audit_evidence(monkeypatch):
@@ -111,7 +113,7 @@ def test_owner_only_items_are_bundled_and_the_agent_continues(monkeypatch):
     db.kv_set(runstate.KV_OWNER, {})
     out, marks, sent, q, a = run_handle("Built and tested.\nOWNER-ONLY: approve the store listing", monkeypatch,
                                         row={"id": "w1"})
-    assert out == "resumed" and not q and not marks and "Don't wait" in sent[0]
+    assert out == "watching" and not q and not marks and "Don't wait" in sent[0]
     assert "approve the store listing" in db.kv_get(runstate.KV_OWNER)["proj"]["items"]
 
 

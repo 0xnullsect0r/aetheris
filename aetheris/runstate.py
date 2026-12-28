@@ -37,7 +37,7 @@ from . import config, db, threads
 log = logging.getLogger("aetheris.runstate")
 
 STATES = ("running", "starting", "archived", "paused", "held", "compute", "budget", "violation")
-VALID_IDLE = frozenset({"archived", "held", "starting", "approval"})
+VALID_IDLE = frozenset({"archived", "held", "starting", "approval", "scheduled", "watching"})
 KV_RUN = "project_run"              # key -> {"state", "reason", "at"}
 KV_VIOL = "runstate_violations"     # key -> {"first", "ticks"}
 KV_RESTORE = "archive_restore"      # key -> {"trigger", "at", "revive": bool}
@@ -60,6 +60,8 @@ _COMPUTE_RX = re.compile(r"\b(loaded|load\b|memory|capacity|cap \(|auto-resume c
 _BUDGET_RX = re.compile(r"\b(budget|usage|pace|week(?:ly)? )", re.I)
 _WORKING_RX = re.compile(r"another agent is working in the same repo|session is still writing", re.I)
 _STARTING_RX = re.compile(r"answer goes to its agent|answer to its question was (?:acted on|just given)", re.I)
+_SCHEDULED_RX = re.compile(r"^scheduled\b", re.I)
+_WATCHING_RX = re.compile(r"^watching:", re.I)
 _APPROVAL_RX = re.compile(r"awaiting the owner's approval|its DONE is being checked", re.I)
 _OWNER_RX = re.compile(r"\b(focus mode|paused by the owner|archived)\b", re.I)
 
@@ -94,6 +96,10 @@ def classify(p: dict) -> tuple[str, str]:
         return "running", why
     if _STARTING_RX.search(why):
         return "starting", why
+    if _WATCHING_RX.search(why):
+        return "watching", why        # blocked on the owner/external, or sent back with gaps: handled once
+    if _SCHEDULED_RX.search(why):
+        return "scheduled", why       # a timer-driven job whose timer is active: it runs on its schedule
     if _APPROVAL_RX.search(why):
         # finished and verified (or its whole-project check is out): the owner decides; not poked every tick
         return "approval", why
@@ -417,6 +423,35 @@ def neutralise_paused() -> list[str]:
         db.kv_set("project_state", ps)
         db.audit("aetheris", "paused_neutralised", ", ".join(changed)[:400])
     return changed
+
+
+TIMER_CMD = "systemctl --user show {t} -p ActiveState -p NextElapseUSecRealtime --value 2>/dev/null"
+
+
+def parse_timer(out: str) -> tuple[bool, str]:
+    """(active, next run text) from `systemctl show -p ActiveState -p NextElapseUSecRealtime --value` (pure)."""
+    lines = [ln.strip() for ln in (out or "").splitlines()]
+    active = bool(lines) and lines[0] == "active"
+    nxt = lines[1] if len(lines) > 1 and lines[1] and lines[1] != "n/a" else ""
+    return active, nxt
+
+
+async def scheduled_states(run=None) -> dict[str, str]:
+    """Projects in runstate.scheduled whose timer is active -> "scheduled, next run <time>"."""
+    from . import placement
+    run = run or placement.sh
+    out = {}
+    for proj, spec in (cfg("scheduled") or {}).items():
+        spec = spec or {}
+        t = spec.get("timer") or f"{proj}.timer"
+        try:
+            rc, txt = await run(spec.get("target") or "", TIMER_CMD.format(t=shlex.quote(t)), 20)
+        except Exception:
+            continue
+        active, nxt = parse_timer(txt)
+        if active:
+            out[threads.canonical(proj)] = f"scheduled, next run {nxt}" if nxt else "scheduled (timer active)"
+    return out
 
 
 async def start_next(w, latest, key: str, a, manager, sessions, why: str, prompt: str | None = None) -> tuple[bool, str]:

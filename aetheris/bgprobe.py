@@ -189,7 +189,11 @@ async def loop(manager) -> None:
 _task: asyncio.Task | None = None
 
 
+started_at = 0.0   # when this process started probing (0 = never): before its first probe nothing is known
+
+
 def start(manager) -> None:
-    global _task
+    global _task, started_at
+    started_at = started_at or time.time()
     if _task is None or _task.done():
         _task = asyncio.create_task(loop(manager))

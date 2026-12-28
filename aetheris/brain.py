@@ -2046,12 +2046,21 @@ class Brain:
             return out
         if name == "approve_done":
             from . import approvals
+            how = f"{config.OWNER}'s approval"
             try:
-                aid = approvals.approve_from_owner_turn(inp["project"], inp.get("status") or "")
-                pkey = proactive.mark_project(inp["project"], "done", "approved by the owner", by="owner")
+                try:
+                    aid = approvals.approve_from_owner_turn(inp["project"], inp.get("status") or "")
+                except approvals.NotApproved as first:
+                    if approvals.delegation() is None:
+                        raise first
+                    # the owner's live delegation ("permission to archive any you find done"): only a project
+                    # whose done checklist passes, recorded with the grant as the approval
+                    aid = await approvals.approve_delegated(inp["project"], inp.get("status") or "")
+                    how = f"{config.OWNER}'s delegation (checklist passed)"
+                pkey = proactive.mark_project(inp["project"], "done", f"approved: {how}", by="owner")
             except approvals.NotApproved as e:
                 return f"ERROR: not archived: {e}"
-            return f"{pkey} archived with {config.OWNER}'s approval #{aid} (their words are recorded)"
+            return f"{pkey} archived with {how}, approval #{aid} (recorded)"
         if name == "watch_thread":
             from . import threads
             tid = inp.get("thread_id") or threads.thread_for(inp["project"])

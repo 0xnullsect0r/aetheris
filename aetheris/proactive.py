@@ -878,6 +878,10 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     owner_paused: dict[str, str] = {}      # left alone by the owner's word (hard stop, focus): a valid reason
     from . import runstate
     two_state = runstate.enabled()
+    try:
+        scheduled = await runstate.scheduled_states() if two_state else {}
+    except Exception:
+        scheduled = {}
     if two_state and acting():
         # two states only: 'waiting' is neutralised, questions pending too long are answered with the
         # recommendation, and answers to questions whose ask_human already returned go to their agents
@@ -896,6 +900,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
     for key, rs in by.items():
         latest = _lead(rs)
         st = ps.get(key, {})
+        if key in scheduled and st.get("state") != "done":
+            # a timer-driven job (runstate.scheduled): it runs on its timer; never resumed or flagged idle
+            a.info.append(f"{threads.title(key)}: {scheduled[key]}")
+            open_keys[key] = latest
+            explained[key] = scheduled[key]
+            continue
         if latest["status"] in ("stopped", "gone"):
             # deliberately stopped or superseded. Not archived and not paused = still an open project with no agent:
             # the closing invariant makes sure it gets an answer (it used to be skipped forever)
@@ -1111,9 +1121,12 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 limbo.note(key, "unhandled", now)
                 outcome = f"unhandled ({type(e).__name__})"
             limbo_seen[key] = outcome
-            if outcome in ("verifying", "awaiting_approval"):
-                explained[key] = ("its DONE is being checked: the whole-project verification was sent"
-                                  if outcome == "verifying" else "awaiting the owner's approval as done")
+            if outcome in ("verifying", "awaiting_approval", "watching", "sent_gap"):
+                explained[key] = {"verifying": "its DONE is being checked: the whole-project verification was sent",
+                                  "awaiting_approval": "awaiting the owner's approval as done",
+                                  "watching": "watching: blocked on the owner or something external, its agent "
+                                              "does the rest",
+                                  "sent_gap": "watching: its DONE was sent back with the open gaps"}[outcome]
             continue
         looks_done = bool(DONE_RX.search(res))
         waits = bool(WAITING_RX.search(res[-600:]))
@@ -1331,6 +1344,10 @@ def disposition(key: str, now: float, latest=None) -> str | None:
         return "next step sent"
     if e.get("outcome") == "held" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "next step held (another agent active in the repo, or the usage budget)"
+    if e.get("outcome") in ("awaiting_approval", "watching", "sent_gap"):
+        return {"awaiting_approval": "finished and verified: awaiting the owner's approval",
+                "watching": "watching its blocker (owner or external)",
+                "sent_gap": "sent back with the open gaps of its DONE"}[e["outcome"]]
     if e.get("outcome") == "ci_wait" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "waiting for its CI run to finish"
     if e.get("outcome") == "not_yet" and now - (e.get("at") or 0) < 2 * TICK_S:

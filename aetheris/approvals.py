@@ -39,6 +39,34 @@ VERIFY_PROMPT = (
     "anything is left, keep working on it instead.")
 
 
+def checklist(project: str, result: str, evidence: str = "") -> dict:
+    """The recorded done checklist (the repo check already passed when this runs: clean, pushed, CI, live URL):
+    the agent's final report names nothing left, and no promise of this project is still open."""
+    from . import runstate
+    key = threads.canonical(project)
+    left = runstate.open_items("", result or "")
+    promises = db.one("SELECT COUNT(*) n FROM promises WHERE status='open' AND (project=? OR project=?)",
+                      key, threads.title(key))
+    return {f"repo clean, pushed, CI green{' and live' if 'live URL' in (evidence or '') else ''} "
+            f"({evidence or 'checked'})": True,
+            "the final report names nothing left": not left,
+            "no open promises": not (promises and promises["n"])}
+
+
+def final_status(project: str, result: str, check: dict) -> str:
+    lines = "; ".join(("✓ " if ok else "✗ ") + c for c, ok in check.items())
+    tail = " ".join((result or "").split())[-900:]
+    return f"{tail} [checklist: {lines}]"
+
+
+def gap_message(gaps: list[str], result: str) -> str:
+    from . import runstate
+    items = runstate.open_items("", result or "")
+    return (f"({config.NAME}) Your DONE was checked and these are not closed yet: " + "; ".join(gaps)
+            + (". Open in your report: " + "; ".join(items) if items else "")
+            + ". Close them (or keep any open promise), then reply with one line starting DONE: and the evidence.")
+
+
 def verify_prompt() -> str:
     return VERIFY_PROMPT.format(name=config.NAME)
 
@@ -84,7 +112,8 @@ def owner_says_yes(text: str) -> bool:
 
 
 ARCHIVE_VERB_RX = re.compile(r"\b(archive[sd]?|approve[sd]?|mark (?:it |them )?(?:as )?done|close (?:it|them|out)|"
-                             r"(?:it'?s|is|are) done|go ahead|yes)\b", re.I)
+                             r"(?:it'?s|is|are) (?:done|finished)|go ahead|yes|yep|yeah|that'?s (?:fine|good|ok)|"
+                             r"fine|good|sounds good|ok(?:ay)?|sure|do it|ship it|lgtm)\b", re.I)
 CLAUSE_NO_RX = re.compile(r"\b(don'?t|do not|not yet|never|hold off|keep (?:\w+ ){0,4}open|wait (?:on|for|with)|"
                           r"not (?:archive|done)|leave (?:\w+ ){0,3}open)\b", re.I)
 OTHERS_RX = re.compile(r"\b(the others|the rest|all of them|all five|all (?:those|these|of those))\b", re.I)
@@ -110,9 +139,18 @@ def approves(text: str, project: str, others: set | None = None) -> bool:
         named = any(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", nc) for n in names)
         if not named and not (others and key in others and OTHERS_RX.search(c)):
             continue
-        if ARCHIVE_VERB_RX.search(c) and not CLAUSE_NO_RX.search(c):
+        if ARCHIVE_VERB_RX.search(c) and not CLAUSE_NO_RX.search(c) and not c.rstrip().endswith("?"):
             return True
     return False
+
+
+def intent_yes(text: str) -> bool:
+    """A reply whose clear intent is yes to the one pending question (rule-based, no model): some clause says
+    yes/fine/go ahead/close it and no clause says no/not yet/wait/keep it open. Anything mixed is ambiguous:
+    ask again, never guess."""
+    cl = _clauses(text)
+    return any(ARCHIVE_VERB_RX.search(c) and not c.rstrip().endswith("?") for c in cl) and not any(CLAUSE_NO_RX.search(c) or
+                                                                  re.match(r"\W*no\b", c, re.I) for c in cl)
 
 
 def open_requests(now: float | None = None) -> dict:
@@ -155,7 +193,7 @@ def approve_from_owner_turn(project: str, status: str = "") -> int:
             time.time() - float(prev.get("at") or 0) < float(config.get("runstate.approval_prev_minutes") or 30) * 60:
         texts.append(prev["text"])
     for t in texts:
-        if approves(t, key, set(opened)) or (owner_says_yes(t) and list(opened) == [key]):
+        if approves(t, key, set(opened)) or (key in opened and len(opened) == 1 and intent_yes(t)):
             aid = record(key, "owner", t, status or (opened.get(key) or {}).get("status", ""))
             req = db.kv_get(KV_REQUESTED, {}) or {}
             if key in req:
@@ -166,6 +204,49 @@ def approve_from_owner_turn(project: str, status: str = "") -> int:
     raise NotApproved(f"{config.OWNER}'s message doesn't approve archiving {key}: name it with archive/approve "
                       f"(e.g. 'archive {threads.title(key)}'), or answer its open 'Do you approve this as done?' with "
                       "yes. Open questions: " + (", ".join(sorted(opened)) or "none"))
+
+
+GRANT_RX = re.compile(r"\b(permission to archive|may archive|allowed to archive|can archive)\b", re.I)
+
+
+def delegation(now: float | None = None):
+    """A live owner grant letting the brain archive projects it finds done: an active memory of kind grant whose
+    text says "permission to archive" / "may archive", not expired (end_ts). -> the memory row or None."""
+    now = now or time.time()
+    for r in db.q("SELECT id, text, start_ts, end_ts FROM memories WHERE kind='grant' AND active=1 ORDER BY id DESC"):
+        if GRANT_RX.search(r["text"] or "") and (not r["end_ts"] or r["end_ts"] > now) and \
+                (not r["start_ts"] or r["start_ts"] <= now):
+            return r
+    return None
+
+
+async def approve_delegated(project: str, status: str = "", now: float | None = None) -> int:
+    """Under the owner's delegation grant: archive approval for a project whose done checklist passes (the repo
+    check, nothing left in its agent's final report, no open promise), recorded with the grant as the approval.
+    Raises NotApproved otherwise."""
+    from . import limbo
+    now = now or time.time()
+    g = delegation(now)
+    if g is None:
+        raise NotApproved(f"no live delegation from {config.OWNER} to archive projects")
+    key = threads.canonical(project)
+    rows = [r for r in db.q("SELECT * FROM workers ORDER BY created DESC") if threads.canonical(r["project"] or "") == key]
+    if not rows:
+        raise NotApproved(f"{key} has no agent record to verify")
+    r = rows[0]
+    raw = r["last_result"] or ""
+    from .workers import manager
+    w = manager.get_or_load(r["id"]) if hasattr(manager, "get_or_load") else manager.get(r["id"])
+    host = limbo.agent_host(w) if w is not None else None
+    verdict, reasons, ev = await limbo.verify(r["cwd"], key, raw, now, host)
+    if verdict != "pass":
+        raise NotApproved(f"{key} is not verified done ({verdict}: {'; '.join(reasons) or 'check inconclusive'})")
+    check = checklist(key, raw, ev)
+    gaps = [c for c, ok in check.items() if not ok]
+    if gaps:
+        raise NotApproved(f"{key}'s checklist has gaps: {'; '.join(gaps)}")
+    return record(key, f"{config.NAME} (delegated by {config.OWNER}, memory #{g['id']})",
+                  f"Delegation: {g['text']}", status or final_status(key, raw, check))
 
 
 def request(project: str, status: str, sig: str, bot=None) -> bool:
