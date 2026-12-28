@@ -569,7 +569,8 @@ runstate:                          # two states only: every project is running (
   compute_never_waits: true        # the owner's rule: no agent cap/load/memory holds a start (only the start waves)
   budget_never_waits: true         # the weekly budget never holds an agent (it only lowers per-agent effort)
   approval_open_days: 14           # an unanswered "Do you approve this as done?" stays answerable this long
-  scheduled: {}                    # project -> {timer: <systemd user timer>, target: <ssh target, "" = here>}: a
+  scheduled: {}                    # project -> {timer: <systemd user timer>, host: <worker host id> or target:
+                                   # <ssh target, "" = here>}: a
                                    # timer-driven job counts as running while its timer is active ("scheduled,
                                    # next run <time>"): never resumed, never flagged idle
   throttle: false                  # a host over the hard limit gets its newest (least important) running agent

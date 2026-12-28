@@ -444,8 +444,12 @@ async def scheduled_states(run=None) -> dict[str, str]:
     for proj, spec in (cfg("scheduled") or {}).items():
         spec = spec or {}
         t = spec.get("timer") or f"{proj}.timer"
+        tgt = spec.get("target") or ""
+        if spec.get("host"):            # a worker host id/label (e.g. the default host) instead of an ssh target
+            h = placement.resolve(spec["host"])
+            tgt = h.target if h else tgt
         try:
-            rc, txt = await run(spec.get("target") or "", TIMER_CMD.format(t=shlex.quote(t)), 20)
+            rc, txt = await run(tgt, TIMER_CMD.format(t=shlex.quote(t)), 20)
         except Exception:
             continue
         active, nxt = parse_timer(txt)

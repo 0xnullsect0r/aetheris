@@ -274,7 +274,10 @@ class Hub:
     def _maybe_prune(self) -> None:
         if time.time() - self._pruned > PRUNE_EVERY:
             self._pruned = time.time()
-            self.prune()
+            try:   # off the event loop: the reference scan reads the whole table (1 s on the live DB, 12-27)
+                asyncio.get_running_loop().run_in_executor(None, self.prune)
+            except RuntimeError:
+                self.prune()
 
     def prune(self, days: float | None = None) -> int:
         days = float(config.get("app.retention_days") or 90) if days is None else days
@@ -287,8 +290,13 @@ class Hub:
             log.info("app events: pruned %d older than %s days", before, days)
         try:   # images only pruned events referred to go too (an image still shown somewhere stays)
             from . import attachments
-            refs = {m for r in db.q("SELECT data FROM app_events WHERE data LIKE '%att_%'")
-                    for m in re.findall(r"att_[0-9a-f]{16}", r["data"] or "")}
+            import sqlite3
+            ro = sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True, timeout=10)   # never the shared lock
+            try:
+                refs = {m for (d,) in ro.execute("SELECT data FROM app_events WHERE data LIKE '%att_%'")
+                        for m in re.findall(r"att_[0-9a-f]{16}", d or "")}
+            finally:
+                ro.close()
             gone = attachments.prune(cutoff, refs)
             if gone:
                 log.info("attachments: pruned %d unreferenced older than %s days", gone, days)
