@@ -23,7 +23,8 @@ def reset():
     config.C["runstate"] = {"enabled": True, "auto_answer_minutes": 10, "compute_never_waits": True,
                             "budget_never_waits": True}
     db.ex("DELETE FROM archive_approvals")
-    for k in ("project_state", approvals.KV_REQUESTED, limbo.KV, runstate.KV_RUN, runstate.KV_VIOL):
+    for k in ("project_state", approvals.KV_REQUESTED, approvals.KV_LAST_OWNER, limbo.KV, runstate.KV_RUN,
+              runstate.KV_VIOL):
         db.kv_set(k, {})
 
 
@@ -80,13 +81,13 @@ def test_a_bare_ok_with_no_matching_open_question_archives_nothing(monkeypatch):
         with enforce.turn("main", True, text):
             return await brain._tool("workers", {**base, "action": "approve_done", "project": project}, "main")
     out = asyncio.run(owner_says("ok", "alpha"))                 # nobody asked about alpha
-    assert out.startswith("ERROR: not archived") and "not asked" in out
+    assert out.startswith("ERROR: not archived") and "doesn't approve" in out
     _asked("beta")
     out = asyncio.run(owner_says("ok", "alpha"))                 # asked about beta, not alpha
     assert out.startswith("ERROR: not archived")
     _asked("beta", "gamma")
     out = asyncio.run(owner_says("sure", "beta"))                # two open: the yes must name the project
-    assert out.startswith("ERROR: not archived") and "several" in out
+    assert out.startswith("ERROR: not archived")
     assert db.one("SELECT COUNT(*) n FROM archive_approvals")["n"] == 0
     assert all((v or {}).get("state") != "done" for v in (db.kv_get("project_state") or {}).values())
     out = asyncio.run(owner_says("yes, beta is done", "beta"))
@@ -194,3 +195,45 @@ def test_the_governor_never_holds_an_agent():
     reset()
     ok, why = governor.may_run(types.SimpleNamespace(busy=False, project="x"), types.SimpleNamespace(workers={}))
     assert ok and why == ""
+
+
+def test_approval_is_judged_per_project_named_in_a_long_message():
+    """Live 12-27 20:55/20:58: the owner's clear yes was refused because a hedge elsewhere in the message (or its
+    length) poisoned the whole-message check."""
+    msg1 = ("You can go ahead and archive the company store order and Home Assistant. Keyboard purchase: don't "
+            "archive it yet, I'm not sure. P606 hardening can wait. Also archive mobile net debug.")
+    for p in ("company-store-order", "home-assistant", "mobile-net-debug"):
+        assert approvals.approves(msg1, p), p
+    for p in ("keyboard-purchase", "p606-hardening"):
+        assert not approvals.approves(msg1, p), p
+    msg2 = ("Go ahead and archive keyboard purchase, P606 hardening, and the others, and company store order and "
+            "home assistant.")
+    for p in ("keyboard-purchase", "p606-hardening", "company-store-order", "home-assistant"):
+        assert approvals.approves(msg2, p), p
+    assert approvals.approves(msg2, "mobile-net-debug", others={"mobile-net-debug"})      # "the others"
+    assert not approvals.approves(msg2, "mobile-net-debug")                              # not asked, not named
+    assert approvals.approves("yes archive ironkey", "ironkey")
+    assert not approvals.approves("ok", "ironkey")
+
+
+def test_the_previous_owner_message_counts_when_the_reply_asked(monkeypatch):
+    reset()
+    with enforce.turn("main", True, "You can archive company store order, it's finished."):
+        pass                                                     # the brain's reply asked to confirm
+    with enforce.turn("main", True, "Yes."):
+        approvals.approve_from_owner_turn("company-store-order")
+    assert approvals.pending_approval("company-store-order")["text"].startswith("You can archive company store order")
+
+
+def test_the_same_done_result_is_checked_once_not_poked_every_tick(monkeypatch):
+    """Live 12-27: finished agents were resumed every tick (shown as 'restarting' all day). The same DONE result
+    gets the whole-project check once; it is then 'its DONE is being checked' until the result changes."""
+    reset()
+    out, sent, _ = _limbo("DONE: shipped v2, pushed, CI green", monkeypatch)
+    assert out == "resumed" and len(sent) == 1
+    out, sent, _ = _limbo("DONE: shipped v2, pushed, CI green", monkeypatch)
+    assert out == "verifying" and sent == []
+    assert runstate.classify({"refused": "its DONE is being checked: the whole-project verification was sent"})[0] \
+        == "approval"
+    out, sent, _ = _limbo("DONE: shipped v3 too", monkeypatch)               # a new result: checked again
+    assert out == "resumed" and len(sent) == 1

@@ -309,6 +309,11 @@ def worker_state(w) -> str:
         return "stopped"
     if st in ("exited", "new"):
         return st
+    if not bgprobe.live_at:
+        # just after a brain restart nothing has been probed yet: the agents' sessions may well still run on
+        # their hosts (they usually do). Never "suspended" before the first look (live 12-27: every agent flashed
+        # stopped/suspended during a restart)
+        return "running" if st == "running" else "idle"
     return "suspended"
 
 

@@ -37,7 +37,7 @@ from . import config, db, threads
 log = logging.getLogger("aetheris.runstate")
 
 STATES = ("running", "starting", "archived", "paused", "held", "compute", "budget", "violation")
-VALID_IDLE = frozenset({"archived", "held", "starting"})
+VALID_IDLE = frozenset({"archived", "held", "starting", "approval"})
 KV_RUN = "project_run"              # key -> {"state", "reason", "at"}
 KV_VIOL = "runstate_violations"     # key -> {"first", "ticks"}
 KV_RESTORE = "archive_restore"      # key -> {"trigger", "at", "revive": bool}
@@ -60,6 +60,7 @@ _COMPUTE_RX = re.compile(r"\b(loaded|load\b|memory|capacity|cap \(|auto-resume c
 _BUDGET_RX = re.compile(r"\b(budget|usage|pace|week(?:ly)? )", re.I)
 _WORKING_RX = re.compile(r"another agent is working in the same repo|session is still writing", re.I)
 _STARTING_RX = re.compile(r"answer goes to its agent|answer to its question was (?:acted on|just given)", re.I)
+_APPROVAL_RX = re.compile(r"awaiting the owner's approval|its DONE is being checked", re.I)
 _OWNER_RX = re.compile(r"\b(focus mode|paused by the owner|archived)\b", re.I)
 
 
@@ -93,6 +94,9 @@ def classify(p: dict) -> tuple[str, str]:
         return "running", why
     if _STARTING_RX.search(why):
         return "starting", why
+    if _APPROVAL_RX.search(why):
+        # finished and verified (or its whole-project check is out): the owner decides; not poked every tick
+        return "approval", why
     return "violation", why or "no agent running"
 
 
@@ -434,8 +438,10 @@ async def enforce(open_keys: dict, busy_keys: set, manager, a, now: float, sessi
     ps = db.kv_get("project_state", {}) or {}
     out: dict = {}
     snap: dict = {}
+    runs = db.kv_get(KV_RUN, {}) or {}
     keys = set(open_keys) | set(owner_paused or {}) | {k for k, v in ps.items()
-                                                       if (v or {}).get("state") in ("done", "paused")}
+                                                       if (v or {}).get("state") in ("done", "paused")} \
+        | {k for k, v in runs.items() if (v or {}).get("state") == "archived"}   # stale "archived": republished
     for key in keys:
         st = (ps.get(key) or {}).get("state")
         snap[key] = {"archived": st == "done" and key not in open_keys,

@@ -545,6 +545,16 @@ governor:                          # paces the weekly Claude subscription usage 
                                    # workers action=budget text="priority a, b" / "priority none"); at orange/red
                                    # with nothing chosen, the owner is asked once
 
+watchdog:                          # status watchdog (plain code, no model): every interval it reads the app's project
+                                   # list and flags projects that aren't working (restarting, not running, suspended,
+                                   # exited, idle, "not archived"); alerts wake the brain (never a DM to the owner)
+  enabled: true
+  interval_minutes: 5
+  persist_checks: 2                # alert when bad on this many consecutive checks...
+  flap_count: 3                    # ...or after this many working->bad flaps within flap_window_minutes
+  flap_window_minutes: 30
+  flap_log: ""                     # every flap, one JSON line ("" = <data dir>/watchdog-flaps.log)
+
 runstate:                          # two states only: every project is running (an agent working) or archived
                                    # (done, verified). Valid reasons not to run: the owner's pause/hold, no compute
                                    # headroom across the worker hosts + brain host, the weekly budget at/over pace.

@@ -62,11 +62,20 @@ def turn(key: str, owner: bool, text: str = ""):
     a job or callback that outlives the turn keeps the object but loses the owner right and the counters."""
     st = TurnState(key, owner, text if owner else "")
     tok = _TURN.set(st)
+    prev_note = None
+    if owner and text:
+        prev_note = (key, text)
     try:
         yield st
     finally:
         st.alive = False
         _TURN.reset(tok)
+        if prev_note:   # after the turn: the next owner turn can read it as "the previous message"
+            try:
+                from . import approvals
+                approvals.note_owner_message(*prev_note)
+            except Exception:
+                pass
 
 
 def current() -> TurnState | None:

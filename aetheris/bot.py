@@ -416,6 +416,8 @@ class AetherisBot(discord.Client, Sink):
                 self._failover = asyncio.create_task(failover.loop(self, manager))
             from . import governor
             self._governor = asyncio.create_task(governor.loop(self, manager))
+            from . import watchdog
+            self._watchdog = asyncio.create_task(watchdog.loop(self))   # status watchdog (plain code, no model)
         if not self._recovery_done:
             self._recovery_done = True
             asyncio.create_task(self.recover_unanswered())

@@ -78,8 +78,41 @@ def consume(project: str) -> dict:
 
 
 def owner_says_yes(text: str) -> bool:
+    """A short reply that is a yes as a whole ("yes", "ok, approve it"), with no no-word."""
     t = (text or "").strip()
     return bool(YES_RX.search(t)) and not NO_RX.search(t)
+
+
+ARCHIVE_VERB_RX = re.compile(r"\b(archive[sd]?|approve[sd]?|mark (?:it |them )?(?:as )?done|close (?:it|them|out)|"
+                             r"(?:it'?s|is|are) done|go ahead|yes)\b", re.I)
+CLAUSE_NO_RX = re.compile(r"\b(don'?t|do not|not yet|never|hold off|keep (?:\w+ ){0,4}open|wait (?:on|for|with)|"
+                          r"not (?:archive|done)|leave (?:\w+ ){0,3}open)\b", re.I)
+OTHERS_RX = re.compile(r"\b(the others|the rest|all of them|all five|all (?:those|these|of those))\b", re.I)
+
+
+def _norm(t: str) -> str:
+    return " ".join(re.sub(r"[-_/]+", " ", (t or "").lower()).split())
+
+
+def _clauses(text: str) -> list[str]:
+    return [c for c in re.split(r"(?<=[.!?;])\s+|\n+", text or "") if c.strip()]
+
+
+def approves(text: str, project: str, others: set | None = None) -> bool:
+    """Does the owner's message approve archiving THIS project? Judged per clause that names it (its key or title,
+    hyphens read as spaces): the clause has an archive/approve word ("go ahead and archive X", "you can archive X",
+    "yes, archive X") and no negation of its own; a hedge about another project elsewhere doesn't count against it.
+    "the others"/"the rest" in an approving clause covers `others` (projects asked about, or named earlier)."""
+    key = threads.canonical(project)
+    names = {_norm(key), _norm(threads.title(key))} - {""}
+    for c in _clauses(text):
+        nc = _norm(c)
+        named = any(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", nc) for n in names)
+        if not named and not (others and key in others and OTHERS_RX.search(c)):
+            continue
+        if ARCHIVE_VERB_RX.search(c) and not CLAUSE_NO_RX.search(c):
+            return True
+    return False
 
 
 def open_requests(now: float | None = None) -> dict:
@@ -94,33 +127,45 @@ def _names(key: str) -> set[str]:
     return {n.lower() for n in (key, threads.title(key)) if n}
 
 
+KV_LAST_OWNER = "owner_last_message"   # key -> {"text", "at"}: the owner's previous message per conversation
+
+
+def note_owner_message(key: str, text: str) -> None:
+    """Remember the owner's message (enforce.turn calls it for owner turns): the next turn may need it when the
+    brain's reply in between asked the approval question."""
+    m = db.kv_get(KV_LAST_OWNER, {}) or {}
+    m[key] = {"text": (text or "")[:4000], "at": time.time()}
+    db.kv_set(KV_LAST_OWNER, m)
+
+
 def approve_from_owner_turn(project: str, status: str = "") -> int:
-    """The brain's approve_done. Only inside a live owner turn whose message says yes, and only for a project the
-    owner was actually asked about (an open approval request for that same project). When several are open, the
-    owner's message must name the project. The owner's words are kept with the approval."""
+    """The brain's approve_done, only inside a live owner turn. The owner's current message (or their message just
+    before it in the same conversation, within approval_prev_minutes) must approve THIS project: it names it in an
+    approving clause, or says "the others"/"the rest" while it was asked about, or is a bare yes while exactly this
+    project's approval question is open. Their words are kept with the approval."""
     from . import enforce
     key = threads.canonical(project)
     st = enforce.current()
     if st is None or not st.owner:
         raise NotApproved(f"only {config.OWNER}'s own message can approve archiving a project")
-    if not owner_says_yes(st.text):
-        raise NotApproved(f"{config.OWNER}'s message does not say yes to archiving it: {st.text[:200]!r}")
     opened = open_requests()
-    if key not in opened:
-        raise NotApproved(f"{config.OWNER} was not asked about {key}: there is no open 'Do you approve this as "
-                          f"done?' for it (open: {', '.join(sorted(opened)) or 'none'}). A yes only approves the "
-                          "project it answered.")
-    low = st.text.lower()
-    if len(opened) > 1 and not any(re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", low) for n in _names(key)):
-        raise NotApproved(f"several approvals are open ({', '.join(sorted(opened))}) and {config.OWNER}'s message "
-                          f"doesn't name {key}: ask which one")
-    aid = record(key, "owner", st.text, status or opened[key].get("status", ""))
-    req = db.kv_get(KV_REQUESTED, {}) or {}
-    if key in req:
-        req[key]["open"] = False
-        req[key]["answered"] = time.time()
-        db.kv_set(KV_REQUESTED, req)
-    return aid
+    texts = [st.text]
+    prev = (db.kv_get(KV_LAST_OWNER, {}) or {}).get(st.key) or {}
+    if prev.get("text") and prev.get("text") != st.text and \
+            time.time() - float(prev.get("at") or 0) < float(config.get("runstate.approval_prev_minutes") or 30) * 60:
+        texts.append(prev["text"])
+    for t in texts:
+        if approves(t, key, set(opened)) or (owner_says_yes(t) and list(opened) == [key]):
+            aid = record(key, "owner", t, status or (opened.get(key) or {}).get("status", ""))
+            req = db.kv_get(KV_REQUESTED, {}) or {}
+            if key in req:
+                req[key]["open"] = False
+                req[key]["answered"] = time.time()
+                db.kv_set(KV_REQUESTED, req)
+            return aid
+    raise NotApproved(f"{config.OWNER}'s message doesn't approve archiving {key}: name it with archive/approve "
+                      f"(e.g. 'archive {threads.title(key)}'), or answer its open 'Do you approve this as done?' with "
+                      "yes. Open questions: " + (", ".join(sorted(opened)) or "none"))
 
 
 def request(project: str, status: str, sig: str, bot=None) -> bool:

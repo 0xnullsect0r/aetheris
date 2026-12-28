@@ -698,6 +698,13 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         a.review.append(f"{title}: limbo rule would {choice} ({kind}{', ' + verdict if verdict else ''})")
         return "dry:" + choice
     from . import approvals, runstate
+    from .runstate import proactive_sig
+    sig = proactive_sig(latest)
+    if choice == "archive" and e.get("done_sig") == sig and e.get("outcome") in ("verifying", "awaiting_approval"):
+        # the same DONE result as last time: it already got the whole-project check (or the owner was asked to
+        # approve). Not poked again every tick (live 12-27: idle finished agents showed "restarting" all day);
+        # a changed result, the owner's answer or a message restarts it
+        return e["outcome"]
     if choice == "archive":
         # an agent's DONE covers its task. Nothing is archived here (only the owner's approval archives,
         # approvals.consume): first the whole project is verified, then the owner is asked, and the agent keeps
@@ -713,10 +720,20 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
                    "tidy docs/HANDOFF, and fix anything you find. Report only real changes; if you find nothing "
                    "open, say PROJECT-DONE: again with the fresh evidence.")
             why = "whole project done, awaiting the owner's approval (agent keeps working)"
+            if not asked:
+                note(key, "awaiting_approval", now)
+                st_ = _state()
+                st_.setdefault(key, {})["done_sig"] = sig
+                _save(st_)
+                return "awaiting_approval"      # asked before for this very result: no new poke
         else:
             msg, why = approvals.verify_prompt(), "task done: whole-project verification"
         ok = await proactive._resume(w, why, a, manager, prompt=msg, sessions=sessions, next_step=True)
-        note(key, "resumed" if ok else "held", now, resumed=ok)
+        note(key, ("awaiting_approval" if approvals.project_done_claimed(raw) else "verifying") if ok else "held",
+             now, resumed=ok)
+        st_ = _state()
+        st_.setdefault(key, {})["done_sig"] = sig
+        _save(st_)
         return "resumed" if ok else "held"
     if choice == "owner_continue":
         items = owner_items(raw)

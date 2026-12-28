@@ -158,6 +158,8 @@ class HeadlessBot(AetherisBot):
                 self._failover = asyncio.create_task(failover.loop(self, manager))
             from . import governor
             self._governor = asyncio.create_task(governor.loop(self, manager))
+            from . import watchdog
+            self._watchdog = asyncio.create_task(watchdog.loop(self))   # status watchdog (plain code, no model)
         log.info("headless %s online (no Discord). %s · %s", NAME, av.current().line(), llm.budget_line())
 
     async def serve_forever(self):

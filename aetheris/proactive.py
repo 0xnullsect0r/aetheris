@@ -1111,6 +1111,9 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 limbo.note(key, "unhandled", now)
                 outcome = f"unhandled ({type(e).__name__})"
             limbo_seen[key] = outcome
+            if outcome in ("verifying", "awaiting_approval"):
+                explained[key] = ("its DONE is being checked: the whole-project verification was sent"
+                                  if outcome == "verifying" else "awaiting the owner's approval as done")
             continue
         looks_done = bool(DONE_RX.search(res))
         waits = bool(WAITING_RX.search(res[-600:]))

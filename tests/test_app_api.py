@@ -138,7 +138,8 @@ def test_status_threads_and_events():
         assert ts[0]["pending_questions"] == 1 and ts[0]["worker"] is None
         p = ts[1]
         assert p["title"] == "TestProject" and p["cwd"] == "~/TestProject" and not p["paused"]
-        assert p["worker"]["state"] == "suspended" and p["worker"]["turns"] == 3 and p["pending_questions"] == 1
+        # before the first host probe after a start an unloaded agent reads idle, never suspended (app_stream)
+        assert p["worker"]["state"] in ("suspended", "idle") and p["worker"]["turns"] == 3 and p["pending_questions"] == 1
         assert p["last"]["preview"] == "Tests pass"
         r = await c.get("/app/v1/threads/project%3Atestproject/events?limit=5", headers=H)
         d = await r.json()

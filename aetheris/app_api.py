@@ -113,6 +113,8 @@ def _row_worker_obj(r) -> dict:
                                                                else "suspended")
     if st != "stopped" and bgprobe.is_live(r["session_id"] or ""):
         st = "running"      # not loaded here, but its session runs on the worker host
+    elif st == "suspended" and not bgprobe.live_at:
+        st = "running" if r["status"] == "running" else "idle"   # not probed yet after a restart: not "suspended"
     return {"id": r["id"], "kind": r["kind"], "state": st, "turns": r["turns"] or 0, "steps": r["steps"] or 0,
             "activity": "", "background": {"jobs": 0, "waiting_on": []},
             "last_activity": (r["last_activity"] if "last_activity" in r.keys() else 0) or 0, "task": r["task"] or ""}
@@ -220,6 +222,11 @@ def _run(p: str, st: str, w) -> dict | None:
     if st == "done":
         return {"state": "archived", "reason": (r or {}).get("reason") or "done and archived",
                 "at": (r or {}).get("at") or 0}
+    if r and r.get("state") == "archived":
+        # a stale "archived" from before a restore (the project isn't done): never shown as archived (the app's
+        # "alert · not archived"); the loop publishes its real state on the next tick
+        return {"state": "violation", "reason": "restored, not archived: the loop starts its agent",
+                "at": r.get("at") or 0}
     return dict(r) if r else None
 
 
