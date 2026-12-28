@@ -270,9 +270,17 @@ async def _exec(argv: list[str], timeout: float) -> tuple[int, str]:
     return p.returncode, out.decode(errors="replace")
 
 
+# ssh's own chatter on stderr (merged into the output): parsed results must never see it (live 2026-12-27: a
+# "ControlSocket ... already exists, disabling multiplexing" line became part of a session path, so moves were
+# refused as "session isn't on AriPC" or failed copying it)
+SSH_NOISE_RE = re.compile(r"^(?:ControlSocket \S+ already exists, disabling multiplexing|mux_client_\w+: .*"
+                          r"|Warning: Permanently added .*)\r?\n?", re.M)
+
+
 async def sh(target: str, cmd: str, timeout: float = 60) -> tuple[int, str]:
-    """Run cmd on a host (ssh target, "" = here)."""
-    return await _exec(_argv(target, cmd), timeout)
+    """Run cmd on a host (ssh target, "" = here). ssh's own warnings are dropped from the output."""
+    rc, out = await _exec(_argv(target, cmd), timeout)
+    return rc, SSH_NOISE_RE.sub("", out) if target else out
 
 
 async def pipe(src_target: str, src_cmd: str, dst_target: str, dst_cmd: str, timeout: float) -> tuple[int, str]:
@@ -1178,12 +1186,22 @@ def reap_hard_cmd(sid: str) -> str:
     return reap_cmd(sid, hard=True)
 
 
+# top-level names in a home that a move never moves aside or removes (a repo directly in the home, like
+# ~/INISOnline, is fine; these are not repos)
+PROTECTED_TOP = {"Projects", "aetheris", "bin", "snap", "Desktop", "Documents", "Downloads", "go", "node_modules"}
+
+
 def _safe_path(p: str, h: Host) -> str:
-    """A path the move may move aside or remove on h: absolute, under the home, at least two levels below it."""
+    """A path the move may move aside or remove on h: absolute, under the home, and either at least two levels
+    below it or one level below it that is not a dot directory, the Aetheris checkout or another PROTECTED_TOP."""
     import posixpath
     n = posixpath.normpath(p)
     home = h.home.rstrip("/")
-    if n != p.rstrip("/") or not n.startswith(home + "/") or n.count("/") - home.count("/") < 2:
+    depth = n.count("/") - home.count("/")
+    top = n[len(home) + 1:].split("/", 1)[0] if n.startswith(home + "/") else ""
+    checkout = h.remote_dir.rstrip("/").rsplit("/", 1)[-1] if h.remote_dir else ""
+    if (n != p.rstrip("/") or not top or depth < 1
+            or (depth == 1 and (top.startswith(".") or top in PROTECTED_TOP or top == checkout))):
         raise _Fail(f"refusing to touch {p} on {h.label} (not a safe path under {h.home})")
     return n
 
@@ -1229,7 +1247,8 @@ async def _held_count(run, h: Host, sid: str) -> int | None:
 
 async def _find_session(run, h: Host, sid: str) -> str | None:
     rc, out = await run(h.target, f"ls -t {_q(h.home)}/.claude/projects/*/{sid}.jsonl 2>/dev/null | head -1", 30)
-    p = (out or "").strip()
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip().startswith("/")]
+    p = lines[-1] if lines else ""
     return p if rc == 0 and p.endswith(f"/{sid}.jsonl") else None
 
 
