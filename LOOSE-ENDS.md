@@ -52,9 +52,12 @@ What was closed before the other agents resume, what was not, and why.
 - **Karpathy-style LLM Wiki per project.** Aetheris already has long-term recall (recall.db) and memories. A
   per-project wiki that builders keep up to date (a `docs/WIKI.md` that every builder reads first and updates last)
   is a design change to the worker workflow and the briefs. It's worth a planner task, not a side edit.
-- **The `test_groups` CI flake** (JSONDecodeError on an empty body in
-  `test_without_the_token_nothing_is_sent_and_the_log_names_no_secret`). It passed on rerun and 8 of 8 local runs,
-  so it couldn't be reproduced. Probably a wake task from an earlier test racing the patched `_post`. Left
-  for a focused look if it recurs.
+- **The `test_groups` CI flake** (JSONDecodeError on an empty body): most likely the same cause as the app/API
+  test flakes found on 12-26: two threads using the one shared SQLite connection returned torn rows (kv v=NULL, a
+  500 with an empty body). Fixed by the lock around every statement (5ea8278); CI and 4 of 4 local runs green
+  since. Reopen if it recurs.
+- **The "every agent stopped" blip during a brain restart** (seen in the app on 12-27): no backend path marks
+  agents stopped on a restart (only the owner's Stop all does); before the first host probe agents now read
+  idle/running instead of suspended. If the blip remains it is the app's view while the brain is unreachable.
 - **The v0.5.47 Play release** is on the closed `alpha` track only; promoting it beyond alpha is the owner's call in the
   Play Console.
