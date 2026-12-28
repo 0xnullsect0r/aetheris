@@ -566,7 +566,7 @@ runstate:                          # two states only: every project is running (
   enabled: true
   auto_answer_minutes: 10          # an agent question still pending this long is answered with the recommended
                                    # option (first option, else "go with your recommendation"); the owner is told
-  revive_under_pace: true          # under budget pace with compute free, projects archived unfinished (resume cap)
+  revive_under_pace: false         # (off: the owner restores archived projects) under budget pace with compute free, projects archived unfinished (resume cap)
                                    # are restored, a wave per tick, so the weekly budget is used by the reset
   compute_never_waits: true        # the owner's rule: no agent cap/load/memory holds a start (only the start waves)
   budget_never_waits: true         # the weekly budget never holds an agent (it only lowers per-agent effort)
@@ -580,7 +580,7 @@ runstate:                          # two states only: every project is running (
   throttle_factor: 1.5             # hard limit = workers.max_load_per_cpu x this (starts stop at the plain limit)
   throttle_mem_margin: 8           # ... or memory over workers.max_mem_percent + this many points
   throttle_min_run_s: 120          # an agent started less than this ago is not pulled back
-  spare_work: true                 # under pace (by spare_margin_points) with compute free: restore archived projects
+  spare_work: false                # (off: the owner restores archived projects) under pace (by spare_margin_points) with compute free: restore archived projects
                                    # whose HANDOFF/PLAN/TODO notes still list open items (never one the owner archived)
   spare_margin_points: 2
   spare_max_checks: 4              # archived repos looked at per tick

@@ -358,11 +358,11 @@ DEFAULTS: dict = {
     "devices": {"enabled": True, "consent_timeout_s": 300, "output_max_chars": 12000, "ping_seconds": 15},
     # Two states only (aetheris/runstate.py): every project is running or archived; the only reasons an agent
     # may not run are the owner's pause/hold, compute headroom and the weekly budget pace. Enforced every tick.
-    "runstate": {"enabled": True, "auto_answer_minutes": 10, "revive_under_pace": True,
+    "runstate": {"enabled": True, "auto_answer_minutes": 10, "revive_under_pace": False,
                  "compute_never_waits": True, "budget_never_waits": True, "approval_open_days": 14,
                  "scheduled": {},   # project -> {timer, target}: a timer-driven job counts as running while active
                  "throttle": False, "throttle_factor": 1.5, "throttle_mem_margin": 8, "throttle_min_run_s": 120,
-                 "spare_work": True, "spare_margin_points": 2, "spare_max_checks": 4, "spare_max_age_days": 30,
+                 "spare_work": False, "spare_margin_points": 2, "spare_max_checks": 4, "spare_max_age_days": 30,
                  "never_restart": []},   # projects the loop never restores by itself (scrapped, given up, on hold)
     # Status watchdog (aetheris/watchdog.py, plain code): flags projects that are not working, wakes the brain
     "watchdog": {"enabled": True, "interval_minutes": 5, "persist_checks": 2, "flap_count": 3,

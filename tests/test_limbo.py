@@ -44,6 +44,8 @@ def test_judge_verification():
     assert limbo.judge({**CLEAN, "remotes": "0", "upstream": ""}, "DONE", NOW)[0] == "pass"     # local-only repo
     assert "ended failure" in limbo.judge({**CLEAN, "ci": "completed/failure"}, "DONE", NOW)[1][0]
     assert limbo.judge({**CLEAN, "ci": "in_progress/"}, "DONE", NOW)[0] == "inconclusive"
+    for none in ("null/null", "null/", "null", ""):         # no CI at all (a one-time job): no CI, never "not done"
+        assert limbo.judge({**CLEAN, "ci": none}, "DONE", NOW)[0] == "pass", none
     assert limbo.judge({"repo": "none"}, "DONE: ordered the part, confirmation saved", NOW)[0] == "pass"
     assert limbo.judge({"repo": "none"}, "DONE with the order; still need to track delivery", NOW)[0] == "fail"
     assert limbo.judge(CLEAN, "DONE", NOW, url_status=502)[0] == "fail"

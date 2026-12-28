@@ -376,6 +376,7 @@ def test_spare_work_restores_archived_projects_with_open_items(monkeypatch):
 
 def test_govern_spawns_spare_work_only_with_budget_margin(monkeypatch):
     reset()
+    config.C["runstate"]["spare_work"] = True      # off by default (12-28: only the owner restores archives)
     from aetheris import governor
     monkeypatch.setattr(runstate, "budget_state", lambda now=None: ("under", "week 40% used vs 60% pace"))
 
@@ -475,3 +476,13 @@ def test_a_scheduled_job_counts_as_running_while_its_timer_is_active():
     out = asyncio.run(runstate.scheduled_states(run))
     assert out == {"inbox-cleaner": "scheduled, next run Mon 2026-12-28 05:00:00 PST"}   # inactive timer: not
     config.C["runstate"]["scheduled"] = {}
+
+
+
+def test_the_loop_never_restores_an_archived_project_by_default(monkeypatch):
+    """The owner's rule (12-28): restoring an archived project happens only when the owner asks."""
+    config.C["runstate"] = {"enabled": True}
+    monkeypatch.setattr(runstate, "budget_state", lambda now=None: ("under", "w"))
+    runstate.note_restore("old", "x", revive=True)
+    assert asyncio.run(runstate.govern(FakeManager([]), proactive.Audit(), now=NOW)) == []
+    assert "old" in db.kv_get(runstate.KV_RESTORE)

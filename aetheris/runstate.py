@@ -552,7 +552,9 @@ async def govern(manager, a, sessions=None, now: float | None = None) -> list[st
     tick, so the week's budget is used. -> the keys restored."""
     from . import hold, proactive, resume_policy
     now = now or time.time()
-    if hold.active() or not cfg("revive_under_pace", True):
+    # the owner's rule (12-28): an archived project is restored only when the owner asks, never by the loop or an
+    # audit; this budget revival (and spare work below) stays off unless the config turns it on explicitly
+    if hold.active() or not cfg("revive_under_pace", False):
         return []
     b, bwhy = budget_state(now)
     if b != "under":
@@ -586,7 +588,7 @@ async def govern(manager, a, sessions=None, now: float | None = None) -> list[st
             pass             # active now: never re-archived without the owner's approval; the invariant restarts it
     db.kv_set(KV_RESTORE, rs)
     slots = wave - len(revived)
-    if slots > 0 and cfg("spare_work", True) and budget_margin_ok(now):
+    if slots > 0 and cfg("spare_work", False) and budget_margin_ok(now):
         try:
             revived += await spare_work(manager, a, sessions, now, slots)
         except Exception:

@@ -268,6 +268,9 @@ def judge(ev: dict, result: str, now: float, url_status: int | None = None) -> t
         if age_days and ev.get("head_ts", "").isdigit() and now - int(ev["head_ts"]) > age_days * 86400:
             reasons.append(f"the last commit is older than {age_days:g} days")
         ci = ev.get("ci") or ""
+        if ci.split("/", 1)[0].strip().lower() in ("", "null", "none", "nil"):
+            ci = ""          # no CI run at all (a repo without CI, e.g. a one-time job): "no CI", never "not done"
+            notes.append("no CI")
         if ci:
             notes.append(f"CI {ci}")
             status, _, concl = ci.partition("/")
