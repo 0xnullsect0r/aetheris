@@ -107,3 +107,28 @@ def test_a_verified_one_time_job_is_archived_on_the_standing_instruction(monkeyp
     out, sent, asks, st = _handle("job2", "DONE: ordered and delivered", monkeypatch, "one-time")
     assert out == "awaiting_approval" and asks == ["job2"] and st != "done"        # no standing instruction: asks
     config.C["runstate"].update(kinds={}, one_time_standing_archive="")
+
+
+def test_a_product_left_awaiting_approval_by_an_older_build_is_re_tasked(monkeypatch):
+    """Live 12-28 after the deploy: 16 products still read "awaiting approval" (their state from before kinds
+    existed); a product is never awaiting approval, its next idle gets the next task."""
+    config.C.setdefault("runstate", {}).update(kinds={})
+    db.kv_set(limbo.KV, {"prod": {"outcome": "awaiting_approval", "done_sig": "x"}})
+    monkeypatch.setattr("aetheris.runstate.proactive_sig", lambda latest: "x")
+    sent = []
+
+    async def verify(cwd, key, result_, now, host=None):
+        return "pass", [], "ok"
+
+    async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
+        sent.append(prompt)
+        return True
+
+    async def next_step(w, result):
+        return "next task"
+    monkeypatch.setattr(limbo, "verify", verify)
+    monkeypatch.setattr(proactive, "_resume", resume)
+    monkeypatch.setattr(runstate, "next_step", next_step)
+    out = asyncio.run(limbo.handle(W("prod"), {"last_result": "DONE: v3", "id": "w1"}, "prod", proactive.Audit(),
+                                   None, None, NOW))
+    assert out == "resumed" and sent == ["next task"]

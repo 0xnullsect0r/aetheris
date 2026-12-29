@@ -708,7 +708,10 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     from . import approvals, runstate
     from .runstate import proactive_sig
     sig = proactive_sig(latest)
-    if choice == "archive" and e.get("done_sig") == sig and e.get("outcome") == "awaiting_approval":
+    from . import verdict as _verdict
+    pkind = _verdict.kind_of(key)
+    if choice == "archive" and pkind == "one-time" and e.get("done_sig") == sig and \
+            e.get("outcome") == "awaiting_approval":
         # the same finished/blocked result as last time: it was already handled (the owner asked to approve, the
         # agent watching its blocker, or sent back with the gap). Never poked again for the same result (live
         # 12-27: finished agents showed "restarting" all day); a new result, a message or an answer restarts it
@@ -720,8 +723,6 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         st_.setdefault(key, {})["done_sig"] = sig
         _save(st_)
         return outcome
-    from . import verdict as _verdict
-    pkind = _verdict.kind_of(key)
     if choice == "archive" and pkind == "product":
         # an ongoing product is never done: its DONE closes a task, and the agent gets the next one
         msg = await runstate.next_step(w, raw)
