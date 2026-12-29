@@ -542,9 +542,58 @@ async def enforce(open_keys: dict, busy_keys: set, manager, a, now: float, sessi
         track(viol, now, a)
         if viol:
             db.audit("aetheris", "runstate_violation", ", ".join(viol)[:400])
+    if act:
+        try:
+            self_check(a, now)
+        except Exception:
+            log.exception("run-state self-check failed")
     proactive_line = ", ".join(f"{threads.title(k)}={s}" for k, (s, _) in sorted(out.items()) if s != "archived")
     a.info.append(f"run states: {proactive_line or '-'}")
     return out
+
+
+KV_RED = "runstate_red"   # project -> {"ticks", "label", "told"}
+
+
+def self_check(a, now: float) -> list[str]:
+    """Every tick: the app's own tags (appview over the thread list). The only legal non-running tags are archived,
+    awaiting approval and scheduled; any red alert is a bug. One that survives two ticks is logged as an error and
+    told to the owner in ONE bundled line naming each and why. -> the red projects."""
+    from . import app_api, appview, enforce
+    red = {}
+    for t in app_api.thread_list():
+        if t.get("kind") == "project":
+            st = t.get("status") or appview.status(t)
+            if st["alert"]:
+                red[t["project"]] = st
+    prev = db.kv_get(KV_RED, {}) or {}
+    cur, stuck = {}, []
+    for k, st in red.items():
+        e = prev.get(k) or {"ticks": 0}
+        e = {"ticks": e["ticks"] + 1, "label": st["label"], "told": e.get("told"), "detail": st["detail"][:160]}
+        cur[k] = e
+        if e["ticks"] >= 2:
+            stuck.append(k)
+    db.kv_set(KV_RED, cur)
+    if red:
+        log.error("run-state self-check: %d red alert(s): %s", len(red),
+                  ", ".join(f"{k}={v['label']}" for k, v in sorted(red.items())))
+        a.alerts.append(f"self-check: {len(red)} red alert(s): " + ", ".join(f"{k} ({v['label']})"
+                                                                            for k, v in sorted(red.items())))
+    untold = [k for k in stuck if not cur[k].get("told") or now - float(cur[k]["told"]) > 6 * 3600]
+    if untold:
+        line = ("Red in the app after two loop ticks (the loop couldn't fix them): "
+                + "; ".join(f"{threads.title(k)}: {cur[k]['label']} ({cur[k]['detail'][:100]})" for k in untold))
+        try:
+            from .brain import brain
+            enforce.bundle(line, "normal", bot=getattr(brain, "bot", None), source="runstate_selfcheck")
+        except Exception:
+            log.exception("self-check: bundling the red list failed")
+        for k in untold:
+            cur[k]["told"] = now
+        db.kv_set(KV_RED, cur)
+        db.audit("aetheris", "runstate_red", line[:400])
+    return sorted(red)
 
 
 async def govern(manager, a, sessions=None, now: float | None = None) -> list[str]:

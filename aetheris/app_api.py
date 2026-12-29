@@ -206,10 +206,24 @@ def thread_obj(thread: str, pending: dict | None = None, index: dict | None = No
     else:
         wo, cwd = None, (_paused().get(p) or {}).get("cwd")
     st = project_state(p)
-    return {"id": "project:" + p, "kind": "project", "title": title(p, index), "project": p,
+    from . import verdict as _verdict
+    run = _run(p, st, w)
+    kind = _verdict.kind_of(p)
+    rs = (run or {}).get("state")
+    if wo and wo.get("state") == "suspended" and rs in ("approval", "watching", "scheduled", "archived"):
+        # the run state is what counts (live 12-28: ~20 projects read "suspended" in the app while the loop had them
+        # awaiting approval or watching): no process between turns is normal for those
+        wo = {**wo, "state": "idle"}
+    verdict = {"archived": "archived", "running": "working", "starting": "working", "approval": "awaiting approval",
+               "watching": "watching", "scheduled": "scheduled", "held": "held"}.get(rs or "", "needs attention" if rs
+                                                                                    else "unknown")
+    obj = {"id": "project:" + p, "kind": "project", "title": title(p, index), "project": p,
             "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": st == "paused",
             "state": st, "archived": st == "done", "pending_questions": pending.get(p, 0),
-            "last": _last("project:" + p), "run": _run(p, st, w)}
+            "last": _last("project:" + p), "run": run, "project_kind": kind, "verdict": verdict}
+    from . import appview
+    obj["status"] = appview.status(obj)   # the ONE tag the app shows; the brain's `workers action=view` prints it
+    return obj
 
 
 def _run(p: str, st: str, w) -> dict | None:

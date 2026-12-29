@@ -21,7 +21,7 @@ NOW = 1_800_000_000.0
 
 def reset():
     config.C["runstate"] = {"enabled": True, "auto_answer_minutes": 10, "compute_never_waits": True,
-                            "budget_never_waits": True}
+                            "budget_never_waits": True, "kinds": {"proj": "one-time"}}   # the approval flow
     db.ex("DELETE FROM archive_approvals")
     for k in ("project_state", approvals.KV_REQUESTED, approvals.KV_LAST_OWNER, limbo.KV, runstate.KV_RUN,
               runstate.KV_VIOL):
@@ -147,7 +147,7 @@ def test_a_verified_done_goes_to_the_owner_a_gap_goes_back_to_the_agent_nothing_
     assert (db.kv_get("project_state") or {}).get("proj", {}).get("state") != "done"
     reset()
     out, sent, asks = _limbo("DONE: shipped v2. Still need to update the README.", monkeypatch)
-    assert out == "sent_gap" and asks == [] and "Still need to update the README" in sent[0]
+    assert out == "resumed" and asks == [] and "Still need to update the README" in sent[0]
     assert (db.kv_get("project_state") or {}).get("proj", {}).get("state") != "done"
 
 
@@ -233,13 +233,15 @@ def test_the_same_done_result_is_handled_once_not_poked_every_tick(monkeypatch):
     """Live 12-27: finished agents were resumed every tick (shown as 'restarting' all day)."""
     reset()
     out, sent, asks = _limbo("DONE: shipped v2. Still need the docs.", monkeypatch)
-    assert out == "sent_gap" and len(sent) == 1
+    assert out == "resumed" and len(sent) == 1
     out, sent, asks = _limbo("DONE: shipped v2. Still need the docs.", monkeypatch)
-    assert out == "sent_gap" and sent == []                                  # same result: no second poke
+    assert out == "resumed" and len(sent) == 1           # a gap is never a resting state: re-tasked every idle
     assert runstate.classify({"refused": "watching: its DONE was sent back with the open gaps"})[0] == "watching"
     assert runstate.classify({"refused": "awaiting the owner's approval as done"})[0] == "approval"
-    out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # a new result: checked again
+    out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # verified: the owner is asked
     assert out == "awaiting_approval" and asks == ["proj"]
+    out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # same result: asked once, no poke
+    assert out == "awaiting_approval" and sent == [] and asks == []
 
 
 def test_approval_intent_without_the_literal_words():

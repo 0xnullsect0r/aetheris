@@ -36,6 +36,10 @@ FG_MAX_CALLS = 3        # slow-tool foreground calls per turn; later ones start 
 SLOW_TOOLS = frozenset({"run_shell", "ssh", "pass", "pass_run", "workers", "web", "web_search", "web_fetch",
                         "proxmox", "self_evolve", "share", "device", "sunshine", "community"})
 ALWAYS_BACKGROUND = frozenset({"web"})
+# workers actions that return in about a second (the send itself starts in the background): exempt from the
+# per-turn slow-call count, so a turn can archive/mark/send/view many projects in the foreground
+FAST_WORKER_ACTIONS = frozenset({"send", "mark", "approve_done", "kind", "view", "list", "sweep", "projects",
+                                 "answer"})
 
 
 class TurnState:
@@ -92,6 +96,8 @@ def fg_window(name: str, inp: dict | None = None) -> float:
     except (TypeError, ValueError):
         conf = FG_MAX_S
     cap = FG_MAX_S if conf <= 0 else min(conf, FG_MAX_S)
+    if name == "workers" and (inp or {}).get("action") in FAST_WORKER_ACTIONS:
+        return cap        # quick state changes/reads: never forced into a background job (12-28: sweeps never ended)
     if name in SLOW_TOOLS:
         st = current()
         if st is not None:

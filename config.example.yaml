@@ -571,6 +571,10 @@ runstate:                          # two states only: every project is running (
   compute_never_waits: true        # the owner's rule: no agent cap/load/memory holds a start (only the start waves)
   budget_never_waits: true         # the weekly budget never holds an agent (it only lowers per-agent effort)
   approval_open_days: 14           # an unanswered "Do you approve this as done?" stays answerable this long
+  kinds: {}                        # project -> one-time | product (default) | watcher | standing: one-time jobs
+                                   # verified done are archived (standing instruction below) or the owner is asked;
+                                   # products never are "done" (a DONE gets the next task); watchers watch
+  one_time_standing_archive: ""    # the owner's standing instruction (their words) to archive verified one-time jobs
   scheduled: {}                    # project -> {timer: <systemd user timer>, host: <worker host id> or target:
                                    # <ssh target, "" = here>}: a
                                    # timer-driven job counts as running while its timer is active ("scheduled,

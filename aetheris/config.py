@@ -361,6 +361,8 @@ DEFAULTS: dict = {
     "runstate": {"enabled": True, "auto_answer_minutes": 10, "revive_under_pace": False,
                  "compute_never_waits": True, "budget_never_waits": True, "approval_open_days": 14,
                  "scheduled": {},   # project -> {timer, target}: a timer-driven job counts as running while active
+                 "kinds": {},       # project -> one-time | product | watcher | standing (aetheris/verdict.py)
+                 "one_time_standing_archive": "",   # the owner's words: verified one-time jobs are archived
                  "throttle": False, "throttle_factor": 1.5, "throttle_mem_margin": 8, "throttle_min_run_s": 120,
                  "spare_work": False, "spare_margin_points": 2, "spare_max_checks": 4, "spare_max_age_days": 30,
                  "never_restart": []},   # projects the loop never restores by itself (scrapped, given up, on hold)

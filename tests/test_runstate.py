@@ -251,34 +251,6 @@ def test_open_items_come_from_notes_then_the_result():
     assert "wire the API" in msg and "OWNER-ONLY" in msg and "DONE:" in msg
 
 
-def test_governor_revives_archived_unfinished_projects_under_pace(monkeypatch):
-    reset()
-    w = FakeW("wr", "revive")
-    db.ex("DELETE FROM workers")
-    db.ex("INSERT INTO workers(id, project, cwd, status, created) VALUES(?,?,?,?,?)", "wr", "revive", "/tmp/r",
-          "idle", NOW)
-    monkeypatch.setattr(proactive, "tell_archived", lambda *a, **k: True)
-    runstate.archive("revive", "cap", "budget and compute free", revive=True)
-    runstate.archive("doneproj", "done", "new work", revive=False)
-    monkeypatch.setattr(runstate, "budget_state", lambda now=None: ("under", "week 40% used vs 60% pace"))
-
-    async def room(manager):
-        return True, "headroom"
-    monkeypatch.setattr(runstate, "compute_state", room)
-
-    async def start_next(w_, latest, key, a, manager, sessions, why, prompt=None):
-        a.started.append(w_)
-        return True, ""
-    monkeypatch.setattr(runstate, "start_next", start_next)
-    a = proactive.Audit()
-    assert asyncio.run(runstate.govern(FakeManager([w]), a, now=NOW)) == ["revive"]
-    assert db.kv_get("project_state")["revive"]["state"] == "active"
-    assert "doneproj" in db.kv_get(runstate.KV_RESTORE)       # done work is not revived
-    monkeypatch.setattr(runstate, "budget_state", lambda now=None: ("over", "week 70% used vs 60% pace"))
-    runstate.archive("revive", "cap", "x", revive=True)
-    assert asyncio.run(runstate.govern(FakeManager([w]), proactive.Audit(), now=NOW)) == []
-
-
 # ---------------------------------------------------------------- overload: newest agents pulled back
 def _hosts(monkeypatch, loads, cap=6):
     from aetheris import placement
@@ -344,36 +316,6 @@ def test_a_pulled_back_agent_waits_for_headroom_on_its_own_host(monkeypatch):
 
 
 # ---------------------------------------------------------------- under pace: spare work
-def test_spare_work_restores_archived_projects_with_open_items(monkeypatch):
-    reset()
-    db.ex("DELETE FROM workers")
-    ws = []
-    for i, (p, by) in enumerate((("todo", "rule"), ("mine", "owner"), ("clean", "rule"))):
-        db.ex("INSERT INTO workers(id, project, cwd, status, created) VALUES(?,?,?,?,?)", f"w{i}", p, f"/tmp/{p}",
-              "idle", NOW)
-        ws.append(FakeW(f"w{i}", p))
-    db.kv_set("project_state", {p: {"state": "done", "by": by, "ts": NOW - 3600 * (i + 1)}
-                                for i, (p, by) in enumerate((("todo", "rule"), ("mine", "owner"), ("clean", "rule")))})
-    monkeypatch.setattr(proactive, "tell_archived", lambda *a, **k: True)
-
-    async def items(w):
-        return ["HANDOFF.md:3:- [ ] wire the export"] if w.project == "todo" else []
-    started = []
-
-    async def start_next(w_, latest, key, a, manager, sessions, why, prompt=None):
-        started.append((key, prompt))
-        return True, ""
-    monkeypatch.setattr(runstate, "start_next", start_next)
-    a = proactive.Audit()
-    out = asyncio.run(runstate.spare_work(FakeManager(ws), a, now=NOW, slots=2, items_fn=items))
-    assert out == ["todo"] and "wire the export" in started[0][1]
-    ps = db.kv_get("project_state")
-    assert ps["todo"]["state"] == "active" and ps["mine"]["state"] == "done" and ps["clean"]["state"] == "done"
-    # nothing is looked at again within a day
-    assert asyncio.run(runstate.spare_work(FakeManager(ws), proactive.Audit(), now=NOW + 600, slots=2,
-                                           items_fn=items)) == []
-
-
 def test_govern_spawns_spare_work_only_with_budget_margin(monkeypatch):
     reset()
     config.C["runstate"]["spare_work"] = True      # off by default (12-28: only the owner restores archives)
@@ -393,55 +335,6 @@ def test_govern_spawns_spare_work_only_with_budget_margin(monkeypatch):
     assert asyncio.run(runstate.govern(FakeManager([]), proactive.Audit(), now=NOW)) == ["x"] and calls == [2]
     monkeypatch.setattr(governor, "state", lambda now=None: {"known": True, "used": 59.0, "budget": 60.0})
     assert asyncio.run(runstate.govern(FakeManager([]), proactive.Audit(), now=NOW)) == []
-
-
-def test_spare_work_never_restarts_excluded_projects(monkeypatch):
-    """Scrapped / given-up / kept-closed projects (config list), owner archives (app, now or earlier) and projects a
-    memory note calls scrapped are never restored, even with open items."""
-    reset()
-    db.ex("DELETE FROM workers")
-    db.ex("DELETE FROM memories")
-    db.ex("DELETE FROM audit")
-    names = ["listed", "noted", "ownerold", "closedtest", "ok"]
-    ws = []
-    for i, p in enumerate(names):
-        db.ex("INSERT INTO workers(id, project, cwd, status, created) VALUES(?,?,?,?,?)", f"w{i}", p, f"/tmp/{p}",
-              "idle", NOW)
-        ws.append(FakeW(f"w{i}", p))
-    db.kv_set("project_state", {p: {"state": "done", "by": "brain", "ts": NOW - 60 * (i + 1)}
-                                for i, p in enumerate(names)})
-    config.C["runstate"]["never_restart"] = ["Listed"]
-    db.ex("INSERT INTO memories(kind, text, active, created) VALUES('note', 'Owner 12-23: SCRAPPED the noted "
-          "project. Do not restart it.', 1, 0)")
-    db.ex("INSERT INTO memories(kind, text, active, created) VALUES('pref', 'keep closedtest CLOSED, testing only for now', 1, 0)")
-    db.ex("INSERT INTO memories(kind, text, active, created) VALUES('note', 'ok is going well', 1, 0)")
-    db.audit("aetheris", "project_mark", "ownerold: done by app ")
-    monkeypatch.setattr(proactive, "tell_archived", lambda *a, **k: True)
-
-    async def items(w):
-        return ["PLAN.md:1:- [ ] more"]
-    started = []
-
-    async def start_next(w_, latest, key, a, manager, sessions, why, prompt=None):
-        started.append(key)
-        return True, ""
-    monkeypatch.setattr(runstate, "start_next", start_next)
-    out = asyncio.run(runstate.spare_work(FakeManager(ws), proactive.Audit(), now=NOW, slots=5, items_fn=items))
-    assert out == ["ok"] and started == ["ok"]
-    assert runstate.never_restart("listed") and runstate.never_restart("noted").startswith("memory")
-    assert runstate.never_restart("ownerold") and runstate.never_restart("closedtest")
-    assert runstate.never_restart("ok") is None
-    # the governor's revival of archived-unfinished projects honours the same guard
-    runstate.note_restore("noted", "x", revive=True)
-    monkeypatch.setattr(runstate, "budget_state", lambda now=None: ("under", "w"))
-
-    async def room(manager):
-        return True, ""
-    monkeypatch.setattr(runstate, "compute_state", room)
-    monkeypatch.setattr(runstate, "budget_margin_ok", lambda now=None: False)
-    started.clear()
-    assert asyncio.run(runstate.govern(FakeManager(ws), proactive.Audit(), now=NOW)) == [] and started == []
-    config.C["runstate"]["never_restart"] = []
 
 
 def test_open_items_ignore_report_prose_and_ledgers():

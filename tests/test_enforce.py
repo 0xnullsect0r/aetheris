@@ -293,3 +293,14 @@ def test_a_message_to_an_agent_is_not_relabelled_or_stripped():
     assert enforce.strip_name(f"{owner}'s call: ship it").startswith(f"{owner}'s call")
     assert enforce.strip_name(f"{owner}, the build is done") == "The build is done"
     assert enforce.with_context("the build is done", ["proj"]) == "About proj: the build is done"
+
+
+def test_fast_workers_actions_are_never_forced_into_the_background():
+    """Live 12-28: after 3 slow calls every workers call became a background job and the turn ended, so a sweep of
+    ~40 projects never finished. Quick workers actions keep the foreground window."""
+    from aetheris import enforce
+    with enforce.turn("main", True):
+        for _ in range(10):
+            assert enforce.fg_window("workers", {"action": "mark"}) > 0
+            assert enforce.fg_window("workers", {"action": "send"}) > 0
+        assert enforce.fg_window("ssh", {}) > 0

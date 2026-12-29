@@ -19,6 +19,7 @@ CLEAN = {"repo": "git", "head": "abc fix", "head_ts": str(int(NOW) - 3600), "dir
 
 
 def reset():
+    config.C.setdefault("runstate", {})["kinds"] = {"proj": "one-time"}   # these cover the one-time done flow
     config.C["limbo"] = {"enabled": True, "idle_minutes": 20, "resume_cap": 3, "window_hours": 6,
                          "cooldown_minutes": 30, "head_max_age_days": 0, "exempt_projects": [], "live_urls": {}}
     db.kv_set(limbo.KV, {})
@@ -115,7 +116,7 @@ def test_owner_only_items_are_bundled_and_the_agent_continues(monkeypatch):
     db.kv_set(runstate.KV_OWNER, {})
     out, marks, sent, q, a = run_handle("Built and tested.\nOWNER-ONLY: approve the store listing", monkeypatch,
                                         row={"id": "w1"})
-    assert out == "watching" and not q and not marks and "Don't wait" in sent[0]
+    assert out == "resumed" and not q and not marks and "Don't wait" in sent[0]     # re-tasked, never idle
     assert "approve the store listing" in db.kv_get(runstate.KV_OWNER)["proj"]["items"]
 
 

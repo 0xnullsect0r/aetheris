@@ -370,6 +370,14 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
         # archive_approvals (who, when, their words). Raises approvals.NotApproved otherwise, whoever asks.
         appr = approvals.consume(key)
         note = (note + f" (approved by {appr['approved_by']}: {appr['text'][:120]})").strip()
+    prev_state = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state")
+    if state == "active" and prev_state == "done" and runstate.enabled() \
+            and by in ("brain", "rule", "system", "archive", "aetheris") and not _owner_turn():
+        # the owner's rule (12-28): an archived project is restored only when the owner asks (their own message,
+        # their app action, a guest they let in): never by the loop, an audit or the brain on its own
+        db.audit("aetheris", "restore_refused", f"{key}: by {by} {note[:200]}")
+        raise approvals.RestoreRefused(f"{key} is archived: only {config.OWNER} restores an archived project (ask "
+                                       "them, or act on their own message)")
     if state == "paused" and runstate.enabled():
         # no resting state (the owner's rule, 12-27): nothing parks a project; its agent keeps running
         state, note = "active", f"pause by {by} refused (agents keep running): {note}"
@@ -400,6 +408,12 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
             dn[key] = time.time()
             db.kv_set("done_notices", dn)
     return key
+
+
+def _owner_turn() -> bool:
+    from . import enforce
+    st = enforce.current()
+    return bool(st and st.owner)
 
 
 def tell_archived(key: str, note: str, by: str) -> bool:

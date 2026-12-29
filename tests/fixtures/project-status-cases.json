@@ -1,0 +1,333 @@
+{
+  "about": "Shared cases for a project's one status tag. apps/web/lib/project-status.ts and apps/android core/ProjectStatus.kt must both pass every case (kind and label exactly; detail as given when present).",
+  "cases": [
+    {
+      "name": "archived flag",
+      "in": {
+        "archived": true,
+        "worker": {
+          "state": "running"
+        }
+      },
+      "kind": "archived",
+      "label": "archived",
+      "detail": "Done, and archived with your approval."
+    },
+    {
+      "name": "archived run state without the archived flag is an alert",
+      "in": {
+        "worker": {
+          "state": "suspended"
+        },
+        "run": {
+          "state": "archived",
+          "reason": "done and archived",
+          "at": 1
+        }
+      },
+      "kind": "alert",
+      "label": "alert · not archived",
+      "detail": "The brain counts it done and archived, but it isn't archived (approved) here: approve the archive or give it a next step."
+    },
+    {
+      "name": "archived run state with a turn in flight is working",
+      "in": {
+        "worker": {
+          "state": "running"
+        },
+        "run": {
+          "state": "archived",
+          "reason": "done and archived",
+          "at": 1
+        }
+      },
+      "kind": "working",
+      "label": "working"
+    },
+    {
+      "name": "archived flag with an archived run state",
+      "in": {
+        "archived": true,
+        "worker": {
+          "state": "stopped"
+        },
+        "run": {
+          "state": "archived",
+          "reason": "done and archived",
+          "at": 1
+        }
+      },
+      "kind": "archived",
+      "label": "archived"
+    },
+    {
+      "name": "paused wins over running worker",
+      "in": {
+        "paused": true,
+        "worker": {
+          "state": "running"
+        },
+        "run": {
+          "state": "running",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "blocked",
+      "label": "blocked · paused",
+      "detail": "You paused this project."
+    },
+    {
+      "name": "budget",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "budget",
+          "reason": "Weekly budget at pace.",
+          "at": 1
+        }
+      },
+      "kind": "blocked",
+      "label": "blocked · budget",
+      "detail": "Weekly budget at pace."
+    },
+    {
+      "name": "compute",
+      "in": {
+        "run": {
+          "state": "compute",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "blocked",
+      "label": "blocked · no compute",
+      "detail": "Blocked: no compute."
+    },
+    {
+      "name": "held",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "held",
+          "reason": "Emergency hold.",
+          "at": 1
+        }
+      },
+      "kind": "blocked",
+      "label": "blocked · on hold"
+    },
+    {
+      "name": "turn in flight",
+      "in": {
+        "worker": {
+          "state": "running",
+          "activity": "`Bash` pnpm test"
+        },
+        "run": {
+          "state": "running",
+          "reason": "x",
+          "at": 1
+        }
+      },
+      "kind": "working",
+      "label": "working",
+      "detail": "Bash pnpm test"
+    },
+    {
+      "name": "running worker without run state",
+      "in": {
+        "worker": {
+          "state": "running"
+        }
+      },
+      "kind": "working",
+      "label": "working",
+      "detail": "A turn is in flight."
+    },
+    {
+      "name": "working with a question",
+      "in": {
+        "pending_questions": 1,
+        "worker": {
+          "state": "running"
+        }
+      },
+      "kind": "working",
+      "label": "working",
+      "detail": "A turn is in flight. 1 open question for you."
+    },
+    {
+      "name": "between turns idle",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "running",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "between",
+      "label": "between turns",
+      "detail": "Between turns; the next one starts soon."
+    },
+    {
+      "name": "between turns background",
+      "in": {
+        "worker": {
+          "state": "background",
+          "background": {
+            "jobs": 1,
+            "waiting_on": [
+              "cargo test"
+            ]
+          }
+        },
+        "run": {
+          "state": "running",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "between",
+      "label": "between turns",
+      "detail": "Between turns, waiting on cargo test."
+    },
+    {
+      "name": "between turns with a question",
+      "in": {
+        "pending_questions": 2,
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "running",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "blocked",
+      "label": "blocked · your answer",
+      "detail": "Waiting for your answer: 2 open questions for you."
+    },
+    {
+      "name": "starting",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "starting",
+          "reason": "Sent the next step.",
+          "at": 1
+        }
+      },
+      "kind": "restarting",
+      "label": "restarting",
+      "detail": "Sent the next step."
+    },
+    {
+      "name": "exited while running",
+      "in": {
+        "worker": {
+          "state": "exited"
+        },
+        "run": {
+          "state": "running",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "restarting",
+      "label": "restarting"
+    },
+    {
+      "name": "violation",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "violation",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "alert",
+      "label": "alert · not running"
+    },
+    {
+      "name": "suspended is an alert",
+      "in": {
+        "worker": {
+          "state": "suspended"
+        },
+        "run": {
+          "state": "running",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "alert",
+      "label": "alert · suspended"
+    },
+    {
+      "name": "idle without run state is an alert",
+      "in": {
+        "worker": {
+          "state": "idle"
+        }
+      },
+      "kind": "alert",
+      "label": "alert · idle"
+    },
+    {
+      "name": "waiting without run state is an alert",
+      "in": {
+        "worker": {
+          "state": "background"
+        }
+      },
+      "kind": "alert",
+      "label": "alert · waiting"
+    },
+    {
+      "name": "no worker no run",
+      "in": {},
+      "kind": "alert",
+      "label": "alert · no worker"
+    },
+    {
+      "name": "unknown run state ignored",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "sleeping",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "alert",
+      "label": "alert · idle"
+    },
+    {
+      "name": "question without run state",
+      "in": {
+        "pending_questions": 1,
+        "worker": {
+          "state": "idle"
+        }
+      },
+      "kind": "blocked",
+      "label": "blocked · your answer"
+    }
+  ]
+}

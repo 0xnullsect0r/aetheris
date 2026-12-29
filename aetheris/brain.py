@@ -223,7 +223,12 @@ TOOLS = [
         "task incl. plan path, deliverable, cheapest check and a 'Time budget: N min' line; thread_id null = the "
         "project's own thread) | send (project = the project the message is for, worker_id = its agent or null; a "
         "worker_id of another project is refused; text; a new task gets its own 'Time budget: N min' line) | list | stop "
-        "(worker_id; resumable later) | approve_done (project, text = the final status: archive a project ONLY in "
+        "(worker_id; resumable later) | view (EXACTLY what the owner's app list shows: per project its one status "
+        "tag, RED alerts first with their count; use this, never raw process states, to judge projects) | sweep "
+        "(text = a JSON list of {project, action: archive|send|kind|leave, "
+        "text}: all applied in parallel in ONE call, one verified line per project back: use it for any sweep over "
+        "many projects) | kind (project, text = one-time|product|watcher|standing: one-time jobs verified done are "
+        "archived, products always get a next task) | approve_done (project, text = the final status: archive a project ONLY in "
         f"the turn where {OWNER}'s own message says yes to 'Do you approve this as done?'; mark done is refused "
         "without that approval) | projects (git repos on the worker host with last commit) | audit (run the proactive "
         "audit now: projects without a running worker, crashed/stopped workers, hosts, open promises; resumes "
@@ -265,7 +270,7 @@ TOOLS = [
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list", "only",
-                                                             "approve_done",
+                                                             "approve_done", "sweep", "kind", "view",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
                                                              "budget", "focus", "resume_policy",
@@ -584,6 +589,12 @@ def _g_workers(i):
         return "rename_project", {"project": i.get("project") or "", "title": i.get("text") or ""}
     if a == "approve_done":
         return "approve_done", {"project": i.get("project") or "", "status": i.get("text") or ""}
+    if a == "sweep":
+        return "sweep", {"table": i.get("text") or ""}
+    if a == "view":
+        return "app_view", {}
+    if a == "kind":
+        return "project_kind", {"project": i.get("project") or "", "kind": (i.get("text") or "").strip().lower()}
     if a == "mark":
         st = (i.get("text") or "").strip()
         m = re.match(r"(?i)paused\s+until\s+(.+)$", st)
@@ -1733,6 +1744,64 @@ class Brain:
         out = jobs.adopt(name, f"{name} {json.dumps(inp or {})[:200]}", task, key, after=after)
         return out
 
+    async def _send_and_verify(self, w, text: str, key: str) -> None:
+        from .workers import Archived
+        try:
+            await w.send(text)   # shown in the project's app thread as Aetheris's message
+            ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
+        except Archived as e:
+            ok, detail = False, str(e)
+        except Exception as e:
+            ok, detail = False, f"{type(e).__name__}: {e}"
+        db.audit("aetheris", "send_verified" if ok else "send_failed", f"{w.id} ({w.project}): {detail}"[:400])
+        if not ok and self.bot is not None and hasattr(self.bot, "report_to_main"):
+            await self.bot.report_to_main(f"(system) the message to {w.id} ({w.project}) did not start it: {detail}. "
+                                          "Check and resend.", "normal")
+
+    async def _sweep(self, table: str, key: str) -> str:
+        """workers action=sweep: a decisions table applied in parallel; every row verified by reading the state back
+        (archive: the project is archived; send: the agent got the message and runs; kind: stored). -> one line
+        per project."""
+        from . import verdict as _verdict
+        try:
+            rows = json.loads(table) if isinstance(table, str) else table
+            assert isinstance(rows, list)
+        except Exception:
+            return 'ERROR: text must be a JSON list like [{"project": "x", "action": "archive", "text": "..."}]'
+        base = {"cwd": None, "worker_id": None, "thread_id": None, "host": None}
+
+        async def one(r: dict) -> str:
+            name = str(r.get("project") or "")
+            pk = _verdict.resolve(name)
+            act = str(r.get("action") or "leave").lower()
+            if pk is None:
+                return f"{name}: ERROR no such project (or ambiguous)"
+            try:
+                if act == "archive":
+                    out = await self._tool("workers", {**base, "action": "approve_done", "project": pk,
+                                                       "text": r.get("text") or ""}, key)
+                    ok = ((db.kv_get("project_state", {}) or {}).get(pk) or {}).get("state") == "done"
+                elif act == "send":
+                    wid = send_target(pk)
+                    before = db.one("SELECT COUNT(*) n FROM audit WHERE action IN ('worker_send', 'send_queued') "
+                                    "AND detail LIKE ?", f"{wid}%")["n"]
+                    out = await self._tool("workers", {**base, "action": "send", "project": pk,
+                                                       "text": r.get("text") or ""}, key)
+                    after = db.one("SELECT COUNT(*) n FROM audit WHERE action IN ('worker_send', 'send_queued') "
+                                   "AND detail LIKE ?", f"{wid}%")["n"]
+                    ok = out.startswith("sent to") and after > before
+                elif act == "kind":
+                    out = f"{_verdict.set_kind(pk, str(r.get('text') or '').strip().lower())} kind set"
+                    ok = _verdict.kind_of(pk) == str(r.get("text") or "").strip().lower()
+                else:
+                    return f"{pk}: left as it is"
+            except Exception as e:
+                return f"{pk}: ERROR {type(e).__name__}: {e}"[:300]
+            return f"{pk}: {'OK' if ok else 'NOT VERIFIED'} {act}: {' '.join(str(out).split())[:220]}"
+        res = await asyncio.gather(*(one(r) for r in rows if isinstance(r, dict)))
+        n_ok = sum(1 for x in res if ": OK " in x)
+        return f"sweep: {n_ok}/{len(res)} verified\n" + "\n".join(res)
+
     def _tool_turn_key(self, key: str) -> str:
         """The running turn a tool call belongs to: the background lane's or voice's side turn when only that one
         runs for key (their tool calls carry main's key)."""
@@ -1783,6 +1852,12 @@ class Brain:
                 pc = {}
             sessions = pc.get("sessions") if pc.get("ok") else None
             out = "\n".join(manager.view(sessions, limit=40)) or "(no open workers)"
+            from . import verdict as _verdict
+            runs = db.kv_get("project_run", {}) or {}
+            if runs:
+                out += "\n\nrun state per project (what the app shows; the loop's view, not the raw process):\n" + \
+                    "\n".join(f"{k} [{_verdict.kind_of(k)}]: {v.get('state')} - {(v.get('reason') or '')[:90]}"
+                              for k, v in sorted(runs.items()) if v.get("state") != "archived")
             out += ("\n(live state checked on the worker host just now: running = turn in flight, idle = process up "
                     "between turns, suspended = no process, resumes on the next message, orphaned = still running "
                     "but cut off by a restart, its output is lost; the proactive loop resumes it)" if sessions is not None
@@ -1829,6 +1904,9 @@ class Brain:
             return await control.command(inp.get("text") or "status", manager, "aetheris")
         if name == "send_to_worker":
             proj = (inp.get("project") or "").strip()
+            if proj:
+                from . import verdict as _verdict
+                proj = _verdict.resolve(proj) or proj      # "Blue Moon" -> blue-moon (live 12-28: a send failed)
             wid = (inp.get("worker_id") or "").strip() or (send_target(proj) if proj else "")
             w = manager.get(wid) if wid else None
             if not w:
@@ -1850,13 +1928,16 @@ class Brain:
                 return (f"queued for {w.id} (not sent now): {why}. It is sent when an agent slot frees up or at the "
                         f"next day; if {OWNER} asked for it, use workers action=budget text=override with the project "
                         "and send again.")
-            try:
-                await w.send(inp["text"])   # shown in the project's app thread as Aetheris's message
-            except Archived as e:
-                return (f"ERROR: not sent: {e}. Only {config.OWNER} restores an archived project (or you, when "
-                        f"{config.OWNER} asks: projects state=active).")
-            ok, detail = await manager.verify_started(w, proactive.VERIFY_S)
-            return f"sent to {w.id}; verified: {detail}" if ok else f"ERROR: sent to {w.id} but it is NOT running: {detail}"
+            from .workers import is_archived
+            if is_archived(w.project):
+                return (f"ERROR: not sent: {w.project} is archived. Only {config.OWNER} restores an archived project "
+                        f"(or you, when {config.OWNER} asks: projects state=active).")
+            # the send (which may wait for a start wave) and its verification run in the background: the call
+            # returns at once (live 12-28: 60-75 s per send, so a sweep never finished); a failure is reported back
+            asyncio.get_running_loop().create_task(self._send_and_verify(w, inp["text"], key))
+            db.audit("aetheris", "send_queued", f"{w.id} ({w.project}): {inp['text'][:200]}")
+            return (f"sent to {w.id} ({w.project}): queued now; it starts within the start wave and is verified in "
+                    "the background (a failure comes back to you)")
         if name == "start_planner":
             on = {"host_name": inp["host"]} if inp.get("host") else {}
             return await self.bot.open_worker("planner", inp["project"], inp["cwd"], inp["brief"], None, **on)
@@ -2031,11 +2112,15 @@ class Brain:
             was = ((db.kv_get("project_state", {}) or {}).get(_th.canonical(inp["project"])) or {}).get("state")
             if inp["state"] == "active" and was == "paused":
                 return await self.bot.resume_project(inp["project"])
-            from .approvals import NotApproved
+            from .approvals import NotApproved, RestoreRefused
+            from . import verdict as _verdict
+            inp = {**inp, "project": _verdict.resolve(inp["project"]) or inp["project"]}
             try:
                 pkey = proactive.mark_project(inp["project"], inp["state"], by="brain")
             except NotApproved as e:
                 return f"ERROR: not archived: {e}"
+            except RestoreRefused as e:
+                return f"ERROR: not restored: {e}"
             out = f"{pkey} marked {inp['state']}"
             if inp["state"] == "done":
                 from . import threads
@@ -2044,8 +2129,25 @@ class Brain:
                 if t:
                     out += "; thread archived to " + await self.bot.archive_project_thread(t, "project done", delete=False)
             return out
+        if name == "app_view":
+            from . import app_api, appview
+            red, lines = appview.view(app_api.thread_list())
+            return f"RED alerts: {red} (the owner sees the same tags in the app)\n" + "\n".join(lines)
+        if name == "project_kind":
+            from . import verdict as _verdict
+            pk = _verdict.resolve(inp["project"]) or inp["project"]
+            try:
+                return f"{_verdict.set_kind(pk, inp['kind'])} is a {inp['kind']} project"
+            except ValueError as e:
+                return f"ERROR: {e}"
+        if name == "sweep":
+            return await self._sweep(inp.get("table") or "", key)
         if name == "approve_done":
-            from . import approvals
+            from . import approvals, verdict as _verdict
+            inp = {**inp, "project": _verdict.resolve(inp["project"]) or inp["project"]}
+            if ((db.kv_get("project_state", {}) or {}).get(_verdict.threads.canonical(inp["project"])) or {}).get(
+                    "state") == "done":
+                return f"{inp['project']} is already archived (nothing to do)"   # idempotent: a retried call is safe
             how = f"{config.OWNER}'s approval"
             try:
                 try:

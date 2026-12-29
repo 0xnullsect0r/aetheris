@@ -30,6 +30,10 @@ class NotApproved(PermissionError):
     """Archiving refused: no recorded approval from the owner for this project."""
 
 
+class RestoreRefused(PermissionError):
+    """Restoring an archived project refused: only the owner restores one (their message, their app action)."""
+
+
 VERIFY_PROMPT = (
     "({name}) Your DONE covers your task, not necessarily the whole project. Before anything is archived, verify the "
     "ENTIRE project now: every item of HANDOFF / PLAN / TODO / LOOSE-ENDS closed; releases published where the "
@@ -247,6 +251,27 @@ async def approve_delegated(project: str, status: str = "", now: float | None = 
         raise NotApproved(f"{key}'s checklist has gaps: {'; '.join(gaps)}")
     return record(key, f"{config.NAME} (delegated by {config.OWNER}, memory #{g['id']})",
                   f"Delegation: {g['text']}", status or final_status(key, raw, check))
+
+
+def standing_one_time() -> str | None:
+    """The owner's standing instruction to archive verified one-time jobs: config runstate.one_time_standing_archive
+    (their words) or a live delegation grant. -> the instruction text, or None."""
+    t = config.get("runstate.one_time_standing_archive")
+    if t:
+        return t if isinstance(t, str) else "archive one-time jobs once verified done"
+    g = delegation()
+    return g["text"] if g else None
+
+
+def record_standing(project: str, status: str = "") -> int:
+    from . import verdict
+    key = threads.canonical(project)
+    if verdict.kind_of(key) != "one-time":
+        raise NotApproved(f"{key} isn't a one-time job: the standing instruction covers only those")
+    t = standing_one_time()
+    if not t:
+        raise NotApproved(f"no standing instruction from {config.OWNER} to archive verified one-time jobs")
+    return record(key, f"{config.OWNER} (standing instruction)", f"Standing instruction: {t}", status)
 
 
 def request(project: str, status: str, sig: str, bot=None) -> bool:
