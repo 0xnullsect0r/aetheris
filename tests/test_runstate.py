@@ -409,3 +409,11 @@ def test_quick_review_resolves_reviewing_within_a_minute(monkeypatch):
     m = types.SimpleNamespace(get=lambda wid: w if wid == "wq1" else types.SimpleNamespace(id=wid, busy=False))
     assert asyncio.run(runstate.quick_review(m, handle=handle)) == ["rp"] and seen == ["rp"]
     assert runstate.run_of("rp")["state"] == "reviewing"     # no brain verdict: never awaiting approval
+
+
+def test_a_rule_statement_is_not_an_open_item():
+    """Live 12-29: "archives the owner did approve still need their own word" (how the gate works) came back as an open
+    item. Only "still need to <do>" is a to-do."""
+    assert runstate.open_items("", "Archives the owner did approve still need their own word.") == []
+    assert runstate.open_items("", "Shipped. I still need to update the docs.") != []
+    assert runstate.open_items("", "Shipped. Still have to tag the release.") != []
