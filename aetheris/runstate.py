@@ -593,6 +593,13 @@ async def quick_review(manager, now: float | None = None, handle=None) -> list[s
             qe = (db.kv_get(approvals.KV_REVIEW_Q, {}) or {}).get(key) or {}
             if qe and now - float(qe.get("at") or 0) < approvals.review_cap_s():
                 continue          # its review is queued and within the cap: the brain is on it
+            if qe and not approvals.verdict_of(key, qe.get("sig")):
+                # past the cap with no verdict: queued again (never falls through to awaiting approval)
+                approvals.queue_review(key, qe.get("sig") or "", qe.get("report") or r["last_result"] or "",
+                                       qe.get("evidence") or "", None, now)
+                db.audit("aetheris", "review_requeued", key)
+                done.append(key)
+                continue
         if not (st in ("reviewing", "violation") or (st == "starting" and now - at > 120)):
             continue
         w = manager.get_or_load(r["id"]) if hasattr(manager, "get_or_load") else manager.get(r["id"])

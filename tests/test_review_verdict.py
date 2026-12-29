@@ -88,3 +88,18 @@ def test_archived_without_the_owners_approval_says_so():
           "(standing instruction)',1,'standing')")
     assert approvals.archive_kind("x") == "done" and approvals.archive_kind("y") == "unapproved"
     assert approvals.archive_kind("z") == "later"
+
+
+def test_a_review_past_its_cap_is_queued_again():
+    reset()
+    db.ex("DELETE FROM workers")
+    db.ex("INSERT INTO workers(id, project, cwd, status, created, last_result) VALUES('wr','rq','/tmp/rq','idle',1,"
+          "'DONE: x')")
+    t0 = time.time()
+    db.kv_set(runstate.KV_RUN, {"rq": {"state": "reviewing", "at": t0 - 3600}})
+    db.kv_set(approvals.KV_REVIEW_Q, {"rq": {"at": t0 - 3600, "sig": "s1", "n": 1, "report": "DONE: x"}})
+    import types
+    m = types.SimpleNamespace(get=lambda wid: types.SimpleNamespace(id=wid, busy=False))
+    assert asyncio.run(runstate.quick_review(m, now=t0)) == ["rq"]
+    q = (db.kv_get(approvals.KV_REVIEW_Q) or {})["rq"]
+    assert q["n"] == 2 and t0 - q["at"] < 5
