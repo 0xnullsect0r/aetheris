@@ -417,3 +417,10 @@ def test_a_rule_statement_is_not_an_open_item():
     assert runstate.open_items("", "Archives the owner did approve still need their own word.") == []
     assert runstate.open_items("", "Shipped. I still need to update the docs.") != []
     assert runstate.open_items("", "Shipped. Still have to tag the release.") != []
+
+
+def test_describing_a_not_done_verdict_is_not_an_open_item():
+    """Live 12-29: "each project ends in awaiting approval (done) or working (not done)" came back as an open
+    item. Only "not done yet" / "not yet done" are."""
+    assert runstate.open_items("", "Each project ends in awaiting approval (done) or working (not done).") == []
+    assert runstate.open_items("", "The migration is not done yet.") != []
