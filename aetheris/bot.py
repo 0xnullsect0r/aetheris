@@ -1600,12 +1600,15 @@ class AetherisBot(discord.Client, Sink):
 
     # ---------- worker events -> the main conversation ----------
     async def report_to_main(self, event: str, urgency: str = "normal", qid: str | None = None,
-                             options: list[str] | None = None, queued_already: bool = False) -> str:
+                             options: list[str] | None = None, queued_already: bool = False,
+                             internal: bool = False) -> str:
         """Queue a worker/system event as INPUT to the main conversation. Nothing is pushed to the owner here:
         the main context (the one the owner talks to) reads the batch, checks whatever it wants, and its reply
         is the ONE DM. While the owner is unavailable ('queue'), events wait in the outbox for the main context's
         welcome-back brief. Returns the route."""
-        route = av.route(urgency)
+        # internal: work for the brain itself (a review it must decide), never held for the owner's availability
+        # (live 12-29: 26 reviews went to the welcome-back outbox while the owner slept, so nothing was reviewed)
+        route = "dm" if internal else av.route(urgency)
         db.audit(NAME.lower(), f"event:{route}", event[:500])
         if route == "queue":
             if not queued_already:

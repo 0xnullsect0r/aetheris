@@ -249,3 +249,17 @@ def test_redeliver_after_30_minutes_then_stop_at_cap():
     with patched(*p):
         drive(b, b.remind_questions())  # not again right away
     assert len(owner.sent) == 1
+
+
+def test_an_internal_review_is_never_held_for_the_owners_availability(monkeypatch):
+    """Live 12-29: 26 queued reviews went to the welcome-back outbox while the owner was away, so the brain never
+    reviewed them. A review is the brain's own work: it runs whatever the owner's availability says."""
+    db.ex("DELETE FROM outbox")
+    w, owner, th = worker(), Owner(), Thread(900)
+    b, p = setup_bot(w, {900: th}, owner)
+    away = [(bot_mod.av, "route", lambda u, a=None: "queue")]
+    with patched(*p, *away):
+        drive(b, b.report_to_main("(system: review x) decide it", "normal", internal=True))
+        drive(b, b.report_to_main("a worker milestone", "normal"))
+    assert len(MAIN_PROMPTS) == 1 and "review x" in MAIN_PROMPTS[0]
+    assert db.one("SELECT COUNT(*) n FROM outbox")["n"] == 1        # only the ordinary event waits for the owner

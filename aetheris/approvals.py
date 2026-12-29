@@ -374,8 +374,8 @@ def queue_review(project: str, sig: str, report: str, evidence: str, bot=None, n
     if bot is not None and hasattr(bot, "report_to_main"):
         import asyncio
         try:
-            asyncio.get_running_loop().create_task(bot.report_to_main(text, "normal"))
-        except RuntimeError:
+            asyncio.get_running_loop().create_task(bot.report_to_main(text, "normal", internal=True))
+        except (RuntimeError, TypeError):
             pass
     return True
 
