@@ -180,8 +180,8 @@ OPEN_FILES = ("HANDOFF.md", "PLAN.md", "LOOSE-ENDS.md", "TODO.md")   # not ledge
 OPEN_CMD = ("cd {q} 2>/dev/null || exit 0; for f in " + " ".join(OPEN_FILES) + "; do [ -f \"$f\" ] && "
             "grep -nE '^\\s*[-*] \\[ \\]|^\\s*(TODO|NEXT|OPEN)\\b|^\\s*[-*] TODO\\b' \"$f\" 2>/dev/null "
             "| head -5 | sed \"s|^|$f:|\"; done")
-_FOLLOW_RX = re.compile(r"[^.\n]*\b(still (?:need|to do|have to)|remaining:|todo\b|not (?:yet )?done|pending:|"
-                        r"next step:|follow[- ]up:|open items?:)[^.\n]*", re.I)
+_FOLLOW_RX = re.compile(r"[^.\n]*\b(still (?:need|to do|have to)(?! ?ed\b)\b|remaining:|todo\b|not (?:yet )?done\b|"
+                        r"pending:|next step:|follow[- ]up:|open items?:)[^.\n]*", re.I)
 
 
 def open_items(file_lines: str, result: str) -> list[str]:

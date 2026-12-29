@@ -379,3 +379,9 @@ def test_the_loop_never_restores_an_archived_project_by_default(monkeypatch):
     runstate.note_restore("old", "x", revive=True)
     assert asyncio.run(runstate.govern(FakeManager([]), proactive.Audit(), now=NOW)) == []
     assert "old" in db.kv_get(runstate.KV_RESTORE)
+
+
+def test_a_status_sentence_with_still_needed_is_not_an_open_item():
+    """Live 12-28: "the watcher is still needed" (a reason to keep it, not a to-do) came back as an open item."""
+    assert runstate.open_items("", "The order isn't delivered yet, so the watcher is still needed.") == []
+    assert runstate.open_items("", "Shipped. I still need to update the docs.") != []
