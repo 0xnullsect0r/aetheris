@@ -1,9 +1,9 @@
 [Unit]
-Description=Reindex Aetheris's long-term memory every 30 minutes
+Description=Reindex Aetheris's long-term memory every 2 hours
 
 [Timer]
 OnBootSec=3min
-OnUnitInactiveSec=30min
+OnUnitInactiveSec=2h
 Persistent=true
 
 [Install]

@@ -5,7 +5,10 @@ The step-by-step guide is [setup.md](setup.md); upgrades and rollback are in [up
 ## Single machine
 
 See the quick start in the README. The systemd user unit is `deploy/aetheris.service` (it runs
-`~/aetheris/.venv/bin/aetheris`); `deploy/aetheris-recall.timer` reindexes long-term memory every 15 minutes.
+`~/aetheris/.venv/bin/aetheris`); `deploy/aetheris-recall.timer` reindexes long-term memory every 2 hours. It runs at idle I/O priority, which
+only takes effect with the `bfq` I/O scheduler: on the brain host set it (`echo bfq | sudo tee
+/sys/block/<disk>/queue/scheduler`, plus a udev rule to keep it). Under `mq-deadline` the reindex saturated the
+disk and every database call on the event loop stalled 1-9 s.
 
 ```bash
 .venv/bin/aetheris-recall setup     # download the embedding model once (~400 MB)
