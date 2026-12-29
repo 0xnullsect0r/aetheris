@@ -487,6 +487,8 @@ mirror:                            # continuous copy of the worker host's work o
                                    # worker host loses minutes of work at most. Runs ON THE WORKER HOST:
                                    # deploy/aetheris-mirror.timer -> python -m aetheris.mirror run (every 2 min)
   enabled: false
+  remote_ionice: true              # the receiving rsync runs at idle I/O class (needs bfq there) and nice 19
+  bwlimit_kbps: 30000              # KB/s cap per copy: the standby is often the brain's host (0 = no cap)
   dest: ""                         # ssh target that receives the copy (e.g. aetheris@192.0.2.40)
   dest_alt: []                     # other addresses of the same host (e.g. its tailscale name), used when dest
                                    # stops answering mid-pass

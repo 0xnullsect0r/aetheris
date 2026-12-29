@@ -322,7 +322,8 @@ DEFAULTS: dict = {
     # Continuous copy of the worker host's sessions, repos and state onto a standby host (python -m aetheris.mirror,
     # run on the worker host by deploy/aetheris-mirror.timer). dest: ssh target; dest_root: prefix on the
     # destination ("" = same absolute paths). Repos over full_repo_max_mb are copied as work in progress only.
-    "mirror": {"enabled": False, "dest": "", "dest_root": "", "host_id": "",
+    "mirror": {"enabled": False, "dest": "", "dest_root": "", "host_id": "", "remote_ionice": True,
+               "bwlimit_kbps": 30000,
                "state_paths": ["~/.claude", "~/.claude.json", "~/.config/gh", "~/.gitconfig", "~/.config/git",
                                "~/.ssh"],
                # OAuth logins with rotating refresh tokens: two hosts sharing one would log each other out (give

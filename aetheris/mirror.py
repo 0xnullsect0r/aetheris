@@ -156,6 +156,15 @@ def _rsync_once(src: str, dst: str, extra: list[str] | None, timeout: int | None
     max_mb = cfg("max_file_mb")
     if max_mb:
         argv.insert(1, f"--max-size={int(max_mb)}m")
+    # the destination is the brain's host: the copy must never starve the brain's own disk (live 12-29: the mirror
+    # pass pushed I/O pressure to ~29 % on the standby/brain host, every database call on the brain's event loop
+    # stalled 5-15 s, and two deploys were rolled back on /health). Idle I/O class and low CPU priority on the
+    # receiving side (honoured with the bfq scheduler) and a bandwidth cap.
+    if cfg("remote_ionice", True):
+        argv.insert(1, "--rsync-path=ionice -c3 nice -n19 rsync")
+    bw = cfg("bwlimit_kbps", 30000)
+    if bw:
+        argv.insert(1, f"--bwlimit={int(bw)}")
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
