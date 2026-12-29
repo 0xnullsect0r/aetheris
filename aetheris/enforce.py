@@ -39,7 +39,7 @@ ALWAYS_BACKGROUND = frozenset({"web"})
 # workers actions that return in about a second (the send itself starts in the background): exempt from the
 # per-turn slow-call count, so a turn can archive/mark/send/view many projects in the foreground
 FAST_WORKER_ACTIONS = frozenset({"send", "mark", "approve_done", "kind", "view", "list", "sweep", "projects",
-                                 "answer"})
+                                 "answer", "review_verdict"})
 
 
 class TurnState:

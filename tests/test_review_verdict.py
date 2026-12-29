@@ -103,3 +103,24 @@ def test_a_review_past_its_cap_is_queued_again():
     assert asyncio.run(runstate.quick_review(m, now=t0)) == ["rq"]
     q = (db.kv_get(approvals.KV_REVIEW_Q) or {})["rq"]
     assert q["n"] == 2 and t0 - q["at"] < 5
+
+
+def test_a_verdict_recorded_after_the_result_counts_and_jobs_may_record_it():
+    reset()
+    import contextvars
+    with enforce.turn("main", False, ""):
+        ctx = contextvars.copy_context()
+    ctx.run(approvals.record_verdict, "jb", "done", EV)          # a background job started in a brain turn
+    v = approvals.verdict_of("jb", sig="other-sig", since=time.time() - 60)
+    assert v and v["verdict"] == "done"
+
+
+def test_the_brain_may_restore_an_archive_the_owner_never_approved():
+    reset()
+    db.ex("DELETE FROM archive_approvals")
+    db.kv_set("project_state", {"un": {"state": "done", "by": "rule"}, "ok": {"state": "done", "by": "owner"}})
+    db.ex("INSERT INTO archive_approvals(project, approved_by, approved_at, text) VALUES('ok','owner',1,'yes')")
+    proactive.mark_project("un", "active", "restore: never approved", by="brain")
+    assert db.kv_get("project_state")["un"]["state"] == "active"
+    with pytest.raises(approvals.RestoreRefused):
+        proactive.mark_project("ok", "active", "restore", by="brain")

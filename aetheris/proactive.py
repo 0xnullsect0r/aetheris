@@ -382,7 +382,10 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
         note = (note + f" (approved by {appr['approved_by']}: {appr['text'][:120]})").strip()
     prev_state = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state")
     if state == "active" and prev_state == "done" and runstate.enabled() \
-            and by in ("brain", "rule", "system", "archive", "aetheris") and not _owner_asked_restore(key):
+            and by in ("brain", "rule", "system", "archive", "aetheris") and not _owner_asked_restore(key) \
+            and not (by == "brain" and approvals.archive_kind(key) == "unapproved"):
+        # (an archive the owner never approved - the old rule, a delegation, a standing instruction - the brain may
+        # undo: 12-29 08:45)
         # the owner's rule (12-28): an archived project is restored only when the owner asks (their own message,
         # their app action, a guest they let in): never by the loop, an audit or the brain on its own
         db.audit("aetheris", "restore_refused", f"{key}: by {by} {note[:200]}")

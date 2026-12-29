@@ -321,7 +321,7 @@ def record_verdict(project: str, verdict: str, evidence: str, sig: str = "") -> 
     the loop, limbo and appview never are one); verdict done|not_done; evidence required (MIN_EVIDENCE chars):
     what was checked (repo, deliverables, CI, live checks) and, for done, any items only the owner can do."""
     from . import enforce
-    if enforce.current() is None:
+    if enforce._TURN.get() is None:    # a brain turn, or a background job it started (the job outlives the turn)
         raise VerdictRefused("only the brain records a review verdict (workers action=review_verdict)")
     if verdict not in ("done", "not_done"):
         raise VerdictRefused("verdict must be done or not_done")
@@ -339,10 +339,16 @@ def record_verdict(project: str, verdict: str, evidence: str, sig: str = "") -> 
     return v[key]
 
 
-def verdict_of(project: str, sig: str | None = None) -> dict | None:
-    """The brain's recorded verdict for the project (for this agent result when sig is given)."""
+def verdict_of(project: str, sig: str | None = None, since: float | None = None) -> dict | None:
+    """The brain's recorded verdict for the project: for this agent result (sig), or recorded after `since` (the
+    agent's last activity: a verdict newer than the result it judged counts even if the record's signature moved,
+    live 12-29: verdicts sent in a burst were re-queued and had to be re-sent)."""
     v = (db.kv_get(KV_VERDICTS, {}) or {}).get(threads.canonical(project))
-    if not v or (sig is not None and v.get("sig") and v["sig"] != sig):
+    if not v:
+        return None
+    if since is not None and float(v.get("at") or 0) >= since:
+        return v
+    if sig is not None and v.get("sig") and v["sig"] != sig:
         return None
     return v
 

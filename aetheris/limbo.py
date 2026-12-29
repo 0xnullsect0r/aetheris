@@ -735,7 +735,11 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     def reviewing(items: str = "", check: dict | None = None) -> str:
         """The owner's rule (12-29 07:06): only the brain's review verdict makes "awaiting approval". Here the
         project goes to Reviewing and the brain gets the review (approvals.queue_review), once per result."""
-        v = approvals.verdict_of(key, sig)
+        try:
+            since = float(latest["last_activity"] or 0) or None
+        except (KeyError, IndexError, TypeError):
+            since = None
+        v = approvals.verdict_of(key, sig, since)
         if v and v["verdict"] == "done":
             return remember("awaiting_approval")
         if v and v["verdict"] == "not_done":
