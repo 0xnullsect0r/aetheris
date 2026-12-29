@@ -416,8 +416,9 @@ def _owner_turn() -> bool:
     return bool(st and st.owner)
 
 
-RESTORE_RX = re.compile(r"\b(restore|reopen|re-open|unarchive|resume|continue|keep (?:working|going)|work on|pick up|"
-                        r"bring back|start (?:it )?again)\b", re.I)
+RESTORE_RX = re.compile(r"\b(restore|reopen|re-open|reactivate|re-activate|activate|unarchive|resume|continue|"
+                        r"keep (?:working|going)|work on|pick up|bring back|start (?:it )?again|figure it out|do it)\b",
+                        re.I)
 
 
 def _owner_asked_restore(key: str) -> bool:
@@ -1166,8 +1167,8 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
             if outcome in ("verifying", "awaiting_approval", "watching", "sent_gap"):
                 explained[key] = {"verifying": "its DONE is being checked: the whole-project verification was sent",
                                   "awaiting_approval": "awaiting the owner's approval as done",
-                                  "watching": "watching: blocked on the owner or something external, its agent "
-                                              "does the rest",
+                                  "watching": "watching: its agent has nothing left (or only owner-only items); "
+                                              "it resumes on new work",
                                   "sent_gap": "watching: its DONE was sent back with the open gaps"}[outcome]
             continue
         looks_done = bool(DONE_RX.search(res))

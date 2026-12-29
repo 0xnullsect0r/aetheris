@@ -723,13 +723,28 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         st_.setdefault(key, {})["done_sig"] = sig
         _save(st_)
         return outcome
+    def watching() -> str:
+        st_ = _state()
+        st_.setdefault(key, {}).update(outcome="watching", done_sig=sig, at=now)
+        _save(st_)
+        return "watching"
+    recent = [t for t in e.get("resumes", []) if now - t < float(cfg("window_hours") or 6) * 3600]
+    if choice in ("archive", "owner_continue") and pkind != "one-time" and (e.get("retasked") or recent):
+        # it already got a next task for its last DONE and answered DONE again (nothing left, or only owner-only
+        # items): a watcher now, until something new arrives (a message, an answer, a changed state). Re-sending
+        # "next step" to an agent with nothing to do was a pointless loop (live 12-28: 16 agents "restarting" all
+        # evening)
+        return watching()
     if choice == "archive" and pkind == "product":
-        # an ongoing product is never done: its DONE closes a task, and the agent gets the next one
+        # an ongoing product is never done: its DONE closes a task, and the agent gets the next one, once
         msg = await runstate.next_step(w, raw)
         ok = await proactive._resume(w, "product: task done, next task", a, manager, prompt=msg, sessions=sessions,
                                      next_step=True)
         if ok:
             note(key, "resumed", now, resumed=True)
+            st_ = _state()
+            st_.setdefault(key, {})["retasked"] = True
+            _save(st_)
         return "resumed" if ok else "held"
     if choice == "archive" and pkind in ("standing", "watcher"):
         # a standing job runs on its timer (runstate.scheduled); a watcher's DONE gets its next look at once
@@ -773,6 +788,9 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         db.audit("aetheris", "limbo_owner_continue", f"{key}: {items[:300]}")
         if ok:
             note(key, "owner_continue", now, resumed=True)
+            st_ = _state()
+            st_.setdefault(key, {})["retasked"] = True
+            _save(st_)
         return "resumed" if ok else "held"
     if choice == "ci_resume":
         msg = (f"({config.NAME}) Audit: you reported done but the latest CI run is still going "
@@ -782,6 +800,9 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
                                      next_step=True)
         note(key, "resumed" if ok else "held", now, resumed=ok)
         return "resumed" if ok else "held"
+    st_ = _state()
+    if (st_.get(key) or {}).pop("retasked", None):
+        _save(st_)        # unfinished work again: a later DONE gets a next task again
     if kind == "done":
         msg = fix_message(reasons, evidence, verdict == "inconclusive")
     else:

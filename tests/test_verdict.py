@@ -135,3 +135,64 @@ def test_a_product_left_awaiting_approval_by_an_older_build_is_re_tasked(monkeyp
     out = asyncio.run(limbo.handle(W("prod"), {"last_result": "DONE: v3", "id": "w1"}, "prod", proactive.Audit(),
                                    None, None, NOW))
     assert out == "resumed" and sent == ["next task"]
+
+
+def _product(monkeypatch, result, prev=None):
+    config.C.setdefault("runstate", {}).update(kinds={})
+    db.kv_set(limbo.KV, {"prod": prev} if prev else {})
+    sent = []
+
+    async def verify(cwd, key, result_, now, host=None):
+        return "pass", [], "ok"
+
+    async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
+        sent.append(prompt)
+        return True
+
+    async def next_step(w, result):
+        return "next task"
+    monkeypatch.setattr(limbo, "verify", verify)
+    monkeypatch.setattr(proactive, "_resume", resume)
+    monkeypatch.setattr(runstate, "next_step", next_step)
+    out = asyncio.run(limbo.handle(W("prod"), {"last_result": result, "id": "w1"}, "prod", proactive.Audit(),
+                                   None, None, NOW))
+    return out, sent
+
+
+def test_replay_a_product_that_answers_done_again_becomes_a_watcher_not_a_loop(monkeypatch):
+    """Live 12-28 20:34: 16 products read "restarting" for hours: each answered "DONE: nothing to do" or only
+    OWNER-ONLY items, and every tick sent "next step" again. Now: one next task per DONE; a second DONE with
+    nothing left makes it a watcher (legal, not red) until new work arrives."""
+    out, sent = _product(monkeypatch, "DONE: v2.1 shipped, CI green")
+    assert out == "resumed" and sent == ["next task"]
+    st = db.kv_get(limbo.KV)["prod"]
+    out, sent = _product(monkeypatch, "DONE: nothing to do; the next step was my own sentence", prev=st)
+    assert out == "watching" and sent == []
+    out, sent = _product(monkeypatch, "Built it.\nOWNER-ONLY: sign the release in Play Console", prev=st)
+    assert out == "watching" and sent == []
+    out, sent = _product(monkeypatch, "Working on the parser, next step: tests", prev=st)
+    assert out == "resumed"                                        # real work again: the watcher flag clears
+    assert "retasked" not in db.kv_get(limbo.KV)["prod"]
+
+
+def test_replay_a_stale_restarting_tag_resolves(monkeypatch):
+    from aetheris import app_api, appview, runstate as rs
+    db.kv_set(rs.KV_RUN, {"prod": {"state": "starting", "reason": "next step sent this tick", "at": time.time() - 900}})
+    db.kv_set(limbo.KV, {"prod": {"outcome": "watching"}})
+    assert app_api._run("prod", "active", None)["state"] == "watching"
+    s = appview.status({"worker": {"state": "idle"}, "run": app_api._run("prod", "active", None)})
+    assert s["label"] == "watching" and not s["alert"]
+    db.kv_set(limbo.KV, {"prod": {"outcome": "resumed"}})
+    assert app_api._run("prod", "active", None)["state"] == "violation"          # idle with no decision: red
+    db.kv_set(rs.KV_RUN, {"prod": {"state": "starting", "reason": "x", "at": time.time() - 30}})
+    assert app_api._run("prod", "active", None)["state"] == "starting"           # fresh: still restarting
+
+
+def test_the_owner_reactivating_a_project_through_the_brain_is_allowed():
+    config.C.setdefault("runstate", {})["enabled"] = True
+    db.ex("DELETE FROM archive_approvals")
+    approvals.record("ctb", "owner", "archive it")
+    proactive.mark_project("ctb", "done", by="owner")
+    with enforce.turn("main", True, "reactivate ctb and figure out the Bitstamp question"):
+        proactive.mark_project("ctb", "active", "the owner reactivated it", by="brain")
+    assert db.kv_get("project_state")["ctb"]["state"] == "active"

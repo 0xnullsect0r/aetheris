@@ -8,6 +8,7 @@ awaiting approval, scheduled nor archived is an alert (red) - a bug the loop mus
 from __future__ import annotations
 
 TONE = {"working": "ok", "between": "info", "restarting": "info", "awaiting": "info", "scheduled": "info",
+        "watching": "info",
         "blocked": "warn", "archived": "muted", "alert": "danger"}
 BLOCKERS = {"paused": "paused", "held": "on hold", "compute": "no compute", "budget": "budget"}
 
@@ -53,6 +54,9 @@ def status(t: dict) -> dict:
     if rs == "approval":
         return _make("awaiting", "awaiting approval",
                      say(reason or "Verified done: waiting for your 'Do you approve this as done?'"))
+    if rs == "watching":
+        return _make("watching", "watching", say(reason.split(":", 1)[-1].strip() if reason else
+                                                 "Nothing left for now; its agent resumes on new work."))
     if rs == "scheduled":
         return _make("scheduled", reason.split(",")[0] if reason.startswith("scheduled") else "scheduled",
                      say(reason or "A timer-driven job: it runs on its schedule."))

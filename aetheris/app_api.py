@@ -241,7 +241,23 @@ def _run(p: str, st: str, w) -> dict | None:
         # "alert · not archived"); the loop publishes its real state on the next tick
         return {"state": "violation", "reason": "restored, not archived: the loop starts its agent",
                 "at": r.get("at") or 0}
+    if r and r.get("state") == "starting" and time.time() - float(r.get("at") or 0) > STARTING_TTL_S:
+        # "restarting" is only true right after the send: past STARTING_TTL_S with no turn in flight the agent
+        # has answered (live 12-28: 16 agents read "restarting" for hours). Its real state: what the loop decided
+        # for its last result, else not running (red) until the next tick gives it work
+        from . import limbo
+        out = ((db.kv_get(limbo.KV, {}) or {}).get(threads.canonical(p)) or {}).get("outcome")
+        if out == "watching":
+            return {"state": "watching", "reason": "watching: nothing left for now; it resumes on new work",
+                    "at": r.get("at")}
+        if out == "awaiting_approval":
+            return {"state": "approval", "reason": "awaiting the owner's approval as done", "at": r.get("at")}
+        return {"state": "violation", "reason": "its turn ended; the loop gives it work on the next tick",
+                "at": r.get("at")}
     return dict(r) if r else None
+
+
+STARTING_TTL_S = 120
 
 
 def thread_list() -> list[dict]:
