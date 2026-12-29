@@ -23,6 +23,14 @@ def _make(kind: str, label: str, detail: str) -> dict:
 def status(t: dict) -> dict:
     """{kind, label, detail, tone, alert} of one project thread object (archived, paused, pending_questions,
     worker {state, activity, background}, run {state, reason})."""
+    b = t.get("status")
+    if isinstance(b, dict) and isinstance(b.get("kind"), str) and isinstance(b.get("label"), str) and \
+            isinstance(b.get("detail"), str):
+        # a status computed upstream wins (the app's rule: "the backend status wins"); an unknown kind keeps its
+        # label and reads as an alert when it says so
+        kind = b["kind"] if b["kind"] in TONE else ("alert" if b.get("alert") else "between")
+        return {"kind": kind, "label": b["label"], "detail": b["detail"], "tone": TONE[kind],
+                "alert": bool(b.get("alert")) or kind == "alert"}
     run = t.get("run") if isinstance(t.get("run"), dict) else None
     rs = (run or {}).get("state")
     reason = (run or {}).get("reason") or ""

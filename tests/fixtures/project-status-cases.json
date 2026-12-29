@@ -1,5 +1,5 @@
 {
-  "about": "Shared cases for a project's one status tag. apps/web/lib/project-status.ts and apps/android core/ProjectStatus.kt must both pass every case (kind and label exactly; detail as given when present).",
+  "about": "Shared cases for a project's one status tag. apps/web/lib/project-status.ts and apps/android core/ProjectStatus.kt must both pass every case (kind and label exactly; detail as given when present). Cases with a `status` input check that the backend's own status (newer backends, aetheris/appview.py) wins over the local rules.",
   "cases": [
     {
       "name": "archived flag",
@@ -328,6 +328,113 @@
       },
       "kind": "blocked",
       "label": "blocked · your answer"
+    },
+    {
+      "name": "awaiting approval run state",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "run": {
+          "state": "approval",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "awaiting",
+      "label": "awaiting approval",
+      "detail": "Verified done: waiting for your 'Do you approve this as done?'"
+    },
+    {
+      "name": "awaiting approval is blocked while paused",
+      "in": {
+        "paused": true,
+        "run": {
+          "state": "approval",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "blocked",
+      "label": "blocked · paused"
+    },
+    {
+      "name": "scheduled run state",
+      "in": {
+        "worker": {
+          "state": "stopped"
+        },
+        "run": {
+          "state": "scheduled",
+          "reason": "scheduled daily 09:00, next in 3 h",
+          "at": 1
+        }
+      },
+      "kind": "scheduled",
+      "label": "scheduled daily 09:00",
+      "detail": "scheduled daily 09:00, next in 3 h"
+    },
+    {
+      "name": "scheduled without a reason",
+      "in": {
+        "run": {
+          "state": "scheduled",
+          "reason": "",
+          "at": 1
+        }
+      },
+      "kind": "scheduled",
+      "label": "scheduled",
+      "detail": "A timer-driven job: it runs on its schedule."
+    },
+    {
+      "name": "the backend status wins",
+      "in": {
+        "worker": {
+          "state": "idle"
+        },
+        "status": {
+          "kind": "awaiting",
+          "label": "awaiting approval",
+          "detail": "Verified done.",
+          "tone": "info",
+          "alert": false
+        }
+      },
+      "kind": "awaiting",
+      "label": "awaiting approval",
+      "detail": "Verified done."
+    },
+    {
+      "name": "a backend kind this client doesn't know keeps its label; alert reads as alert",
+      "in": {
+        "worker": {
+          "state": "running"
+        },
+        "status": {
+          "kind": "later",
+          "label": "alert · odd",
+          "detail": "Something new.",
+          "tone": "danger",
+          "alert": true
+        }
+      },
+      "kind": "alert",
+      "label": "alert · odd",
+      "detail": "Something new."
+    },
+    {
+      "name": "a malformed backend status falls back to the local rules",
+      "in": {
+        "worker": {
+          "state": "running"
+        },
+        "status": {
+          "kind": "working"
+        }
+      },
+      "kind": "working",
+      "label": "working"
     }
   ]
 }
