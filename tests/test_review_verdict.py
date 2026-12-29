@@ -124,3 +124,45 @@ def test_the_brain_may_restore_an_archive_the_owner_never_approved():
     assert db.kv_get("project_state")["un"]["state"] == "active"
     with pytest.raises(approvals.RestoreRefused):
         proactive.mark_project("ok", "active", "restore", by="brain")
+
+
+def test_a_burst_of_verdicts_lands_every_project_in_awaiting_approval_or_working(monkeypatch):
+    """Live 12-29: verdicts recorded for ~14 projects, yet they stayed in reviewing: the loop's "same result"
+    shortcut returned reviewing before reading the verdict. A burst of verdicts, then one loop pass: each project
+    ends awaiting approval (done) or working (not done: its gap sent)."""
+    from aetheris import limbo
+    reset()
+    db.kv_set(limbo.KV, {})
+    monkeypatch.setattr(approvals, "request", lambda *a, **k: True)
+    projects = [f"b{i}" for i in range(12)]
+
+    async def verify(cwd, key, result, now, host=None):
+        return "pass", [], "clean, pushed, CI green"
+    monkeypatch.setattr(limbo, "verify", verify)
+    sent = []
+
+    async def resume(w, why, a, manager, prompt=None, sessions=None, **kw):
+        sent.append(w.project)
+        return True
+    monkeypatch.setattr(proactive, "_resume", resume)
+
+    class W:
+        def __init__(self, p):
+            self.id, self.project, self.cwd, self.last_activity = "w" + p, p, "/tmp/" + p, 1.0
+
+    def tick():
+        out = {}
+        for p in projects:
+            row = {"id": "w" + p, "last_result": "DONE: shipped, CI green", "last_activity": 1.0}
+            out[p] = asyncio.run(limbo.handle(W(p), row, p, proactive.Audit(), None, None, time.time()))
+        return out
+    assert set(tick().values()) == {"reviewing"}                      # all queued for the brain
+    with enforce.turn("main", False, ""):
+        for i, p in enumerate(projects):                                # the burst, in one turn
+            approvals.record_verdict(p, "done" if i % 2 == 0 else "not_done", EV)
+    out = tick()
+    for i, p in enumerate(projects):
+        assert out[p] == ("awaiting_approval" if i % 2 == 0 else "sent_gap"), (p, out[p])
+    for i, p in enumerate(projects):
+        runstate.publish(p, "approval" if i % 2 == 0 else "starting", "x")
+        assert runstate.run_of(p)["state"] == ("approval" if i % 2 == 0 else "starting")

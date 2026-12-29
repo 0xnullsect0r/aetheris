@@ -720,10 +720,11 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     from . import verdict as _verdict
     pkind = _verdict.kind_of(key)
     if choice in ("archive", "owner_continue") and e.get("done_sig") == sig and \
-            e.get("outcome") in ("awaiting_approval", "scheduled", "reviewing"):
-        # the same finished/blocked result as last time: it was already handled (the owner asked to approve, the
-        # agent watching its blocker, or sent back with the gap). Never poked again for the same result (live
-        # 12-27: finished agents showed "restarting" all day); a new result, a message or an answer restarts it
+            e.get("outcome") in ("awaiting_approval", "scheduled"):
+        # the same finished/blocked result as last time: it was already handled. Never poked again for the same
+        # result (live 12-27: finished agents showed "restarting" all day). "reviewing" is NOT short-cut: the
+        # brain's verdict may have arrived since (live 12-29: 14 projects stayed in reviewing for up to an hour
+        # after their verdicts were recorded, because this returned "reviewing" before reading the verdict)
         return e["outcome"]
 
     def remember(outcome: str) -> str:

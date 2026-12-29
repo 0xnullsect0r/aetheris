@@ -2165,8 +2165,16 @@ class Brain:
             return f"{pk}: not done; the gap went to its agent (working)"
         if name == "app_view":
             from . import app_api, appview
-            red, lines = appview.view(app_api.thread_list())
-            return f"RED alerts: {red} (the owner sees the same tags in the app)\n" + "\n".join(lines)
+            tl = app_api.thread_list()
+            red, lines = appview.view(tl)
+            unapproved = sorted(t["project"] for t in tl if t.get("kind") == "project" and
+                                t.get("archive") == "unapproved")
+            out = f"RED alerts: {red} (the owner sees the same tags in the app)\n" + "\n".join(
+                x for x in lines if "no approval on record" not in x)
+            if unapproved:
+                out += (f"\n\nArchived WITHOUT {OWNER}'s approval ({len(unapproved)}; restore with workers "
+                        f"action=mark text=active, or ask {OWNER} to approve): " + ", ".join(unapproved))
+            return out
         if name == "project_kind":
             from . import verdict as _verdict
             pk = _verdict.resolve(inp["project"]) or inp["project"]
