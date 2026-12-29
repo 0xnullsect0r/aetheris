@@ -55,7 +55,10 @@ def test_the_loop_never_restores_an_archived_project():
         with pytest.raises(approvals.RestoreRefused):
             proactive.mark_project("gk", "active", "restore", by=by)
     assert db.kv_get("project_state")["gk"]["state"] == "done"
-    with enforce.turn("main", True, "restore gk please"):          # the owner asked: allowed
+    with enforce.turn("main", True, "Claude trader is done, why is it still here?"):   # an owner turn, not asking
+        with pytest.raises(approvals.RestoreRefused):
+            proactive.mark_project("gk", "active", "restore", by="brain")
+    with enforce.turn("main", True, "restore gk please"):          # the owner asked for this one: allowed
         proactive.mark_project("gk", "active", "the owner asked", by="brain")
     assert db.kv_get("project_state")["gk"]["state"] == "active"
 

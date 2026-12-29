@@ -372,7 +372,7 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
         note = (note + f" (approved by {appr['approved_by']}: {appr['text'][:120]})").strip()
     prev_state = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state")
     if state == "active" and prev_state == "done" and runstate.enabled() \
-            and by in ("brain", "rule", "system", "archive", "aetheris") and not _owner_turn():
+            and by in ("brain", "rule", "system", "archive", "aetheris") and not _owner_asked_restore(key):
         # the owner's rule (12-28): an archived project is restored only when the owner asks (their own message,
         # their app action, a guest they let in): never by the loop, an audit or the brain on its own
         db.audit("aetheris", "restore_refused", f"{key}: by {by} {note[:200]}")
@@ -414,6 +414,26 @@ def _owner_turn() -> bool:
     from . import enforce
     st = enforce.current()
     return bool(st and st.owner)
+
+
+RESTORE_RX = re.compile(r"\b(restore|reopen|re-open|unarchive|resume|continue|keep (?:working|going)|work on|pick up|"
+                        r"bring back|start (?:it )?again)\b", re.I)
+
+
+def _owner_asked_restore(key: str) -> bool:
+    """A live owner turn whose message asks to restore THIS project: a clause naming it with a restore word
+    (live 12-28 17:49: in an owner turn about other things the brain reopened a project the owner called done)."""
+    from . import enforce
+    from .approvals import _clauses, _norm
+    st = enforce.current()
+    if not (st and st.owner and st.text):
+        return False
+    names = {_norm(key), _norm(threads.title(key))} - {""}
+    for c in _clauses(st.text):
+        nc = _norm(c)
+        if any(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", nc) for n in names) and RESTORE_RX.search(c):
+            return True
+    return False
 
 
 def tell_archived(key: str, note: str, by: str) -> bool:
