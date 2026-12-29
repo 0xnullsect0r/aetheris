@@ -408,4 +408,4 @@ def test_quick_review_resolves_reviewing_within_a_minute(monkeypatch):
         return "awaiting_approval"
     m = types.SimpleNamespace(get=lambda wid: w if wid == "wq1" else types.SimpleNamespace(id=wid, busy=False))
     assert asyncio.run(runstate.quick_review(m, handle=handle)) == ["rp"] and seen == ["rp"]
-    assert runstate.run_of("rp")["state"] == "approval"
+    assert runstate.run_of("rp")["state"] == "reviewing"     # no brain verdict: never awaiting approval

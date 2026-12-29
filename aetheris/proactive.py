@@ -1191,11 +1191,9 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 limbo.note(key, "unhandled", now)
                 outcome = f"unhandled ({type(e).__name__})"
             limbo_seen[key] = outcome
-            if outcome in ("awaiting_approval", "waiting_owner", "sent_gap", "scheduled"):
-                items = ((db.kv_get(limbo.KV, {}) or {}).get(key) or {}).get("items") or ""
-                explained[key] = {"awaiting_approval": "awaiting the owner's approval" + (
-                                      f": only these are left: {items[:300]}" if items else " as done"),
-                                  "waiting_owner": "awaiting the owner's approval: only these are left: " + items[:300],
+            if outcome in ("awaiting_approval", "reviewing", "sent_gap", "scheduled"):
+                explained[key] = {"awaiting_approval": "awaiting the owner's approval (review verdict done)",
+                                  "reviewing": "reviewing: Aetheris is reviewing it",
                                   "sent_gap": "its DONE was sent back with the open gaps; it is working on them",
                                   "scheduled": "scheduled: a timer-driven job, it runs on its timer"}[outcome]
             continue
@@ -1415,9 +1413,9 @@ def disposition(key: str, now: float, latest=None) -> str | None:
         return "next step sent"
     if e.get("outcome") == "held" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "next step held (another agent active in the repo, or the usage budget)"
-    if e.get("outcome") in ("awaiting_approval", "waiting_owner", "sent_gap"):
-        return {"awaiting_approval": "finished and verified: awaiting the owner's approval",
-                "waiting_owner": "waiting on the owner's own items",
+    if e.get("outcome") in ("awaiting_approval", "reviewing", "sent_gap"):
+        return {"awaiting_approval": "reviewed done: awaiting the owner's approval",
+                "reviewing": "reviewing: its review is queued for the brain",
                 "sent_gap": "sent back with the open gaps of its DONE"}[e["outcome"]]
     if e.get("outcome") == "ci_wait" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "waiting for its CI run to finish"

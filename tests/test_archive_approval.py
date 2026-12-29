@@ -143,7 +143,7 @@ def test_a_verified_done_goes_to_the_owner_a_gap_goes_back_to_the_agent_nothing_
     that specific gap. Neither archives."""
     reset()
     out, sent, asks = _limbo("DONE: shipped v2, pushed, CI green", monkeypatch)
-    assert out == "awaiting_approval" and sent == [] and asks == ["proj"]
+    assert out == "reviewing" and sent == [] and "proj" in (db.kv_get(approvals.KV_REVIEW_Q) or {})
     assert (db.kv_get("project_state") or {}).get("proj", {}).get("state") != "done"
     reset()
     out, sent, asks = _limbo("DONE: shipped v2. Still need to update the README.", monkeypatch)
@@ -239,9 +239,9 @@ def test_the_same_done_result_is_handled_once_not_poked_every_tick(monkeypatch):
     assert runstate.classify({"refused": "waiting on you: sign the release"})[0] == "owner"
     assert runstate.classify({"refused": "awaiting the owner's approval as done"})[0] == "approval"
     out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # verified: the owner is asked
-    assert out == "awaiting_approval" and asks == ["proj"]
-    out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # same result: asked once, no poke
-    assert out == "awaiting_approval" and sent == [] and asks == []
+    assert out == "reviewing"
+    out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # same result: no poke
+    assert out == "reviewing" and sent == []
 
 
 def test_approval_intent_without_the_literal_words():

@@ -38,7 +38,7 @@ from . import config, db, threads
 log = logging.getLogger("aetheris.runstate")
 
 STATES = ("running", "starting", "archived", "paused", "held", "compute", "budget", "violation")
-VALID_IDLE = frozenset({"archived", "held", "starting", "approval", "scheduled", "owner"})
+VALID_IDLE = frozenset({"archived", "held", "starting", "approval", "scheduled", "reviewing"})
 KV_RUN = "project_run"              # key -> {"state", "reason", "at"}
 KV_VIOL = "runstate_violations"     # key -> {"first", "ticks"}
 KV_RESTORE = "archive_restore"      # key -> {"trigger", "at", "revive": bool}
@@ -64,6 +64,7 @@ _STARTING_RX = re.compile(r"answer goes to its agent|answer to its question was 
 _SCHEDULED_RX = re.compile(r"^scheduled\b", re.I)
 _WAIT_OWNER_RX = re.compile(r"^waiting on you:", re.I)
 _GAP_RX = re.compile(r"^its DONE was sent back with the open gaps", re.I)
+_REVIEW_RX = re.compile(r"^reviewing\b", re.I)
 _APPROVAL_RX = re.compile(r"awaiting the owner's approval|its DONE is being checked", re.I)
 _OWNER_RX = re.compile(r"\b(focus mode|paused by the owner|archived)\b", re.I)
 
@@ -104,6 +105,8 @@ def classify(p: dict) -> tuple[str, str]:
         return "starting", why        # sent back with its gaps: it is working on them
     if _SCHEDULED_RX.search(why):
         return "scheduled", why       # a timer-driven job whose timer is active: it runs on its schedule
+    if _REVIEW_RX.search(why):
+        return "reviewing", why
     if _APPROVAL_RX.search(why):
         # finished and verified (or its whole-project check is out): the owner decides; not poked every tick
         return "approval", why
@@ -354,6 +357,15 @@ async def deliver_detached(manager) -> list[str]:
 def publish(key: str, state: str, reason: str, now: float | None = None) -> bool:
     """Record the project's run state; emit a run_state app event when it changed. -> changed."""
     now = now or time.time()
+    if state == "approval":
+        from . import approvals
+        v = approvals.verdict_of(key)
+        if not v or v.get("verdict") != "done":
+            # the one guard (12-29 07:06): "awaiting approval" only over the brain's recorded review verdict
+            db.audit("aetheris", "approval_refused", f"{key}: no review verdict ({reason[:120]})")
+            state, reason = "reviewing", "Aetheris is reviewing it (no review verdict yet)"
+        else:
+            reason = "awaiting the owner's approval: " + v["evidence"][:300]
     runs = db.kv_get(KV_RUN, {}) or {}
     old = runs.get(key) or {}
     if old.get("state") == state and old.get("reason") == reason:
@@ -576,6 +588,11 @@ async def quick_review(manager, now: float | None = None, handle=None) -> list[s
             continue
         run = runs.get(key) or {}
         st, at = run.get("state"), float(run.get("at") or 0)
+        if st == "reviewing":
+            from . import approvals
+            qe = (db.kv_get(approvals.KV_REVIEW_Q, {}) or {}).get(key) or {}
+            if qe and now - float(qe.get("at") or 0) < approvals.review_cap_s():
+                continue          # its review is queued and within the cap: the brain is on it
         if not (st in ("reviewing", "violation") or (st == "starting" and now - at > 120)):
             continue
         w = manager.get_or_load(r["id"]) if hasattr(manager, "get_or_load") else manager.get(r["id"])
@@ -588,16 +605,51 @@ async def quick_review(manager, now: float | None = None, handle=None) -> list[s
             log.exception("quick review of %s failed", key)
             continue
         state = {"awaiting_approval": "approval", "resumed": "starting", "sent_gap": "starting",
-                 "archived": "archived", "scheduled": "scheduled"}.get(out)
+                 "archived": "archived", "scheduled": "scheduled", "reviewing": "reviewing"}.get(out)
         if state:
             reason = {"approval": "awaiting the owner's approval as done", "starting": "next step sent",
-                      "archived": "done and archived (approved)", "scheduled": "scheduled"}[state]
+                      "archived": "done and archived (approved)", "scheduled": "scheduled",
+                      "reviewing": "reviewing: Aetheris is reviewing it"}[state]
             publish(key, state, reason, time.time())
         db.audit("aetheris", "quick_review", f"{key}: {out}")
     return done
 
 
+def migrate_unreviewed(now: float | None = None) -> list[str]:
+    """Once (kv flag): every project in "awaiting approval" without a recorded brain review verdict goes back to
+    Reviewing with a review queued (the owner's rule, 12-29 07:06). -> the projects moved."""
+    from . import approvals, limbo
+    if db.kv_get("migrated_unreviewed_v1"):
+        return []
+    now = now or time.time()
+    runs = db.kv_get(KV_RUN, {}) or {}
+    st = db.kv_get(limbo.KV, {}) or {}
+    rows = {}
+    for r in db.q("SELECT * FROM workers ORDER BY created"):
+        rows[threads.canonical(r["project"] or "")] = r
+    moved = []
+    for key, v in runs.items():
+        e = st.get(key) or {}
+        if (v.get("state") == "approval" or e.get("outcome") == "awaiting_approval") and \
+                not approvals.verdict_of(key):
+            r = rows.get(key)
+            approvals.queue_review(key, proactive_sig(r) if r is not None else "", (r["last_result"] if r else "")
+                                   or "", "moved back from awaiting approval: no review verdict on record", None, now)
+            if key in st:
+                st[key]["outcome"] = "reviewing"
+            publish(key, "reviewing", "reviewing: Aetheris is reviewing it (no review verdict on record)", now)
+            moved.append(key)
+    db.kv_set(limbo.KV, st)
+    db.kv_set("migrated_unreviewed_v1", {"at": now, "moved": moved})
+    db.audit("aetheris", "migrate_unreviewed", ", ".join(moved)[:400])
+    return moved
+
+
 async def review_loop(manager) -> None:
+    try:
+        migrate_unreviewed()
+    except Exception:
+        log.exception("migrating unreviewed approvals failed")
     while True:
         await asyncio.sleep(float(cfg("review_seconds", 60) or 60))
         try:

@@ -720,7 +720,7 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     from . import verdict as _verdict
     pkind = _verdict.kind_of(key)
     if choice in ("archive", "owner_continue") and e.get("done_sig") == sig and \
-            e.get("outcome") in ("awaiting_approval", "scheduled"):
+            e.get("outcome") in ("awaiting_approval", "scheduled", "reviewing"):
         # the same finished/blocked result as last time: it was already handled (the owner asked to approve, the
         # agent watching its blocker, or sent back with the gap). Never poked again for the same result (live
         # 12-27: finished agents showed "restarting" all day); a new result, a message or an answer restarts it
@@ -732,43 +732,39 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         st_.setdefault(key, {})["done_sig"] = sig
         _save(st_)
         return outcome
+    def reviewing(items: str = "", check: dict | None = None) -> str:
+        """The owner's rule (12-29 07:06): only the brain's review verdict makes "awaiting approval". Here the
+        project goes to Reviewing and the brain gets the review (approvals.queue_review), once per result."""
+        v = approvals.verdict_of(key, sig)
+        if v and v["verdict"] == "done":
+            return remember("awaiting_approval")
+        if v and v["verdict"] == "not_done":
+            return remember("sent_gap")       # the brain sent the gap with its verdict
+        ev = (evidence or "") + ("; checklist: " + "; ".join(("ok " if ok else "OPEN ") + c
+                                                             for c, ok in check.items()) if check else "")
+        if items:
+            ev += f"; only the owner can do: {items[:600]}"
+        approvals.queue_review(key, sig, raw, ev, bot, now)
+        st_ = _state()
+        st_.setdefault(key, {}).update(outcome="reviewing", done_sig=sig, at=now, items=items[:600])
+        _save(st_)
+        return "reviewing"
     if choice == "owner_continue":
-        # only owner-only items left, or blocked on someone/something external with nothing the agent can do:
-        # "awaiting approval" with those items in its status (the owner's rule, 12-28 21:20: no extra state),
-        # asked once; no "next step" is sent (the owner's answer or a message restarts it)
+        # only owner-only items left, or blocked on someone/something external: reviewed by the brain; if it
+        # judges it done those items are listed in "awaiting approval" (never a separate state)
         items = owner_items(raw)
         runstate.bundle_owner(key, items, now)
-        approvals.request(key, f"Only these are left (they need you or someone else): {items[:900]}", sig, bot)
-        st_ = _state()
-        st_.setdefault(key, {}).update(outcome="awaiting_approval", done_sig=sig, at=now, items=items[:600])
-        _save(st_)
-        db.audit("aetheris", "limbo_awaiting_items", f"{key}: {items[:300]}")
-        return "awaiting_approval"
+        return reviewing(items)
     if choice == "archive" and pkind == "standing":
         # a timer-driven job: it runs on its timer (runstate.scheduled); its DONE is one run's report
         return remember("scheduled")
     if choice == "archive":
-        # DONE and the repo check passed. The rest of the checklist, recorded; then "awaiting approval" (any kind
-        # but a standing job: the owner decides whether a product is done), or archived on the owner's standing
-        # instruction for one-time jobs. A gap goes back to the agent once per result. Nothing is re-sent for
-        # the same result (live 12-28: a "next step" every tick to 17 agents with nothing to do)
+        # DONE and the repo check passed. The rest of the checklist goes with the review; the brain decides. A gap
+        # the automatic checklist already found goes back to the agent once per result
         check = approvals.checklist(key, raw, evidence)
         gaps = [c for c, ok in check.items() if not ok]
-        if not gaps and pkind == "one-time" and approvals.standing_one_time():
-            try:
-                approvals.record_standing(key, approvals.final_status(key, raw, check))
-                proactive.mark_project(key, "done", "one-time job verified done (the owner's standing "
-                                       "instruction)", by="owner")
-                a.actions.append(f"archived {title}: one-time job, verified done (the owner's standing instruction)")
-                return "archived"
-            except approvals.NotApproved as e2:
-                a.info.append(f"{title}: not archived: {e2}")
         if not gaps:
-            asked = approvals.request(key, approvals.final_status(key, raw, check), sig, bot)
-            if asked:
-                a.actions.append(f"{title}: finished and verified; {config.NAME} asks {config.OWNER} to approve it "
-                                 "as done")
-            return remember("awaiting_approval")
+            return reviewing("", check)
         if e.get("done_sig") == sig and e.get("outcome") == "sent_gap":
             return "sent_gap"           # the same result already got its gaps: no repeat send
         msg = approvals.gap_message(gaps, raw)

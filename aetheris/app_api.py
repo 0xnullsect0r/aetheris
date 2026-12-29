@@ -221,11 +221,15 @@ def thread_obj(thread: str, pending: dict | None = None, index: dict | None = No
             "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": st == "paused",
             "state": st, "archived": st == "done", "pending_questions": pending.get(p, 0),
             "last": _last("project:" + p), "run": run, "project_kind": kind, "verdict": verdict,
-            "archive": ((db.kv_get("project_state", {}) or {}).get(p) or {}).get("archive", "done")
-            if st == "done" else None}
+            "archive": _archive_kind(p) if st == "done" else None}
     from . import appview
     obj["status"] = appview.status(obj)   # the ONE tag the app shows; the brain's `workers action=view` prints it
     return obj
+
+
+def _archive_kind(p: str) -> str | None:
+    from . import approvals
+    return approvals.archive_kind(p)
 
 
 def _run(p: str, st: str, w) -> dict | None:
@@ -238,6 +242,12 @@ def _run(p: str, st: str, w) -> dict | None:
     if st == "done":
         return {"state": "archived", "reason": (r or {}).get("reason") or "done and archived",
                 "at": (r or {}).get("at") or 0}
+    if r and r.get("state") == "approval":
+        from . import approvals
+        v = approvals.verdict_of(p)
+        if not v or v.get("verdict") != "done":     # never shown without the brain's review verdict
+            return {"state": "reviewing", "reason": "Aetheris is reviewing it (no review verdict yet)",
+                    "at": r.get("at")}
     if r and r.get("state") == "archived":
         # a stale "archived" from before a restore (the project isn't done): never shown as archived (the app's
         # "alert · not archived"); the loop publishes its real state on the next tick
@@ -249,10 +259,11 @@ def _run(p: str, st: str, w) -> dict | None:
         # for its last result, else not running (red) until the next tick gives it work
         from . import limbo
         e = (db.kv_get(limbo.KV, {}) or {}).get(threads.canonical(p)) or {}
-        if e.get("outcome") in ("awaiting_approval", "waiting_owner"):
-            items = e.get("items") or ""
-            return {"state": "approval", "reason": "awaiting the owner's approval" + (
-                f": only these are left: {items[:300]}" if items else " as done"), "at": r.get("at")}
+        from . import approvals
+        v = approvals.verdict_of(p)
+        if e.get("outcome") == "awaiting_approval" and v and v.get("verdict") == "done":
+            return {"state": "approval", "reason": "awaiting the owner's approval: " + v["evidence"][:300],
+                    "at": r.get("at")}
         # its turn ended and the loop hasn't decided yet: Reviewing (runstate.quick_review decides within a minute)
         return {"state": "reviewing", "reason": "its turn ended: Aetheris is reviewing it", "at": r.get("at")}
     return dict(r) if r else None

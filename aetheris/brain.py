@@ -223,7 +223,10 @@ TOOLS = [
         "task incl. plan path, deliverable, cheapest check and a 'Time budget: N min' line; thread_id null = the "
         "project's own thread) | send (project = the project the message is for, worker_id = its agent or null; a "
         "worker_id of another project is refused; text; a new task gets its own 'Time budget: N min' line) | list | stop "
-        "(worker_id; resumable later) | view (EXACTLY what the owner's app list shows: per project its one status "
+        "(worker_id; resumable later) | review_verdict (project, text = 'done: <evidence>' or 'not_done: <the "
+        "concrete gap>': YOUR verdict after inspecting a project in Reviewing (repo, deliverables, CI, live checks); "
+        "the ONLY way a project reaches awaiting approval; done evidence lists any items only the owner can do; "
+        "not_done sends the gap to its agent) | view (EXACTLY what the owner's app list shows: per project its one status "
         "tag, RED alerts first with their count; use this, never raw process states, to judge projects) | sweep "
         "(text = a JSON list of {project, action: archive|send|kind|leave, "
         "text}: all applied in parallel in ONE call, one verified line per project back: use it for any sweep over "
@@ -270,7 +273,7 @@ TOOLS = [
         "directory (created if missing). Unused fields null."),
      "strict": True, "input_schema": {"type": "object", "additionalProperties": False,
         "properties": {"action": {"type": "string", "enum": ["start_planner", "start_builder", "send", "list", "only",
-                                                             "approve_done", "sweep", "kind", "view",
+                                                             "approve_done", "sweep", "kind", "view", "review_verdict",
                                                              "stop", "projects", "audit", "mark", "answer",
                                                              "watch", "unwatch", "verify_threads", "rename",
                                                              "budget", "focus", "resume_policy",
@@ -593,6 +596,12 @@ def _g_workers(i):
         return "sweep", {"table": i.get("text") or ""}
     if a == "view":
         return "app_view", {}
+    if a == "review_verdict":
+        txt = i.get("text") or ""
+        m = re.match(r"\s*(done|not_done|not done)\b[\s:,-]*", txt, re.I)
+        return "review_verdict", {"project": i.get("project") or "",
+                                  "verdict": (m.group(1).lower().replace(" ", "_") if m else ""),
+                                  "evidence": txt[m.end():] if m else txt}
     if a == "kind":
         return "project_kind", {"project": i.get("project") or "", "kind": (i.get("text") or "").strip().lower()}
     if a == "mark":
@@ -2129,6 +2138,31 @@ class Brain:
                 if t:
                     out += "; thread archived to " + await self.bot.archive_project_thread(t, "project done", delete=False)
             return out
+        if name == "review_verdict":
+            from . import approvals, runstate as _rs, verdict as _verdict, threads as _thr
+            pk = _verdict.resolve(inp["project"]) or inp["project"]
+            row = None
+            for r in db.q("SELECT * FROM workers WHERE status NOT IN ('gone') ORDER BY created DESC"):
+                if _thr.canonical(r["project"] or "") == pk:
+                    row = r
+                    break
+            sig = _rs.proactive_sig(row) if row is not None else ""
+            try:
+                v = approvals.record_verdict(pk, inp.get("verdict") or "", inp.get("evidence") or "", sig)
+            except approvals.VerdictRefused as e:
+                return f"ERROR: {e}"
+            if v["verdict"] == "done":
+                _rs.publish(pk, "approval", "review verdict done")
+                approvals.request(pk, v["evidence"], sig or str(time.time()), self.bot)
+                return f"{pk}: awaiting approval (your verdict is recorded; {OWNER} is asked once)"
+            if row is not None:
+                w = manager.get_or_load(row["id"]) if hasattr(manager, "get_or_load") else manager.get(row["id"])
+                if w is not None:
+                    asyncio.get_running_loop().create_task(self._send_and_verify(
+                        w, f"({config.NAME}) Review of your DONE: not done yet. {v['evidence']}\nClose that, then "
+                        "reply with one line starting DONE: and the evidence.", key))
+            _rs.publish(pk, "starting", "review verdict not done: the gap went to its agent")
+            return f"{pk}: not done; the gap went to its agent (working)"
         if name == "app_view":
             from . import app_api, appview
             red, lines = appview.view(app_api.thread_list())

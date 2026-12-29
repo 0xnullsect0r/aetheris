@@ -82,17 +82,6 @@ def _handle(project, result, monkeypatch, kind, standing=""):
     return out, sent, asks, ((db.kv_get("project_state") or {}).get(project) or {}).get("state")
 
 
-def test_a_verified_one_time_job_is_archived_on_the_standing_instruction(monkeypatch):
-    out, sent, asks, st = _handle("job", "DONE: ordered and delivered", monkeypatch, "one-time",
-                                  standing="finished one-time jobs, verified done, are archived")
-    assert out == "archived" and st == "done" and sent == [] and asks == []
-    r = db.one("SELECT approved_by, text FROM archive_approvals WHERE project='job'")
-    assert "standing instruction" in r["approved_by"]
-    out, sent, asks, st = _handle("job2", "DONE: ordered and delivered", monkeypatch, "one-time")
-    assert out == "awaiting_approval" and asks == ["job2"] and st != "done"        # no standing instruction: asks
-    config.C["runstate"].update(kinds={}, one_time_standing_archive="")
-
-
 def _product(monkeypatch, result, prev=None):
     config.C.setdefault("runstate", {}).update(kinds={})
     db.kv_set(limbo.KV, {"prod": prev} if prev else {})
@@ -163,15 +152,15 @@ def test_replay_the_20_34_cases_no_repeat_sends(monkeypatch):
                                        None, None, NOW))
         return out, sent, (db.kv_get(limbo.KV) or {}).get("prod")
     out, sent, st = run("DONE: nothing to do; v2.1 is out and CI is green")
-    assert out == "awaiting_approval" and sent == [] and asks == ["prod"]
+    assert out == "reviewing" and sent == [] and "prod" in (db.kv_get(approvals.KV_REVIEW_Q) or {})
     out, sent, st = run("DONE: nothing to do; v2.1 is out and CI is green", st)       # the next tick
-    assert out == "awaiting_approval" and sent == []
+    assert out == "reviewing" and sent == []
     out, sent, st = run("Built it.\nOWNER-ONLY: sign the release in Play Console")
-    assert out == "awaiting_approval" and sent == [] and "sign the release" in st["items"]
+    assert out == "reviewing" and sent == [] and "sign the release" in st["items"]
     out, sent, st = run("Built it.\nOWNER-ONLY: sign the release in Play Console", st)
-    assert out == "awaiting_approval" and sent == []
+    assert out == "reviewing" and sent == []
     out, sent, st = run("Still no reply from Andrew, and nothing has changed. All six open items wait on him.")
-    assert out == "awaiting_approval" and sent == []          # blocked on someone else: no next-step loop
+    assert out == "reviewing" and sent == []          # blocked on someone else: no next-step loop
 
 
 def test_replay_a_stale_restarting_tag_resolves(monkeypatch):
@@ -179,6 +168,9 @@ def test_replay_a_stale_restarting_tag_resolves(monkeypatch):
     db.kv_set(rs.KV_RUN, {"prod": {"state": "starting", "reason": "next step sent this tick",
                                    "at": time.time() - 300}})
     db.kv_set(limbo.KV, {"prod": {"outcome": "awaiting_approval", "items": "sign the release"}})
+    db.kv_set(approvals.KV_VERDICTS, {})
+    assert app_api._run("prod", "active", None)["state"] == "reviewing"     # no brain verdict: reviewing
+    db.kv_set(approvals.KV_VERDICTS, {"prod": {"verdict": "done", "evidence": "all closed; only sign the release"}})
     r = app_api._run("prod", "active", None)
     assert r["state"] == "approval" and "sign the release" in r["reason"]
     db.kv_set(limbo.KV, {"prod": {"outcome": "resumed"}})

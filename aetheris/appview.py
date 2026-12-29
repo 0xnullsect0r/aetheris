@@ -47,6 +47,10 @@ def status(t: dict) -> dict:
     if t.get("archived"):
         if t.get("archive") == "later":
             return _make("archived", "archived · saved for later", "Not finished: you chose not to work on it now.")
+        if t.get("archive") == "unapproved":
+            return _make("archived", "archived · no approval on record",
+                         "Archived by an older rule, a delegation or a standing instruction: you never approved it "
+                         "as done. Restore it or approve it.")
         return _make("archived", "archived · done", "Done, and archived with your approval.")
     if rs == "held":
         return _make("blocked", "blocked · on hold", reason or "Your Stop is on.")
@@ -58,12 +62,10 @@ def status(t: dict) -> dict:
                                                                      "your approval").strip() or
                      "Verified done: waiting for your 'Do you approve this as done?'")
     at = float((run or {}).get("at") or 0)
-    overdue = at and _t.time() - at > REVIEW_CAP_S and rs in ("reviewing", "violation")
-    if overdue:
-        return _make("alert", "alert · review overdue", f"Aetheris hasn't decided for {int((_t.time() - at) / 60)} "
-                     "min: a bug, the next tick retries it." + (f" ({reason})" if reason else ""))
-    return _make("reviewing", "reviewing", "Aetheris is reviewing it: its agent finished a turn." if rs in
-                 ("reviewing", None, "violation", "archived") else f"Aetheris is reviewing it ({rs or ws}).")
+    mins = int((_t.time() - at) / 60) if at else 0
+    return _make("reviewing", f"reviewing · {mins} min" if at else "reviewing",
+                 "Aetheris is reviewing it: its agent finished a turn" + (f" {mins} min ago" if at else "") +
+                 "; a review not decided within the cap is queued again.")
 
 
 def view(threads_list: list[dict]) -> tuple[int, list[str]]:

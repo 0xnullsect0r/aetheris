@@ -99,7 +99,7 @@ def test_done_verified_is_never_archived_and_never_prompted_again(monkeypatch):
     from aetheris import approvals
     monkeypatch.setattr(approvals, "request", lambda *a, **k: True)
     out, marks, sent, q, a = run_handle("DONE: released 1.2, pushed", monkeypatch)
-    assert out == "awaiting_approval" and not marks and not sent        # verified: the owner is asked, no prompt
+    assert out == "reviewing" and not marks and not sent        # verified by the checklist: the brain reviews it
 
 
 def test_done_unverified_is_resumed_with_the_audit_evidence(monkeypatch):
@@ -116,7 +116,7 @@ def test_owner_only_items_are_bundled_and_the_agent_continues(monkeypatch):
     db.kv_set(runstate.KV_OWNER, {})
     out, marks, sent, q, a = run_handle("Built and tested.\nOWNER-ONLY: approve the store listing", monkeypatch,
                                         row={"id": "w1"})
-    assert out == "awaiting_approval" and not q and not marks and sent == []    # awaiting approval, items listed
+    assert out == "reviewing" and not q and not marks and sent == []    # reviewed by the brain, items listed
     from aetheris import runstate as rs
     assert "approve the store listing" in (db.kv_get(limbo.KV) or {})["proj"]["items"]
     assert "approve the store listing" in db.kv_get(runstate.KV_OWNER)["proj"]["items"]

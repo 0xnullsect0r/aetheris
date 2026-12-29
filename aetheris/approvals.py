@@ -301,3 +301,97 @@ def request(project: str, status: str, sig: str, bot=None) -> bool:
         except RuntimeError:
             pass
     return True
+
+
+# ---------------------------------------------------------------- the brain's review verdict (owner's rule 12-29)
+# "awaiting approval" exists only where the brain recorded a review verdict "done" for the project's CURRENT agent
+# result: record_verdict (the brain's workers action=review_verdict) is the one writer; runstate.publish refuses
+# the state without it and every other path ends in "reviewing" with a queued review.
+KV_VERDICTS = "review_verdicts"     # key -> {"verdict", "evidence", "at", "sig", "by"}
+KV_REVIEW_Q = "review_queue"        # key -> {"at", "sig", "n"}: reviews queued for the brain
+MIN_EVIDENCE = 40
+
+
+class VerdictRefused(PermissionError):
+    """A review verdict from anything but the brain, or without real evidence."""
+
+
+def record_verdict(project: str, verdict: str, evidence: str, sig: str = "") -> dict:
+    """The brain's review verdict on a finished project. Only inside a brain turn (enforce.current(): agents,
+    the loop, limbo and appview never are one); verdict done|not_done; evidence required (MIN_EVIDENCE chars):
+    what was checked (repo, deliverables, CI, live checks) and, for done, any items only the owner can do."""
+    from . import enforce
+    if enforce.current() is None:
+        raise VerdictRefused("only the brain records a review verdict (workers action=review_verdict)")
+    if verdict not in ("done", "not_done"):
+        raise VerdictRefused("verdict must be done or not_done")
+    ev = " ".join((evidence or "").split())
+    if len(ev) < MIN_EVIDENCE:
+        raise VerdictRefused(f"evidence is required: what you checked, at least {MIN_EVIDENCE} characters")
+    key = threads.canonical(project)
+    v = db.kv_get(KV_VERDICTS, {}) or {}
+    v[key] = {"verdict": verdict, "evidence": ev[:2000], "at": time.time(), "sig": sig, "by": "brain"}
+    db.kv_set(KV_VERDICTS, v)
+    q = db.kv_get(KV_REVIEW_Q, {}) or {}
+    if q.pop(key, None) is not None:
+        db.kv_set(KV_REVIEW_Q, q)
+    db.audit("aetheris", "review_verdict", f"{key}: {verdict}: {ev[:300]}")
+    return v[key]
+
+
+def verdict_of(project: str, sig: str | None = None) -> dict | None:
+    """The brain's recorded verdict for the project (for this agent result when sig is given)."""
+    v = (db.kv_get(KV_VERDICTS, {}) or {}).get(threads.canonical(project))
+    if not v or (sig is not None and v.get("sig") and v["sig"] != sig):
+        return None
+    return v
+
+
+def queue_review(project: str, sig: str, report: str, evidence: str, bot=None, now: float | None = None) -> bool:
+    """Put the project in "reviewing" and wake the brain with what it needs to decide: the agent's final report and
+    the repo/CI evidence. Once per result; again when re-queued after the cap. -> queued now."""
+    key = threads.canonical(project)
+    now = now or time.time()
+    q = db.kv_get(KV_REVIEW_Q, {}) or {}
+    e = q.get(key) or {}
+    if e.get("sig") == sig and now - float(e.get("at") or 0) < review_cap_s():
+        return False
+    q[key] = {"at": now, "sig": sig, "n": int(e.get("n", 0)) + 1 if e.get("sig") == sig else 1,
+              "report": " ".join((report or "").split())[-1500:], "evidence": (evidence or "")[:600]}
+    db.kv_set(KV_REVIEW_Q, q)
+    text = (f"(system: review {key}) Its agent finished a turn and the project is in Reviewing until you decide. "
+            f"Final report: {q[key]['report']}\nRepo/CI evidence: {q[key]['evidence'] or '(none)'}\n"
+            f"Inspect the repository, deliverables and evidence in detail, then call workers action=review_verdict "
+            f"project={key} with verdict done (list any items only {config.OWNER} can do in the evidence) or "
+            "not_done (the concrete gap: it goes to the agent). Do not message the owner yourself.")
+    db.audit("aetheris", "review_queued", f"{key} (#{q[key]['n']}): {q[key]['report'][-200:]}")
+    if bot is None:
+        try:
+            from .brain import brain
+            bot = getattr(brain, "bot", None)
+        except Exception:
+            bot = None
+    if bot is not None and hasattr(bot, "report_to_main"):
+        import asyncio
+        try:
+            asyncio.get_running_loop().create_task(bot.report_to_main(text, "normal"))
+        except RuntimeError:
+            pass
+    return True
+
+
+def review_cap_s() -> float:
+    return float(config.get("runstate.review_cap_minutes") or 15) * 60
+
+
+def archive_kind(project: str, state: dict | None = None) -> str | None:
+    """done | later | unapproved for an archived project: done only with the owner's own approval on record (their
+    words or their app button: not a delegation, a standing instruction or the old rule), unapproved otherwise."""
+    key = threads.canonical(project)
+    st = state if state is not None else ((db.kv_get("project_state", {}) or {}).get(key) or {})
+    if st.get("state") != "done":
+        return None
+    if st.get("archive") == "later":
+        return "later"
+    r = db.one("SELECT approved_by FROM archive_approvals WHERE project=? ORDER BY id DESC LIMIT 1", key)
+    return "done" if r and (r["approved_by"] or "").startswith("owner") else "unapproved"

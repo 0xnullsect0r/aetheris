@@ -34,9 +34,10 @@ def test_only_four_states():
               {"worker": {"state": "idle"}, "run": {"state": "violation", "at": now}},
               {"worker": {"state": "exited"}, "run": {"state": "reviewing", "at": now}},
               {"run": {"state": "archived", "at": now}}):
-        assert lab(**t) == ("reviewing", False), t
+        assert lab(**t)[0].startswith("reviewing") and not lab(**t)[1], t
     assert lab(worker={"state": "idle"}, run={"state": "reviewing", "at": now - 600}) == \
-        ("alert · review overdue", True)                     # a review that never resolved is the only red
+        ("reviewing · 10 min", False)                        # a visible timer; past the cap it is queued again
+    assert lab(archived=True, archive="unapproved")[0] == "archived · no approval on record"
 
 
 def test_an_upstream_status_wins():
@@ -52,4 +53,4 @@ def test_view_counts_red_first():
                                                                           "at": time.time() - 900}},
                                {"kind": "project", "project": "b", "archived": True},
                                {"kind": "project", "project": "c", "worker": {"state": "running"}}])
-    assert red == 1 and lines[0].startswith("RED a: alert · review overdue") and lines[-1].startswith("b: archived · done")
+    assert red == 0 and lines[0].startswith("a: reviewing · 15 min") and lines[-1].startswith("b: archived · done")

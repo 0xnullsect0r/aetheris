@@ -1,0 +1,90 @@
+"""The owner's rule (12-29 07:06): "awaiting approval" is produced only by the brain's review verdict
+(workers action=review_verdict, evidence required). No other writer: limbo, the loop's publish, appview/app_api,
+an agent's DONE line, a script outside a brain turn. Everything else is Reviewing with a review queued."""
+import asyncio
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _setup  # noqa: E402,F401
+
+import pytest  # noqa: E402
+
+from aetheris import app_api, approvals, appview, config, db, enforce, proactive, runstate  # noqa: E402
+
+EV = "repo clean and pushed at abc123, CI green, v2 live and answering 200; only the owner can sign the Play release"
+
+
+def reset():
+    config.C.setdefault("runstate", {})["enabled"] = True
+    for k in (approvals.KV_VERDICTS, approvals.KV_REVIEW_Q, runstate.KV_RUN, "project_state", "migrated_unreviewed_v1"):
+        db.kv_set(k, None if k == "migrated_unreviewed_v1" else {})
+
+
+def test_publish_refuses_awaiting_approval_without_a_verdict():
+    reset()
+    runstate.publish("p", "approval", "the loop thinks it is done")
+    assert runstate.run_of("p")["state"] == "reviewing"
+    assert db.one("SELECT 1 FROM audit WHERE action='approval_refused' AND detail LIKE 'p:%'")
+
+
+def test_only_the_brain_records_a_verdict_and_only_with_evidence():
+    reset()
+    with pytest.raises(approvals.VerdictRefused):
+        approvals.record_verdict("p", "done", EV)                 # a script / the loop: no brain turn
+    with enforce.turn("main", False, ""):
+        with pytest.raises(approvals.VerdictRefused):
+            approvals.record_verdict("p", "done", "looks done")    # too little evidence
+        with pytest.raises(approvals.VerdictRefused):
+            approvals.record_verdict("p", "maybe", EV)
+        approvals.record_verdict("p", "done", EV)
+    runstate.publish("p", "approval", "x")
+    st = runstate.run_of("p")
+    assert st["state"] == "approval" and "sign the Play release" in st["reason"]
+    s = appview.status({"worker": {"state": "idle"}, "run": st})
+    assert s["label"] == "awaiting approval" and "sign the Play release" in s["detail"]
+
+
+def test_the_brain_tool_review_verdict(monkeypatch):
+    from aetheris.brain import brain
+    reset()
+    monkeypatch.setattr(approvals, "request", lambda *a, **k: True)
+    base = {"cwd": None, "worker_id": None, "thread_id": None, "host": None}
+
+    async def call(text):
+        with enforce.turn("main", False, ""):
+            return await brain._tool("workers", {**base, "action": "review_verdict", "project": "pv", "text": text},
+                                     "main")
+    assert asyncio.run(call("done: ok")).startswith("ERROR")
+    out = asyncio.run(call("done: " + EV))
+    assert "awaiting approval" in out and runstate.run_of("pv")["state"] == "approval"
+
+
+def test_an_app_view_never_shows_approval_without_a_verdict():
+    reset()
+    db.kv_set(runstate.KV_RUN, {"q": {"state": "approval", "reason": "old", "at": time.time()}})
+    assert app_api._run("q", "active", None)["state"] == "reviewing"
+
+
+def test_migration_moves_unreviewed_approvals_back_to_reviewing():
+    reset()
+    db.kv_set(runstate.KV_RUN, {"a1": {"state": "approval", "at": 1}, "a2": {"state": "approval", "at": 1},
+                                "w1": {"state": "running", "at": 1}})
+    with enforce.turn("main", False, ""):
+        approvals.record_verdict("a2", "done", EV)
+    moved = runstate.migrate_unreviewed()
+    assert moved == ["a1"] and runstate.run_of("a1")["state"] == "reviewing"
+    assert "a1" in (db.kv_get(approvals.KV_REVIEW_Q) or {}) and runstate.migrate_unreviewed() == []   # once
+
+
+def test_archived_without_the_owners_approval_says_so():
+    reset()
+    db.ex("DELETE FROM archive_approvals")
+    db.kv_set("project_state", {"x": {"state": "done"}, "y": {"state": "done"}, "z": {"state": "done",
+                                                                                     "archive": "later"}})
+    db.ex("INSERT INTO archive_approvals(project, approved_by, approved_at, text) VALUES('x','owner',1,'yes')")
+    db.ex("INSERT INTO archive_approvals(project, approved_by, approved_at, text) VALUES('y','Owner (standing "
+          "instruction)',1,'standing')")
+    assert approvals.archive_kind("x") == "done" and approvals.archive_kind("y") == "unapproved"
+    assert approvals.archive_kind("z") == "later"
