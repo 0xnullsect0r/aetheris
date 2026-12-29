@@ -290,3 +290,30 @@ def test_live_agent_jobs_outside_the_agents_slice_are_found_and_killed(tmp_path)
         for u in units:
             subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", u], capture_output=True, timeout=20)
             subprocess.run(["systemctl", "--user", "stop", u], capture_output=True, timeout=20)
+
+
+def test_live_a_timer_an_agent_installed_survives_its_archive(tmp_path):
+    """Live 12-28: archiving projects stopped the timers/services their agents had set up for the owner
+    (inbox-cleaner.timer, ha-watch.timer, a GitHub runner). An agent's kill takes only its own units: a timer (or
+    an enabled unit) it recorded stays."""
+    if not _user_systemd():
+        pytest.skip("no systemd --user here")
+    n = os.getpid()
+    clean = {k: v for k, v in os.environ.items() if k != "AETHERIS_WORKER_ID"}
+    t = f"zztimer-{n}"
+    try:
+        r = subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={t}", "--on-active=1h", "true"],
+                           capture_output=True, text=True, timeout=30, env=clean)
+        assert r.returncode == 0, r.stderr
+        inv = subprocess.run(["systemctl", "--user", "show", "-p", "InvocationID", "--value", t + ".timer"],
+                             capture_output=True, text=True).stdout.strip()
+        st = tmp_path / "lanes"
+        (st / "units").mkdir(parents=True)
+        (st / "units" / "t.json").write_text(json.dumps({"unit": t + ".timer", "wid": "zztim", "invocation": inv}))
+        env = {**os.environ, "AETHERIS_LANES_DIR": str(st)}
+        rep = _host("kill", "--only", "zztim", env=env)[-1]
+        assert t + ".timer" not in rep["units"] and t + ".timer" in rep.get("protected", [])
+        act = subprocess.run(["systemctl", "--user", "is-active", t + ".timer"], capture_output=True, text=True)
+        assert act.stdout.strip() == "active"
+    finally:
+        subprocess.run(["systemctl", "--user", "stop", t + ".timer"], capture_output=True, timeout=20)

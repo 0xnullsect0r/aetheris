@@ -259,6 +259,20 @@ if mode == "scan":
         print(json.dumps(x))
     sys.exit(0)
 ps, us = scan()
+def enabled(u):
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-enabled", u], capture_output=True, text=True, timeout=4)
+        return r.stdout.strip() in ("enabled", "enabled-runtime", "static", "linked", "alias")
+    except Exception:
+        return False
+# units an agent installed as part of its work (a daily timer, a watcher, a CI runner) are the owner's, not the
+# agent's process: never stopped or killed here (live 12-28: archiving stopped inbox-cleaner.timer, ha-watch.timer,
+# p515-watch.timer and a GitHub runner). Only the agent's own units (aetheris-agent-*, aetheris-job-*, its ssh
+# session scopes) and their processes go.
+PROTECTED = set(u["unit"] for u in us if not u["unit"].startswith(("aetheris-agent-", "aetheris-job-", "session-"))
+                and (u["unit"].endswith(".timer") or enabled(u["unit"])))
+us = [u for u in us if u["unit"] not in PROTECTED]
+ps = [p for p in ps if p.get("unit") not in PROTECTED]
 pids = [p["pid"] for p in ps]
 for sig in (signal.SIGSTOP, signal.SIGKILL):   # freeze first: nothing forks a new child between the two passes
     for pid in pids:
@@ -285,7 +299,7 @@ ps2, us2 = scan()
 by = {}
 for p in ps:
     by[p["wid"] or "?"] = by.get(p["wid"] or "?", 0) + 1
-print(json.dumps({"units": names, "killed": killed,
+print(json.dumps({"units": names, "protected": sorted(PROTECTED), "killed": killed,
                   "left": sorted(set(p["pid"] for p in ps2) | set(p for p in killed if alive(p))),
                   "units_left": [u["unit"] for u in us2 if u["active"] in LIVE], "by_wid": by}))
 '''
