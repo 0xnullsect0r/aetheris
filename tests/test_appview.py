@@ -1,34 +1,55 @@
-"""The app's status tag computed in the brain (aetheris/appview.py) matches the app's own rules on every shared
-case (aetheris-app spec/project-status-cases.json, copied to tests/fixtures), and the owner's new legal states
-(awaiting approval, scheduled) are not alerts."""
-import json
+"""The four states the owner allows (12-28 21:20): working, reviewing (<= ~2 min), awaiting approval, archived. The
+app renders the backend's status (its rule: "the backend status wins"); anything else reads reviewing and is
+reviewed automatically; only a review overdue past REVIEW_CAP_S is red."""
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
 
 from aetheris import appview  # noqa: E402
 
-CASES = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "project-status-cases.json")))["cases"]
+
+def lab(**t):
+    s = appview.status(t)
+    return s["label"], s["alert"]
 
 
-def test_every_shared_app_case():
-    for c in CASES:
-        s = appview.status(c["in"])
-        assert (s["kind"], s["label"]) == (c["kind"], c["label"]), c["name"]
-        if "detail" in c:
-            assert s["detail"] == c["detail"], c["name"]
+def test_only_four_states():
+    now = time.time()
+    assert lab(archived=True, worker={"state": "running"}) == ("archived · done", False)
+    assert lab(archived=True, archive="later") == ("archived · saved for later", False)
+    assert lab(worker={"state": "running"}) == ("working", False)
+    assert lab(worker={"state": "idle"}, run={"state": "starting", "at": now}) == ("working", False)
+    assert lab(worker={"state": "suspended"}, run={"state": "scheduled", "reason": "scheduled, next run 05:00"}) \
+        == ("working", False)
+    assert lab(worker={"state": "suspended"}, run={"state": "approval", "reason": "awaiting the owner's approval: "
+                                                   "only these are left: sign in Play Console"}) == \
+        ("awaiting approval", False)
+    assert "sign in Play Console" in appview.status({"run": {"state": "approval", "reason":
+                                                    "awaiting the owner's approval: only these are left: sign in "
+                                                    "Play Console"}})["detail"]
+    for t in ({"worker": {"state": "suspended"}}, {"worker": {"state": "idle"}},
+              {"worker": {"state": "idle"}, "run": {"state": "violation", "at": now}},
+              {"worker": {"state": "exited"}, "run": {"state": "reviewing", "at": now}},
+              {"run": {"state": "archived", "at": now}}):
+        assert lab(**t) == ("reviewing", False), t
+    assert lab(worker={"state": "idle"}, run={"state": "reviewing", "at": now - 600}) == \
+        ("alert · review overdue", True)                     # a review that never resolved is the only red
 
 
-def test_new_legal_states_and_red_alerts():
-    s = appview.status({"worker": {"state": "suspended"}, "run": {"state": "approval", "reason": "awaiting"}})
-    assert s["label"] == "awaiting approval" and not s["alert"]
-    s = appview.status({"worker": {"state": "suspended"}, "run": {"state": "scheduled",
-                                                                  "reason": "scheduled, next run Mon 05:00"}})
-    assert s["label"] == "scheduled" and not s["alert"]
+def test_an_upstream_status_wins():
+    s = appview.status({"worker": {"state": "idle"}, "status": {"kind": "awaiting", "label": "awaiting approval",
+                                                                 "detail": "Verified done.", "tone": "info",
+                                                                 "alert": False}})
+    assert (s["kind"], s["label"]) == ("awaiting", "awaiting approval")
+
+
+def test_view_counts_red_first():
     red, lines = appview.view([{"kind": "main"},
-                               {"kind": "project", "project": "a", "worker": {"state": "suspended"}},
+                               {"kind": "project", "project": "a", "run": {"state": "reviewing",
+                                                                          "at": time.time() - 900}},
                                {"kind": "project", "project": "b", "archived": True},
                                {"kind": "project", "project": "c", "worker": {"state": "running"}}])
-    assert red == 1 and lines[0].startswith("RED a: alert · suspended") and lines[-1].startswith("b: archived")
+    assert red == 1 and lines[0].startswith("RED a: alert · review overdue") and lines[-1].startswith("b: archived · done")

@@ -200,11 +200,20 @@ def tell_once(qid: str) -> bool:
 
 
 # ---------------------------------------------------------------- classification (pure)
+BLOCKED_RX = re.compile(r"\b(nothing (?:has )?changed|no change\b|still no (?:reply|answer|word|response)|"
+                        r"(?:all|every)\b[^.\n]{0,60}\bwait(?:s|ing)? (?:on|for)\b|nothing (?:else )?(?:i can|to) do)",
+                        re.I)
+
+
 def classify(result: str) -> str:
-    """done | owner | unfinished, from the agent's last result."""
+    """done | owner | unfinished, from the agent's last result. owner also covers an agent blocked on someone or
+    something external with nothing it can do ("nothing has changed", "still no reply", "all items wait on ..."):
+    re-sending it "next step" only produced the same reply (live 12-28: sixinone-docker, every tick)."""
     from .proactive import WAITING_RX
     text = (result or "").strip()
     if OWNER_RX.search(text) or WAITING_RX.search(text[-800:]):
+        return "owner"
+    if BLOCKED_RX.search(text[:600]) and not DONE_RX.search(text[:400]):
         return "owner"
     if DONE_RX.search(text[:400]) or DONE_LINE_RX.search(text):
         return "done"
@@ -710,8 +719,8 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
     sig = proactive_sig(latest)
     from . import verdict as _verdict
     pkind = _verdict.kind_of(key)
-    if choice == "archive" and pkind == "one-time" and e.get("done_sig") == sig and \
-            e.get("outcome") == "awaiting_approval":
+    if choice in ("archive", "owner_continue") and e.get("done_sig") == sig and \
+            e.get("outcome") in ("awaiting_approval", "scheduled"):
         # the same finished/blocked result as last time: it was already handled (the owner asked to approve, the
         # agent watching its blocker, or sent back with the gap). Never poked again for the same result (live
         # 12-27: finished agents showed "restarting" all day); a new result, a message or an answer restarts it
@@ -723,38 +732,26 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
         st_.setdefault(key, {})["done_sig"] = sig
         _save(st_)
         return outcome
-    def watching() -> str:
+    if choice == "owner_continue":
+        # only owner-only items left, or blocked on someone/something external with nothing the agent can do:
+        # "awaiting approval" with those items in its status (the owner's rule, 12-28 21:20: no extra state),
+        # asked once; no "next step" is sent (the owner's answer or a message restarts it)
+        items = owner_items(raw)
+        runstate.bundle_owner(key, items, now)
+        approvals.request(key, f"Only these are left (they need you or someone else): {items[:900]}", sig, bot)
         st_ = _state()
-        st_.setdefault(key, {}).update(outcome="watching", done_sig=sig, at=now)
+        st_.setdefault(key, {}).update(outcome="awaiting_approval", done_sig=sig, at=now, items=items[:600])
         _save(st_)
-        return "watching"
-    recent = [t for t in e.get("resumes", []) if now - t < float(cfg("window_hours") or 6) * 3600]
-    if choice in ("archive", "owner_continue") and pkind != "one-time" and (e.get("retasked") or recent):
-        # it already got a next task for its last DONE and answered DONE again (nothing left, or only owner-only
-        # items): a watcher now, until something new arrives (a message, an answer, a changed state). Re-sending
-        # "next step" to an agent with nothing to do was a pointless loop (live 12-28: 16 agents "restarting" all
-        # evening)
-        return watching()
-    if choice == "archive" and pkind == "product":
-        # an ongoing product is never done: its DONE closes a task, and the agent gets the next one, once
-        msg = await runstate.next_step(w, raw)
-        ok = await proactive._resume(w, "product: task done, next task", a, manager, prompt=msg, sessions=sessions,
-                                     next_step=True)
-        if ok:
-            note(key, "resumed", now, resumed=True)
-            st_ = _state()
-            st_.setdefault(key, {})["retasked"] = True
-            _save(st_)
-        return "resumed" if ok else "held"
-    if choice == "archive" and pkind in ("standing", "watcher"):
-        # a standing job runs on its timer (runstate.scheduled); a watcher's DONE gets its next look at once
-        msg = await runstate.next_step(w, raw)
-        ok = await proactive._resume(w, f"{pkind}: next round", a, manager, prompt=msg, sessions=sessions,
-                                     next_step=True)
-        return "resumed" if ok else "held"
+        db.audit("aetheris", "limbo_awaiting_items", f"{key}: {items[:300]}")
+        return "awaiting_approval"
+    if choice == "archive" and pkind == "standing":
+        # a timer-driven job: it runs on its timer (runstate.scheduled); its DONE is one run's report
+        return remember("scheduled")
     if choice == "archive":
-        # DONE and the repo check passed. The rest of the checklist, recorded; nothing is archived here without an
-        # approval (approvals.consume): the owner's standing instruction for one-time jobs, or their answer
+        # DONE and the repo check passed. The rest of the checklist, recorded; then "awaiting approval" (any kind
+        # but a standing job: the owner decides whether a product is done), or archived on the owner's standing
+        # instruction for one-time jobs. A gap goes back to the agent once per result. Nothing is re-sent for
+        # the same result (live 12-28: a "next step" every tick to 17 agents with nothing to do)
         check = approvals.checklist(key, raw, evidence)
         gaps = [c for c, ok in check.items() if not ok]
         if not gaps and pkind == "one-time" and approvals.standing_one_time():
@@ -772,26 +769,15 @@ async def handle(w, latest, key: str, a, manager, sessions, now: float, bot=None
                 a.actions.append(f"{title}: finished and verified; {config.NAME} asks {config.OWNER} to approve it "
                                  "as done")
             return remember("awaiting_approval")
+        if e.get("done_sig") == sig and e.get("outcome") == "sent_gap":
+            return "sent_gap"           # the same result already got its gaps: no repeat send
         msg = approvals.gap_message(gaps, raw)
         ok = await proactive._resume(w, "done, but the checklist found gaps", a, manager, prompt=msg,
                                      sessions=sessions, next_step=True)
         if ok:
             note(key, "resumed", now, resumed=True)
-        return "resumed" if ok else "held"
-    if choice == "owner_continue":
-        # blocked on the owner or something external: bundled once, the agent told once to carry on with the rest
-        # and watch the blocker; then it is "watching" until its result changes
-        items = owner_items(raw)
-        runstate.bundle_owner(key, items, now)
-        ok = await proactive._resume(w, "owner-only items bundled; continue with the rest", a, manager,
-                                     prompt=runstate.owner_continue_message(items), sessions=sessions, next_step=True)
-        db.audit("aetheris", "limbo_owner_continue", f"{key}: {items[:300]}")
-        if ok:
-            note(key, "owner_continue", now, resumed=True)
-            st_ = _state()
-            st_.setdefault(key, {})["retasked"] = True
-            _save(st_)
-        return "resumed" if ok else "held"
+            return remember("sent_gap")
+        return "held"
     if choice == "ci_resume":
         msg = (f"({config.NAME}) Audit: you reported done but the latest CI run is still going "
                f"({'; '.join(reasons)}). Watch it to the end (e.g. gh run watch), fix it if it fails, then reply "

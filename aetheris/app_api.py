@@ -210,17 +210,19 @@ def thread_obj(thread: str, pending: dict | None = None, index: dict | None = No
     run = _run(p, st, w)
     kind = _verdict.kind_of(p)
     rs = (run or {}).get("state")
-    if wo and wo.get("state") == "suspended" and rs in ("approval", "watching", "scheduled", "archived"):
+    if wo and wo.get("state") == "suspended" and rs in ("approval", "owner", "scheduled", "archived"):
         # the run state is what counts (live 12-28: ~20 projects read "suspended" in the app while the loop had them
-        # awaiting approval or watching): no process between turns is normal for those
+        # awaiting approval or waiting on the owner): no process between turns is normal for those
         wo = {**wo, "state": "idle"}
     verdict = {"archived": "archived", "running": "working", "starting": "working", "approval": "awaiting approval",
-               "watching": "watching", "scheduled": "scheduled", "held": "held"}.get(rs or "", "needs attention" if rs
+               "owner": "waiting on you", "scheduled": "scheduled", "held": "held"}.get(rs or "", "needs attention" if rs
                                                                                     else "unknown")
     obj = {"id": "project:" + p, "kind": "project", "title": title(p, index), "project": p,
             "cwd": config.tilde(cwd) if cwd else None, "worker": wo, "paused": st == "paused",
             "state": st, "archived": st == "done", "pending_questions": pending.get(p, 0),
-            "last": _last("project:" + p), "run": run, "project_kind": kind, "verdict": verdict}
+            "last": _last("project:" + p), "run": run, "project_kind": kind, "verdict": verdict,
+            "archive": ((db.kv_get("project_state", {}) or {}).get(p) or {}).get("archive", "done")
+            if st == "done" else None}
     from . import appview
     obj["status"] = appview.status(obj)   # the ONE tag the app shows; the brain's `workers action=view` prints it
     return obj
@@ -246,14 +248,13 @@ def _run(p: str, st: str, w) -> dict | None:
         # has answered (live 12-28: 16 agents read "restarting" for hours). Its real state: what the loop decided
         # for its last result, else not running (red) until the next tick gives it work
         from . import limbo
-        out = ((db.kv_get(limbo.KV, {}) or {}).get(threads.canonical(p)) or {}).get("outcome")
-        if out == "watching":
-            return {"state": "watching", "reason": "watching: nothing left for now; it resumes on new work",
-                    "at": r.get("at")}
-        if out == "awaiting_approval":
-            return {"state": "approval", "reason": "awaiting the owner's approval as done", "at": r.get("at")}
-        return {"state": "violation", "reason": "its turn ended; the loop gives it work on the next tick",
-                "at": r.get("at")}
+        e = (db.kv_get(limbo.KV, {}) or {}).get(threads.canonical(p)) or {}
+        if e.get("outcome") in ("awaiting_approval", "waiting_owner"):
+            items = e.get("items") or ""
+            return {"state": "approval", "reason": "awaiting the owner's approval" + (
+                f": only these are left: {items[:300]}" if items else " as done"), "at": r.get("at")}
+        # its turn ended and the loop hasn't decided yet: Reviewing (runstate.quick_review decides within a minute)
+        return {"state": "reviewing", "reason": "its turn ended: Aetheris is reviewing it", "at": r.get("at")}
     return dict(r) if r else None
 
 

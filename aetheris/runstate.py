@@ -27,6 +27,7 @@ list's `run` field) and a violation that survives two ticks is alerted (it means
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import shlex
@@ -37,7 +38,7 @@ from . import config, db, threads
 log = logging.getLogger("aetheris.runstate")
 
 STATES = ("running", "starting", "archived", "paused", "held", "compute", "budget", "violation")
-VALID_IDLE = frozenset({"archived", "held", "starting", "approval", "scheduled", "watching"})
+VALID_IDLE = frozenset({"archived", "held", "starting", "approval", "scheduled", "owner"})
 KV_RUN = "project_run"              # key -> {"state", "reason", "at"}
 KV_VIOL = "runstate_violations"     # key -> {"first", "ticks"}
 KV_RESTORE = "archive_restore"      # key -> {"trigger", "at", "revive": bool}
@@ -61,7 +62,8 @@ _BUDGET_RX = re.compile(r"\b(budget|usage|pace|week(?:ly)? )", re.I)
 _WORKING_RX = re.compile(r"another agent is working in the same repo|session is still writing", re.I)
 _STARTING_RX = re.compile(r"answer goes to its agent|answer to its question was (?:acted on|just given)", re.I)
 _SCHEDULED_RX = re.compile(r"^scheduled\b", re.I)
-_WATCHING_RX = re.compile(r"^watching:", re.I)
+_WAIT_OWNER_RX = re.compile(r"^waiting on you:", re.I)
+_GAP_RX = re.compile(r"^its DONE was sent back with the open gaps", re.I)
 _APPROVAL_RX = re.compile(r"awaiting the owner's approval|its DONE is being checked", re.I)
 _OWNER_RX = re.compile(r"\b(focus mode|paused by the owner|archived)\b", re.I)
 
@@ -96,8 +98,10 @@ def classify(p: dict) -> tuple[str, str]:
         return "running", why
     if _STARTING_RX.search(why):
         return "starting", why
-    if _WATCHING_RX.search(why):
-        return "watching", why        # blocked on the owner/external, or sent back with gaps: handled once
+    if _WAIT_OWNER_RX.search(why):
+        return "owner", why           # DONE with only owner-only items: shown with the items, nothing re-sent
+    if _GAP_RX.search(why):
+        return "starting", why        # sent back with its gaps: it is working on them
     if _SCHEDULED_RX.search(why):
         return "scheduled", why       # a timer-driven job whose timer is active: it runs on its schedule
     if _APPROVAL_RX.search(why):
@@ -550,6 +554,56 @@ async def enforce(open_keys: dict, busy_keys: set, manager, a, now: float, sessi
     proactive_line = ", ".join(f"{threads.title(k)}={s}" for k, (s, _) in sorted(out.items()) if s != "archived")
     a.info.append(f"run states: {proactive_line or '-'}")
     return out
+
+
+async def quick_review(manager, now: float | None = None, handle=None) -> list[str]:
+    """Between loop ticks (every runstate.review_seconds, 60): every open project whose agent finished a turn and
+    has no decision yet (run state starting older than 2 min, reviewing or violation) is reviewed now, so
+    "reviewing" resolves within about two minutes into working (its next step or gaps sent) or awaiting approval
+    (the owner's spec, 12-28 21:20). -> the projects handled."""
+    from . import hold, limbo, proactive
+    now = now or time.time()
+    if hold.active():
+        return []
+    handle = handle or limbo.handle
+    runs = db.kv_get(KV_RUN, {}) or {}
+    ps = db.kv_get("project_state", {}) or {}
+    a = proactive.Audit()
+    done = []
+    for r in db.q("SELECT * FROM workers WHERE status NOT IN ('stopped','gone') ORDER BY created DESC"):
+        key = threads.canonical(r["project"] or "")
+        if not key or key in done or (ps.get(key) or {}).get("state") == "done":
+            continue
+        run = runs.get(key) or {}
+        st, at = run.get("state"), float(run.get("at") or 0)
+        if not (st in ("reviewing", "violation") or (st == "starting" and now - at > 120)):
+            continue
+        w = manager.get_or_load(r["id"]) if hasattr(manager, "get_or_load") else manager.get(r["id"])
+        if w is None or getattr(w, "busy", False):
+            continue
+        done.append(key)
+        try:
+            out = await handle(w, r, key, a, manager, None, now)
+        except Exception:
+            log.exception("quick review of %s failed", key)
+            continue
+        state = {"awaiting_approval": "approval", "resumed": "starting", "sent_gap": "starting",
+                 "archived": "archived", "scheduled": "scheduled"}.get(out)
+        if state:
+            reason = {"approval": "awaiting the owner's approval as done", "starting": "next step sent",
+                      "archived": "done and archived (approved)", "scheduled": "scheduled"}[state]
+            publish(key, state, reason, time.time())
+        db.audit("aetheris", "quick_review", f"{key}: {out}")
+    return done
+
+
+async def review_loop(manager) -> None:
+    while True:
+        await asyncio.sleep(float(cfg("review_seconds", 60) or 60))
+        try:
+            await quick_review(manager)
+        except Exception:
+            log.exception("quick review failed")
 
 
 KV_RED = "runstate_red"   # project -> {"ticks", "label", "told"}

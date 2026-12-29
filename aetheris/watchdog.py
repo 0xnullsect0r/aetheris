@@ -37,7 +37,7 @@ def classify(t: dict) -> tuple[bool, str]:
     ws = w.get("state")
     if t.get("archived"):
         return True, "archived"
-    if ws == "running" or rs in ("running", "held", "approval", "scheduled", "watching"):
+    if ws == "running" or rs in ("running", "held", "approval", "scheduled", "owner"):
         return True, "working"
     if rs == "archived":
         return False, "alert · not archived"

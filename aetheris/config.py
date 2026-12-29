@@ -311,7 +311,7 @@ DEFAULTS: dict = {
     "selfcheck": {"enabled": True, "hour": 3},
     "verify": {"screenshot_cmd": ""},   # verify_threads: a command on the worker host that screenshots the live
                                         # desktop showing Discord and prints the image path ("" = API check only)
-    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 10,
+    "deploy": {"target": "", "api_url": "", "wait_seconds": 900, "unit": "aetheris", "wait_for_workers_minutes": 2,
                "memory_high": "", "memory_max": "", "tasks_max": ""},
     # the control service (python -m aetheris.control_service): Stop/Stop all even when the brain is hung, and a
     # watchdog that restarts a brain whose /health keeps failing

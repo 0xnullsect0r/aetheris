@@ -116,7 +116,9 @@ def test_owner_only_items_are_bundled_and_the_agent_continues(monkeypatch):
     db.kv_set(runstate.KV_OWNER, {})
     out, marks, sent, q, a = run_handle("Built and tested.\nOWNER-ONLY: approve the store listing", monkeypatch,
                                         row={"id": "w1"})
-    assert out == "resumed" and not q and not marks and "Don't wait" in sent[0]     # re-tasked, never idle
+    assert out == "awaiting_approval" and not q and not marks and sent == []    # awaiting approval, items listed
+    from aetheris import runstate as rs
+    assert "approve the store listing" in (db.kv_get(limbo.KV) or {})["proj"]["items"]
     assert "approve the store listing" in db.kv_get(runstate.KV_OWNER)["proj"]["items"]
 
 

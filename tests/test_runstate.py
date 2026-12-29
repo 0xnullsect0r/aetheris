@@ -8,6 +8,7 @@ import os
 import random
 import sys
 import time
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _setup  # noqa: E402,F401
@@ -385,3 +386,26 @@ def test_a_status_sentence_with_still_needed_is_not_an_open_item():
     """Live 12-28: "the watcher is still needed" (a reason to keep it, not a to-do) came back as an open item."""
     assert runstate.open_items("", "The order isn't delivered yet, so the watcher is still needed.") == []
     assert runstate.open_items("", "Shipped. I still need to update the docs.") != []
+
+
+def test_quick_review_resolves_reviewing_within_a_minute(monkeypatch):
+    """A project whose agent finished a turn (run state reviewing / violation / a stale starting) is decided between
+    loop ticks, so "reviewing" never lingers (the owner's 12-28 21:20 spec)."""
+    db.ex("DELETE FROM workers")
+    db.kv_set("project_state", {})
+    t0 = time.time()
+    db.ex("INSERT INTO workers(id, project, cwd, status, created, last_result) VALUES(?,?,?,?,?,?)", "wq1", "rp",
+          "/tmp/rp", "idle", t0, "DONE: v2")
+    db.ex("INSERT INTO workers(id, project, cwd, status, created, last_result) VALUES(?,?,?,?,?,?)", "wq2", "fresh",
+          "/tmp/fresh", "idle", t0, "working")
+    db.kv_set(runstate.KV_RUN, {"rp": {"state": "reviewing", "at": t0 - 30},
+                                "fresh": {"state": "starting", "at": t0 - 10}})
+    w = types.SimpleNamespace(id="wq1", project="rp", busy=False)
+    seen = []
+
+    async def handle(w_, latest, key, a, manager, sessions, now):
+        seen.append(key)
+        return "awaiting_approval"
+    m = types.SimpleNamespace(get=lambda wid: w if wid == "wq1" else types.SimpleNamespace(id=wid, busy=False))
+    assert asyncio.run(runstate.quick_review(m, handle=handle)) == ["rp"] and seen == ["rp"]
+    assert runstate.run_of("rp")["state"] == "approval"

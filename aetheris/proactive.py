@@ -361,14 +361,24 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
     """Set a project's state. by: who set it (owner | app | brain | rule | system), so the loop's rule never
     overrides the owner. Archiving tells the owner once in the app (unless the owner archived it); reactivating a
     project the rule archived pins it (it must stay open, the rule was wrong); an explicit archive unpins it."""
-    if state not in ("done", "waiting", "active", "paused"):
-        raise ValueError("state must be done|waiting|active|paused")
+    if state not in ("done", "waiting", "active", "paused", "later"):
+        raise ValueError("state must be done|later|waiting|active|paused")
     key = threads.canonical(project)
+    archive_kind = None
+    if state == "later":
+        # "archived, saved for later" (the owner's word, 12-28 21:15): not finished, the owner chose not to work on
+        # it now. Only the owner decides that (their app action, or their own message naming the project)
+        from . import approvals as _ap
+        if by not in ("owner", "app") and not _owner_said(key, LATER_RX):
+            raise _ap.NotApproved(f"only {config.OWNER} saves a project for later (their own message naming it)")
+        state, archive_kind = "done", "later"
+        _ap.record(key, by if by in ("owner", "app") else "owner", (note or "saved for later")[:500])
     from . import approvals, runstate
     if state == "done":
         # the owner's rule (12-27): archived only after the owner approved the WHOLE project as done, recorded in
         # archive_approvals (who, when, their words). Raises approvals.NotApproved otherwise, whoever asks.
         appr = approvals.consume(key)
+        archive_kind = archive_kind or "done"
         note = (note + f" (approved by {appr['approved_by']}: {appr['text'][:120]})").strip()
     prev_state = ((db.kv_get("project_state", {}) or {}).get(key) or {}).get("state")
     if state == "active" and prev_state == "done" and runstate.enabled() \
@@ -389,6 +399,8 @@ def mark_project(project: str, state: str, note: str = "", until: float | None =
     ps = db.kv_get("project_state", {}) or {}
     prev = ps.get(key) or {}
     ps[key] = {"state": state, "ts": time.time(), "note": note[:300], "sig": _sig(key), "by": by}
+    if archive_kind:
+        ps[key]["archive"] = archive_kind     # done (approved as done) | later (saved for later)
     if until and state == "paused":
         ps[key]["until"] = until      # a timed pause: the loop resumes it then (pauses used to never end)
     db.kv_set("project_state", ps)
@@ -419,6 +431,21 @@ def _owner_turn() -> bool:
 RESTORE_RX = re.compile(r"\b(restore|reopen|re-open|reactivate|re-activate|activate|unarchive|resume|continue|"
                         r"keep (?:working|going)|work on|pick up|bring back|start (?:it )?again|figure it out|do it)\b",
                         re.I)
+
+
+LATER_RX = re.compile(r"\b(later|defer(?:red)?|park(?:ed)?|not now|save (?:it )?for later|on hold|shelve)\b", re.I)
+
+
+def _owner_said(key: str, rx) -> bool:
+    """A live owner turn whose message has a clause naming this project that matches rx."""
+    from . import enforce
+    from .approvals import _clauses, _norm
+    st = enforce.current()
+    if not (st and st.owner and st.text):
+        return False
+    names = {_norm(key), _norm(threads.title(key))} - {""}
+    return any(any(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", _norm(c)) for n in names) and rx.search(c)
+               for c in _clauses(st.text))
 
 
 def _owner_asked_restore(key: str) -> bool:
@@ -1164,12 +1191,13 @@ async def audit(manager, act: bool = True, probe_worker_host_fn=None, probe_host
                 limbo.note(key, "unhandled", now)
                 outcome = f"unhandled ({type(e).__name__})"
             limbo_seen[key] = outcome
-            if outcome in ("verifying", "awaiting_approval", "watching", "sent_gap"):
-                explained[key] = {"verifying": "its DONE is being checked: the whole-project verification was sent",
-                                  "awaiting_approval": "awaiting the owner's approval as done",
-                                  "watching": "watching: its agent has nothing left (or only owner-only items); "
-                                              "it resumes on new work",
-                                  "sent_gap": "watching: its DONE was sent back with the open gaps"}[outcome]
+            if outcome in ("awaiting_approval", "waiting_owner", "sent_gap", "scheduled"):
+                items = ((db.kv_get(limbo.KV, {}) or {}).get(key) or {}).get("items") or ""
+                explained[key] = {"awaiting_approval": "awaiting the owner's approval" + (
+                                      f": only these are left: {items[:300]}" if items else " as done"),
+                                  "waiting_owner": "awaiting the owner's approval: only these are left: " + items[:300],
+                                  "sent_gap": "its DONE was sent back with the open gaps; it is working on them",
+                                  "scheduled": "scheduled: a timer-driven job, it runs on its timer"}[outcome]
             continue
         looks_done = bool(DONE_RX.search(res))
         waits = bool(WAITING_RX.search(res[-600:]))
@@ -1387,9 +1415,9 @@ def disposition(key: str, now: float, latest=None) -> str | None:
         return "next step sent"
     if e.get("outcome") == "held" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "next step held (another agent active in the repo, or the usage budget)"
-    if e.get("outcome") in ("awaiting_approval", "watching", "sent_gap"):
+    if e.get("outcome") in ("awaiting_approval", "waiting_owner", "sent_gap"):
         return {"awaiting_approval": "finished and verified: awaiting the owner's approval",
-                "watching": "watching its blocker (owner or external)",
+                "waiting_owner": "waiting on the owner's own items",
                 "sent_gap": "sent back with the open gaps of its DONE"}[e["outcome"]]
     if e.get("outcome") == "ci_wait" and now - (e.get("at") or 0) < 2 * TICK_S:
         return "waiting for its CI run to finish"

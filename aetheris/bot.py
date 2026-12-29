@@ -418,6 +418,8 @@ class AetherisBot(discord.Client, Sink):
             self._governor = asyncio.create_task(governor.loop(self, manager))
             from . import watchdog
             self._watchdog = asyncio.create_task(watchdog.loop(self))   # status watchdog (plain code, no model)
+            from . import runstate as _rs
+            self._review = asyncio.create_task(_rs.review_loop(manager))   # "reviewing" resolves within ~2 min
         if not self._recovery_done:
             self._recovery_done = True
             asyncio.create_task(self.recover_unanswered())

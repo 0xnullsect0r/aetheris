@@ -25,9 +25,9 @@ def test_replay_every_project_follows_the_rules():
             assert (v, act) == ("archived", "none"), p["project"]          # never resumed or restored
             continue
         if p["kind"] == "product":
-            assert v != "ask-approval" and act != "archive", p["project"]   # products are never "done"
+            assert act != "archive", p["project"]                          # only the owner archives a product
             if p["result_kind"] == "done" and not p["busy"]:
-                assert (v, act) == ("next-task", "send-next"), p["project"]
+                assert v in ("ask-approval", "fix-gaps"), p["project"]       # never another "next step"
         if p["kind"] == "one-time" and p["result_kind"] == "done" and p["checked"] and p["standing"]:
             assert (v, act) == ("archive", "archive"), p["project"]
         if p["kind"] == "standing":
@@ -55,4 +55,4 @@ def test_replay_matches_the_owners_own_judgement():
         if p is None or p["archived"]:
             continue
         v, act = verdict.decide(p)
-        assert v in ("working", "next-task", "resume", "fix-gaps") and act != "archive", (k, v)
+        assert v in ("working", "ask-approval", "resume", "fix-gaps") and act != "archive", (k, v)

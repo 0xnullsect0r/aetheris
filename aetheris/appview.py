@@ -7,8 +7,8 @@ spec/project-status-cases.json), plus the states the owner's rules made legal (1
 awaiting approval, scheduled nor archived is an alert (red) - a bug the loop must fix."""
 from __future__ import annotations
 
-TONE = {"working": "ok", "between": "info", "restarting": "info", "awaiting": "info", "scheduled": "info",
-        "watching": "info",
+TONE = {"working": "ok", "reviewing": "info", "between": "info", "restarting": "info", "awaiting": "info",
+        "scheduled": "info",
         "blocked": "warn", "archived": "muted", "alert": "danger"}
 BLOCKERS = {"paused": "paused", "held": "on hold", "compute": "no compute", "budget": "budget"}
 
@@ -21,14 +21,21 @@ def _make(kind: str, label: str, detail: str) -> dict:
     return {"kind": kind, "label": label, "detail": detail, "tone": TONE[kind], "alert": kind == "alert"}
 
 
+REVIEW_CAP_S = 150   # "reviewing" past this (no decision) is overdue: red, the review is stuck
+
+
 def status(t: dict) -> dict:
-    """{kind, label, detail, tone, alert} of one project thread object (archived, paused, pending_questions,
-    worker {state, activity, background}, run {state, reason})."""
+    """{kind, label, detail, tone, alert} of one project. The owner's spec (12-28 21:20): exactly four states,
+      working            an agent runs (a turn in flight, a step just sent, a timer-driven job)
+      reviewing          Aetheris is checking it right now (its agent finished a turn), at most ~2 min
+      awaiting approval  verified done, or only owner-only items left (listed in the text)
+      archived           approved and archived
+    Anything the data says outside these is reviewed automatically (it reads "reviewing"); a review that hasn't
+    resolved after REVIEW_CAP_S is overdue and red (the only red). The owner's Stop shows as blocked."""
+    import time as _t
     b = t.get("status")
     if isinstance(b, dict) and isinstance(b.get("kind"), str) and isinstance(b.get("label"), str) and \
             isinstance(b.get("detail"), str):
-        # a status computed upstream wins (the app's rule: "the backend status wins"); an unknown kind keeps its
-        # label and reads as an alert when it says so
         kind = b["kind"] if b["kind"] in TONE else ("alert" if b.get("alert") else "between")
         return {"kind": kind, "label": b["label"], "detail": b["detail"], "tone": TONE[kind],
                 "alert": bool(b.get("alert")) or kind == "alert"}
@@ -37,53 +44,26 @@ def status(t: dict) -> dict:
     reason = (run or {}).get("reason") or ""
     w = t.get("worker") or None
     ws = (w or {}).get("state")
-    questions = t.get("pending_questions") if isinstance(t.get("pending_questions"), int) else 0
-    questions = max(0, questions or 0)
-
-    def say(s: str) -> str:
-        return f"{s}{_q(questions)}".strip()
     if t.get("archived"):
-        return _make("archived", "archived", "Done, and archived with your approval.")
-    blocker = "paused" if t.get("paused") else (rs if rs in BLOCKERS else None)
-    if blocker:
-        return _make("blocked", f"blocked · {BLOCKERS[blocker]}",
-                     say(reason or ("You paused this project." if blocker == "paused" else f"Blocked: {BLOCKERS[blocker]}.")))
-    if ws == "running":
+        if t.get("archive") == "later":
+            return _make("archived", "archived · saved for later", "Not finished: you chose not to work on it now.")
+        return _make("archived", "archived · done", "Done, and archived with your approval.")
+    if rs == "held":
+        return _make("blocked", "blocked · on hold", reason or "Your Stop is on.")
+    if ws == "running" or rs in ("running", "starting", "scheduled"):
         act = ((w or {}).get("activity") or "").replace("`", "").strip()
-        return _make("working", "working", say(act or "A turn is in flight."))
+        return _make("working", "working", act if ws == "running" and act else (reason or "An agent is working."))
     if rs == "approval":
-        return _make("awaiting", "awaiting approval",
-                     say(reason or "Verified done: waiting for your 'Do you approve this as done?'"))
-    if rs == "watching":
-        return _make("watching", "watching", say(reason.split(":", 1)[-1].strip() if reason else
-                                                 "Nothing left for now; its agent resumes on new work."))
-    if rs == "scheduled":
-        return _make("scheduled", reason.split(",")[0] if reason.startswith("scheduled") else "scheduled",
-                     say(reason or "A timer-driven job: it runs on its schedule."))
-    if rs == "archived":
-        return _make("alert", "alert · not archived", say(
-            "The brain counts it done and archived, but it isn't archived (approved) here: approve the archive or "
-            "give it a next step."))
-    if rs == "violation":
-        return _make("alert", "alert · not running", say(reason or "Not running and no valid reason applies; the "
-                                                                    "loop is fixing it."))
-    if ws == "suspended":
-        return _make("alert", "alert · suspended", say(f"The worker is suspended. {reason}" if reason else
-                                                       "The worker is suspended; it should be running or archived."))
-    if rs == "starting" or (ws in ("exited", "stopped", "new") and rs == "running"):
-        return _make("restarting", "restarting", say(reason or "The loop is starting the next step."))
-    if rs == "running" and (ws in ("idle", "background") or not ws):
-        if questions:
-            return _make("blocked", "blocked · your answer", f"Waiting for your answer:{_q(questions)}")
-        waiting = [x.strip() for x in (((w or {}).get("background") or {}).get("waiting_on") or [])
-                   if isinstance(x, str) and x.strip()][:3]
-        return _make("between", "between turns", reason or (f"Between turns, waiting on {', '.join(waiting)}."
-                                                            if waiting else "Between turns; the next one starts soon."))
-    if questions:
-        return _make("blocked", "blocked · your answer", f"Waiting for your answer:{_q(questions)}")
-    what = "waiting" if ws == "background" else (ws if ws and ws != "running" else "no worker")
-    return _make("alert", f"alert · {what}", f"The brain reports {'no worker' if what == 'no worker' else 'the worker ' + what} "
-                                              "and no run state; a project should be running or archived.")
+        return _make("awaiting", "awaiting approval", reason.replace("awaiting the owner's approval", "Waiting for "
+                                                                     "your approval").strip() or
+                     "Verified done: waiting for your 'Do you approve this as done?'")
+    at = float((run or {}).get("at") or 0)
+    overdue = at and _t.time() - at > REVIEW_CAP_S and rs in ("reviewing", "violation")
+    if overdue:
+        return _make("alert", "alert · review overdue", f"Aetheris hasn't decided for {int((_t.time() - at) / 60)} "
+                     "min: a bug, the next tick retries it." + (f" ({reason})" if reason else ""))
+    return _make("reviewing", "reviewing", "Aetheris is reviewing it: its agent finished a turn." if rs in
+                 ("reviewing", None, "violation", "archived") else f"Aetheris is reviewing it ({rs or ws}).")
 
 
 def view(threads_list: list[dict]) -> tuple[int, list[str]]:

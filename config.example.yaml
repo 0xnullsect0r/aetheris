@@ -477,9 +477,11 @@ deploy:                            # used by deploy/self-deploy.sh
   memory_high: ""                  # the brain unit's MemoryHigh / MemoryMax / TasksMax (drop-in written by the deploy;
   memory_max: ""                   # "" = the unit's defaults: 60%, 75%, 4096), e.g. "55%" or "6G"
   tasks_max: ""
-  wait_for_workers_minutes: 10     # the self-restart also waits this long for worker turns in flight (a restart
-                                   # cuts them off); after that only the brain's own turns block it. The builder
-                                   # running the deploy is never waited for; /busy lists which turns still hold it
+  wait_for_workers_minutes: 2      # the self-restart also waits this long for worker turns in flight; detached
+                                   # agents (workers.detached) keep running through a restart and are re-attached
+                                   # (runner_reattach "turn open" in the audit), so this stays short; after it only
+                                   # the brain's own turns block it. The builder running the deploy is never waited
+                                   # for; /busy lists which turns still hold it
 
 mirror:                            # continuous copy of the worker host's work onto a standby host, so losing the
                                    # worker host loses minutes of work at most. Runs ON THE WORKER HOST:

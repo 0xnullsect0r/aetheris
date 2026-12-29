@@ -3,8 +3,8 @@
 Kinds (config runstate.kinds, the brain's `workers action=kind`, kv project_kinds wins):
   one-time   a job with an end (an order, a migration, a debug session): verified done -> archived (on the owner's
              standing instruction, approvals.standing_one_time) or the owner is asked once
-  product    an ongoing product (the default): never "done"; a DONE line gets the next task, it always has an agent
-  watcher    watches something external (a review, a delivery, hardware): "watching" while it waits
+  product    an ongoing product (the default): a verified DONE waits for the owner's approval (they decide)
+  watcher    watches something external (a review, a delivery, hardware): its agent keeps running its check
   standing   a timer-driven job (runstate.scheduled): "scheduled, next run <time>"
 
 decide() is pure: the replay test (tests/test_verdict_replay.py) drives it with real project states."""
@@ -66,8 +66,10 @@ def decide(p: dict) -> tuple[str, str]:
     """(verdict, action) for one project (pure). p: kind, archived, run (run state), result_kind (done | owner |
     unfinished), checked (done check passed), standing (the owner's standing instruction to archive verified
     one-time jobs), busy.
-      verdict: archived | working | archive | ask-approval | next-task | watching | scheduled | fix-gaps | resume
-      action:  none | archive | ask | send-next | send-gaps | resume"""
+      verdict: archived | working | scheduled | archive | ask-approval | fix-gaps | resume
+      action:  none | archive | ask | send-gaps | resume
+    The owner's rule (12-28 21:15): a DONE never gets "next step" again; it is awaiting approval (verified), its
+    gaps go back once, or with only owner-only items it is "waiting on you". Only unfinished work is resumed."""
     if p.get("archived"):
         return "archived", "none"            # never resumed or restored by the loop
     kind = p.get("kind") or "product"
@@ -77,15 +79,11 @@ def decide(p: dict) -> tuple[str, str]:
         return "working", "none"
     rk = p.get("result_kind") or "unfinished"
     if rk == "owner":
-        return "watching", "none" if p.get("told") else "send-next"
-    if kind == "watcher" and rk != "done":
-        return "watching", "none"
+        return "ask-approval", "ask"         # only owner-only/external items left: awaiting approval, items listed
     if rk == "done":
-        if kind == "product":
-            return "next-task", "send-next"  # a product is never done: its agent gets the next task
         if not p.get("checked"):
             return "fix-gaps", "send-gaps"
-        if p.get("standing"):
+        if kind == "one-time" and p.get("standing"):
             return "archive", "archive"
         return "ask-approval", "ask"
     return "resume", "resume"

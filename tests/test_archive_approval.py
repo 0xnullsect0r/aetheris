@@ -147,7 +147,7 @@ def test_a_verified_done_goes_to_the_owner_a_gap_goes_back_to_the_agent_nothing_
     assert (db.kv_get("project_state") or {}).get("proj", {}).get("state") != "done"
     reset()
     out, sent, asks = _limbo("DONE: shipped v2. Still need to update the README.", monkeypatch)
-    assert out == "resumed" and asks == [] and "Still need to update the README" in sent[0]
+    assert out == "sent_gap" and asks == [] and "Still need to update the README" in sent[0]
     assert (db.kv_get("project_state") or {}).get("proj", {}).get("state") != "done"
 
 
@@ -233,10 +233,10 @@ def test_the_same_done_result_is_handled_once_not_poked_every_tick(monkeypatch):
     """Live 12-27: finished agents were resumed every tick (shown as 'restarting' all day)."""
     reset()
     out, sent, asks = _limbo("DONE: shipped v2. Still need the docs.", monkeypatch)
-    assert out == "resumed" and len(sent) == 1
+    assert out == "sent_gap" and len(sent) == 1
     out, sent, asks = _limbo("DONE: shipped v2. Still need the docs.", monkeypatch)
-    assert out == "resumed" and len(sent) == 1           # a gap is never a resting state: re-tasked every idle
-    assert runstate.classify({"refused": "watching: its DONE was sent back with the open gaps"})[0] == "watching"
+    assert out == "sent_gap" and sent == []              # the same result: its gaps are not sent twice
+    assert runstate.classify({"refused": "waiting on you: sign the release"})[0] == "owner"
     assert runstate.classify({"refused": "awaiting the owner's approval as done"})[0] == "approval"
     out, sent, asks = _limbo("DONE: shipped v2 and the docs", monkeypatch)    # verified: the owner is asked
     assert out == "awaiting_approval" and asks == ["proj"]
