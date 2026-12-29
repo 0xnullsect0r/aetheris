@@ -436,35 +436,45 @@ RESTORE_RX = re.compile(r"\b(restore|reopen|re-open|reactivate|re-activate|activ
                         re.I)
 
 
+# restoring by giving it work: "send the six in one docker agent X", "have it fix Y", "start a builder on ..."
+RESTORE_OR_WORK_RX = re.compile(r"\b(restore|reopen|re-open|reactivate|re-activate|activate|unarchive|resume|"
+                                r"continue|keep (?:working|going)|work on|pick up|bring back|start (?:it )?again|"
+                                r"figure it out|do it|send|tell|have|ask|start|build|fix|work)\b", re.I)
 LATER_RX = re.compile(r"\b(later|defer(?:red)?|park(?:ed)?|not now|save (?:it )?for later|on hold|shelve)\b", re.I)
 
 
 def _owner_said(key: str, rx) -> bool:
-    """A live owner turn whose message has a clause naming this project that matches rx."""
-    from . import enforce
-    from .approvals import _clauses, _norm
+    """An owner message (this turn or the last few of the conversation, aetheris.intent) has a clause that names this
+    project - tolerantly: spoken and misheard forms, "it"/"that agent" for the project just discussed - with rx and
+    no negation of its own. Only inside a brain turn: nothing acts on its own initiative."""
+    from . import enforce, intent
+    from .approvals import CLAUSE_NO_RX
     st = enforce.current()
-    if not (st and st.owner and st.text):
+    if st is None:
         return False
-    names = {_norm(key), _norm(threads.title(key))} - {""}
-    return any(any(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", _norm(c)) for n in names) and rx.search(c)
-               for c in _clauses(st.text))
+    ok, _, _ = intent.owner_intends(key, rx, st.key, negative=CLAUSE_NO_RX)
+    return ok
 
 
 def _owner_asked_restore(key: str) -> bool:
-    """A live owner turn whose message asks to restore THIS project: a clause naming it with a restore word
-    (live 12-28 17:49: in an owner turn about other things the brain reopened a project the owner called done)."""
-    from . import enforce
-    from .approvals import _clauses, _norm
+    """The owner asked to restore THIS project (live 12-28 17:49: in an owner turn about other things the brain
+    reopened a project the owner called done)."""
+    return _owner_said(key, RESTORE_RX)
+
+
+def restore_for_owner(project: str, why: str) -> tuple[bool, str]:
+    """Work for an archived project (a send, a new builder) restores it only when an owner message asks for it
+    (tolerant names, aetheris.intent). -> (restored, why not / the candidates when ambiguous)."""
+    from . import approvals, enforce, intent
+    key = threads.canonical(project)
     st = enforce.current()
-    if not (st and st.owner and st.text):
-        return False
-    names = {_norm(key), _norm(threads.title(key))} - {""}
-    for c in _clauses(st.text):
-        nc = _norm(c)
-        if any(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", nc) for n in names) and RESTORE_RX.search(c):
-            return True
-    return False
+    if st is None:
+        return False, "not in a brain turn"
+    ok, cands, _ = intent.owner_intends(key, RESTORE_OR_WORK_RX, st.key, negative=approvals.CLAUSE_NO_RX)
+    if not ok:
+        return False, intent.ambiguity_text(cands) if cands else f"{config.OWNER} did not ask for work on {key}"
+    mark_project(key, "active", f"restored: {why} ({config.OWNER} asked)", by="owner")
+    return True, ""
 
 
 def tell_archived(key: str, note: str, by: str) -> bool:

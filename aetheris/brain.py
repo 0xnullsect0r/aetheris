@@ -1939,8 +1939,10 @@ class Brain:
                         "and send again.")
             from .workers import is_archived
             if is_archived(w.project):
-                return (f"ERROR: not sent: {w.project} is archived. Only {config.OWNER} restores an archived project "
-                        f"(or you, when {config.OWNER} asks: projects state=active).")
+                ok_r, why_r = proactive.restore_for_owner(w.project, "work sent to its agent")
+                if not ok_r:
+                    return (f"ERROR: not sent: {w.project} is archived and {why_r}. Only {OWNER} restores an "
+                            "archived project (their own message asking for it).")
             # the send (which may wait for a start wave) and its verification run in the background: the call
             # returns at once (live 12-28: 60-75 s per send, so a sweep never finished); a failure is reported back
             asyncio.get_running_loop().create_task(self._send_and_verify(w, inp["text"], key))

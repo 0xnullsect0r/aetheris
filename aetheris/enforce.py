@@ -76,8 +76,9 @@ def turn(key: str, owner: bool, text: str = ""):
         _TURN.reset(tok)
         if prev_note:   # after the turn: the next owner turn can read it as "the previous message"
             try:
-                from . import approvals
+                from . import approvals, intent
                 approvals.note_owner_message(*prev_note)
+                intent.note_owner_text(*prev_note)
             except Exception:
                 pass
 
@@ -226,6 +227,17 @@ def note_action(name: str, inp: dict | None) -> None:
     label = agent_label(inp)
     if label and label not in st.on_behalf:
         st.on_behalf.append(label)
+    if inp.get("project"):
+        try:
+            from . import intent
+            intent.note_discussed(threads_canonical(inp["project"]), st.key)   # "it" / "that agent" resolve here
+        except Exception:
+            pass
+
+
+def threads_canonical(p: str) -> str:
+    from . import threads
+    return threads.canonical(p)
 
 
 def agent_label(inp: dict) -> str:

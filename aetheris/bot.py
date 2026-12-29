@@ -1807,8 +1807,10 @@ class AetherisBot(discord.Client, Sink):
         from . import proactive
         from .workers import is_archived
         if is_archived(project):
-            return (f"ERROR: {threads.title(project)} is archived, so no agent may run in it. Only {OWNER} "
-                    "restores it (or you, when they ask: projects state=active).")
+            ok_r, why_r = proactive.restore_for_owner(project, f"a new {kind}")
+            if not ok_r:
+                return (f"ERROR: {threads.title(project)} is archived ({why_r}), so no agent may run in it. Only "
+                        f"{OWNER} restores it (their own message asking for it).")
         from . import governor
         budget_note = ""
         if not from_queue:

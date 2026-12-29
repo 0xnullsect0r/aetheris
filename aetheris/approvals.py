@@ -136,11 +136,12 @@ def approves(text: str, project: str, others: set | None = None) -> bool:
     hyphens read as spaces): the clause has an archive/approve word ("go ahead and archive X", "you can archive X",
     "yes, archive X") and no negation of its own; a hedge about another project elsewhere doesn't count against it.
     "the others"/"the rest" in an approving clause covers `others` (projects asked about, or named earlier)."""
+    from . import intent
     key = threads.canonical(project)
-    names = {_norm(key), _norm(threads.title(key))} - {""}
+    keys = intent.known_keys() | {key} | set(others or ())
     for c in _clauses(text):
-        nc = _norm(c)
-        named = any(re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", nc) for n in names)
+        # named tolerantly (spoken / misheard forms, "it" for the project just discussed: aetheris.intent)
+        named, _ = intent.clause_names(c, key, keys)
         if not named and not (others and key in others and OTHERS_RX.search(c)):
             continue
         if ARCHIVE_VERB_RX.search(c) and not CLAUSE_NO_RX.search(c) and not c.rstrip().endswith("?"):
@@ -205,6 +206,10 @@ def approve_from_owner_turn(project: str, status: str = "") -> int:
                 req[key]["answered"] = time.time()
                 db.kv_set(KV_REQUESTED, req)
             return aid
+    from . import intent
+    ok_, cands, _ = intent.owner_intends(key, ARCHIVE_VERB_RX, st.key, texts, CLAUSE_NO_RX)
+    if cands:
+        raise NotApproved(f"not archived: {intent.ambiguity_text(cands)}")
     raise NotApproved(f"{config.OWNER}'s message doesn't approve archiving {key}: name it with archive/approve "
                       f"(e.g. 'archive {threads.title(key)}'), or answer its open 'Do you approve this as done?' with "
                       "yes. Open questions: " + (", ".join(sorted(opened)) or "none"))
