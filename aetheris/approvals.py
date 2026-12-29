@@ -393,5 +393,5 @@ def archive_kind(project: str, state: dict | None = None) -> str | None:
         return None
     if st.get("archive") == "later":
         return "later"
-    r = db.one("SELECT approved_by FROM archive_approvals WHERE project=? ORDER BY id DESC LIMIT 1", key)
-    return "done" if r and (r["approved_by"] or "").startswith("owner") else "unapproved"
+    r = db.one("SELECT 1 FROM archive_approvals WHERE project=? AND lower(approved_by) LIKE 'owner%' LIMIT 1", key)
+    return "done" if r else "unapproved"     # the owner approved it at some point (their words or their button)

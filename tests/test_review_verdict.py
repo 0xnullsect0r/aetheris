@@ -84,7 +84,7 @@ def test_archived_without_the_owners_approval_says_so():
     db.kv_set("project_state", {"x": {"state": "done"}, "y": {"state": "done"}, "z": {"state": "done",
                                                                                      "archive": "later"}})
     db.ex("INSERT INTO archive_approvals(project, approved_by, approved_at, text) VALUES('x','owner',1,'yes')")
-    db.ex("INSERT INTO archive_approvals(project, approved_by, approved_at, text) VALUES('y','Owner (standing "
-          "instruction)',1,'standing')")
+    db.ex("INSERT INTO archive_approvals(project, approved_by, approved_at, text) VALUES('y','Aetheris "
+          "(standing instruction)',1,'standing')")
     assert approvals.archive_kind("x") == "done" and approvals.archive_kind("y") == "unapproved"
     assert approvals.archive_kind("z") == "later"
