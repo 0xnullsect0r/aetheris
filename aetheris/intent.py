@@ -64,9 +64,18 @@ def _score(phrase_words: list[str], name: str) -> float:
     return best
 
 
+STOP = {"it", "its", "the", "a", "an", "and", "or", "for", "now", "is", "are", "was", "to", "of", "this", "that",
+        "can", "be", "on", "in", "at", "please", "just", "so", "then", "with", "my", "your", "our", "too", "also",
+        "all", "do", "go", "ahead", "you", "i", "we", "me", "us"}
+
+
 def resolve(text: str, keys) -> list[tuple[str, float]]:
-    """Projects a phrase names, best first, each with its score (only those >= ACCEPT - 0.1)."""
-    ws = _words(text)
+    """Projects a phrase names, best first, each with its score (only those >= ACCEPT - 0.1). Filler words are
+    dropped before matching, so "archive it" never reads as a project called archive-something; a project's own
+    words ("in", "one" in six-in-one) are kept when they are part of a spoken name."""
+    raw = _words(text)
+    ws = [w for i, w in enumerate(raw) if w not in STOP or
+          (w in ("in", "one", "and") and 0 < i < len(raw) - 1 and raw[i - 1] in set(_NUM.values()))]
     out = []
     for k in keys:
         s = max((_score(ws, n) for n in _names(k)), default=0.0)

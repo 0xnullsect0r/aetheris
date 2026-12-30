@@ -86,3 +86,11 @@ def test_no_owner_intent_is_refused():
     with enforce.turn("main", True, "Restore Blue Moon and keep going."):
         proactive.mark_project("blue-moon", "active", "restore", by="brain")
     assert db.kv_get("project_state")["blue-moon"]["state"] == "active"
+
+
+def test_the_intent_word_never_reads_as_a_project_name():
+    """Live 12-29: "archive it" matched a project called archive-audit better than the misheard name."""
+    keys = KEYS | {"archive-audit", "critic-archive"}
+    assert intent.resolve("Sixmo Docker can wait, archive it for now.", keys)[0][0] == "sixinone-docker"
+    assert intent.resolve("SOC 2 tendency is finished, archive it.", keys)[0][0] == "soc2-tenancy"
+    assert intent.resolve("archive the archive audit", keys)[0][0] == "archive-audit"
